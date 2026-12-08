@@ -116,17 +116,20 @@ def test_enabling_with_every_field_is_accepted(config):
     assert result["controlled_exit_direction"] == "auto"
 
 
-def test_a_legacy_binding_still_validates(config):
-    """Upgrading must not lock an existing deployment out of its own config.
-
-    The conversion needs the danger zone and the charger, which a pure validator
-    does not have, so it happens at runtime. Validation only has to accept the
-    binding.
-    """
-    result = config.validate_binding(legacy_binding(config))
+def test_residual_legacy_xy_with_distance_is_tolerated(config):
+    """Existing configs may still carry retired x/y fields alongside distance."""
+    binding = enabled_binding(config, controlled_exit_x=25696, controlled_exit_y=26500)
+    result = config.validate_binding(binding)
     assert result["controlled_exit_enabled"] is True
-    assert "controlled_exit_distance_mm" not in result
-    assert result["controlled_exit_x"] == 25696
+    assert result["controlled_exit_distance_mm"] == 623
+
+
+def test_legacy_xy_alone_without_distance_is_refused(config):
+    """Retired x/y coordinates alone no longer satisfy controlled_exit_distance_mm."""
+    with pytest.raises(config.GarageConfigError) as err:
+        config.validate_binding(legacy_binding(config))
+    assert err.value.reason == "missing_controlled_exit_target"
+    assert err.value.field == "controlled_exit_distance_mm"
 
 
 def test_an_unknown_direction_is_refused(config):

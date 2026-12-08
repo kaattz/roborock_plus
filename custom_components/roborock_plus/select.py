@@ -380,20 +380,16 @@ class RoborockCurrentMapSelectEntity(RoborockCoordinatedEntityV1, SelectEntity):
         for map_id, map_name in self._available_map_names.items():
             if map_name == option:
                 try:
-                    await self._maps_trait.set_current_map(map_id)
-                except RoborockException as err:
-                    raise HomeAssistantError(
-                        translation_domain=DOMAIN,
-                        translation_key="command_failed",
-                        translation_placeholders={
-                            "command": "load_multi_map",
-                        },
-                    ) from err
-                # We need to wait after updating the map
-                # so that other commands will be executed correctly.
-                await asyncio.sleep(MAP_SLEEP)
-                try:
-                    await self._home_trait.refresh()
+                    async with self.coordinator.selecting_map(map_id):
+                        try:
+                            await self._maps_trait.set_current_map(map_id)
+                        except RoborockException as err:
+                            raise HomeAssistantError(
+                                translation_domain=DOMAIN,
+                                translation_key="command_failed",
+                                translation_placeholders={"command": "load_multi_map"},
+                            ) from err
+                        await asyncio.sleep(MAP_SLEEP)
                 except RoborockException as err:
                     raise HomeAssistantError(
                         translation_domain=DOMAIN,

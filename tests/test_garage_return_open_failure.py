@@ -44,7 +44,7 @@ import garage_pkg_loader  # noqa: F401 - builds the package namespace
 from _garage_pkg.garage_door import GarageControlError
 
 from test_controlled_exit_runtime import build, run
-from test_garage_return_trip import controller
+from test_garage_return_trip import controller, publish_sample
 
 
 def test_a_door_that_will_not_open_stops_the_robot_and_says_why() -> None:
@@ -58,11 +58,11 @@ def test_a_door_that_will_not_open_stops_the_robot_and_says_why() -> None:
 
     async def pause() -> None:
         order.append("pause")
-        box["state"] = "paused"
+        publish_sample(box, "paused")
 
     async def resume() -> None:
         order.append("resume")
-        box["state"] = "returning_home"
+        publish_sample(box, "returning_home")
 
     async def open_fails(_direction: str) -> None:
         raise GarageControlError("open_not_confirmed")
@@ -76,8 +76,8 @@ def test_a_door_that_will_not_open_stops_the_robot_and_says_why() -> None:
         "the door is not confirmed open, so the robot must NOT be resumed: "
         "driving at a shut door is the one failure this project will not accept")
     assert box["state"] == "paused", "the robot stays stopped and waits for a human"
-    assert c.phase == "blocked", (
-        "`opening` reads as 'mid-operation'; `blocked` is what makes "
+    assert c.phase == "held_at_door", (
+        "`opening` reads as 'mid-operation'; `held_at_door` is what makes "
         "garage_problem light up")
     assert c.last_error == "open_not_confirmed", (
         "the reason must survive: without it garage_problem reports 'off'")
@@ -90,7 +90,7 @@ def test_a_door_that_cannot_be_read_stops_the_robot_and_says_why() -> None:
 
     async def pause() -> None:
         order.append("pause")
-        box["state"] = "paused"
+        publish_sample(box, "paused")
 
     async def resume() -> None:
         order.append("resume")
@@ -101,7 +101,7 @@ def test_a_door_that_cannot_be_read_stops_the_robot_and_says_why() -> None:
         asyncio.run(c.update_returning(pause=pause, resume=resume))
 
     assert order == ["pause"], "a blind door must never be followed by a resume"
-    assert c.phase == "blocked"
+    assert c.phase == "held_at_door"
     assert c.last_error == "contacts_unreadable"
 
 
@@ -127,7 +127,7 @@ def test_the_unconfirmed_pause_rule_still_stands() -> None:
     assert order == ["pause"]
     assert box["calls"] == [], "the door must not move"
     assert c.last_error == "pause_not_observed"
-    assert c.phase == "blocked"
+    assert c.phase == "held_at_door"
 
 
 # --- the announcement -------------------------------------------------------
@@ -157,10 +157,9 @@ def test_a_held_return_is_announced_and_does_not_spam(monkeypatch) -> None:
 
     runtime.controller.move_door = open_fails
 
-    async def confirm() -> bool:
-        return True
-
-    runtime.controller._confirm_pause = confirm
+    # Exercise the real pause confirmation; only the position source is simulated.
+    runtime.controller.passage_clearance = lambda: None
+    runtime.controller.prepare_passage_clearance = None
 
     async def no_sleep(_seconds: float) -> None:
         return None
@@ -173,7 +172,16 @@ def test_a_held_return_is_announced_and_does_not_spam(monkeypatch) -> None:
     async def resume() -> None:  # pragma: no cover - must never run
         raise AssertionError("a shut door must never be followed by a resume")
 
-    runtime.async_control_command = lambda name, params=None: (
+    coordinator.polling = False
+    from types import SimpleNamespace
+    coordinator.properties_api.status = SimpleNamespace(current_map=0)
+    async def read_status():
+        coordinator.republish()
+        coordinator.garage_status_sample['map_flag'] = 0
+        return coordinator.garage_status_sample
+
+    coordinator.async_read_garage_status = read_status
+    coordinator.properties_api.command.send = lambda name, params=None: (
         pause() if name == "app_pause" else resume()
     )
 

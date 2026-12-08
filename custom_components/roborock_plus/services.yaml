@@ -87,6 +87,91 @@ get_dock_position:
     entity:
       integration: roborock_plus
       domain: vacuum
+preview_door_sweep:
+  name: Preview parked-body door geometry
+  description: Builds a preview from the selected raw parked position and checked door direction. Does not move devices or save a confirmation.
+  target:
+    entity:
+      integration: roborock_plus
+      domain: vacuum
+  fields:
+    image_snapshot_id:
+      name: Candidate map snapshot
+      description: Exact immutable map snapshot loaded for this parked candidate. Old or missing snapshots cannot authorize a preview or confirmation.
+      required: true
+      selector:
+        text: {}
+    candidate_id:
+      name: Parked position candidate
+      required: true
+      selector:
+        text: {}
+    heading_deg:
+      name: Direction selected on the map
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 359.99
+          step: 0.01
+          mode: box
+    lateral_offset_mm:
+      name: Door center offset to the right of the parked robot
+      required: true
+      selector:
+        number:
+          min: -65535
+          max: 65535
+          step: 1
+          mode: box
+          unit_of_measurement: mm
+    alignment_confirmed:
+      name: Direction and centered or offset placement checked
+      required: true
+      selector:
+        boolean: {}
+confirm_door_sweep:
+  name: Confirm door collision geometry
+  description: Saves the exact server preview while the robot is docked. Check the round-body model, body-to-door gap, dimensions, door direction and placement, and raw parked body centre on the map. Does not move devices, reload the integration, or prove that a return position is current.
+  target:
+    entity:
+      integration: roborock_plus
+      domain: vacuum
+  fields:
+    image_snapshot_id:
+      name: Candidate map snapshot
+      description: Exact immutable map snapshot loaded for this parked candidate. Old or missing snapshots cannot authorize a preview or confirmation.
+      required: true
+      selector:
+        text: {}
+    preview_revision:
+      name: Preview revision
+      required: true
+      selector:
+        text: {}
+    draft_id:
+      name: Server-provided placement draft
+      description: Identifies the exact candidate and door placement shown in the preview. Changing the placement or candidate invalidates this draft.
+      required: true
+      selector:
+        text: {}
+    image_entity_id:
+      name: Preview image
+      required: true
+      selector:
+        entity:
+          domain: image
+    candidate_id:
+      name: Parked position candidate
+      description: Identifier of the server-provided raw map position shown in the preview. Expires after five minutes; no manually entered coordinates are accepted.
+      required: true
+      selector:
+        text: {}
+    physical_checked:
+      name: Model, dimensions, map and parked robot checked on site
+      required: true
+      selector:
+        boolean: {}
 get_safe_zone:
   name: Get danger zone
   description: Retrieves the saved danger zone for the selected vacuum.
@@ -156,6 +241,24 @@ set_safe_zone:
       integration: roborock_plus
       domain: vacuum
   fields:
+    image_entity_id: &zone_editor_image
+      name: Editor image
+      description: Exact map image from the editor snapshot.
+      selector:
+        entity:
+          domain: image
+    zone_snapshot_id: &zone_editor_id
+      name: Editor snapshot
+      description: Snapshot identifier issued by the zone editor.
+      selector:
+        text: {}
+    coordinate_space: &zone_editor_space
+      name: Coordinate space
+      description: For scripts using native vacuum coordinates, explicitly select vacuum.
+      selector:
+        select:
+          options:
+            - vacuum
     min_x:
       name: Min X
       required: true
@@ -187,3 +290,7 @@ clear_safe_zone:
     entity:
       integration: roborock_plus
       domain: vacuum
+  fields:
+    image_entity_id: *zone_editor_image
+    zone_snapshot_id: *zone_editor_id
+    coordinate_space: *zone_editor_space

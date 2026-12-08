@@ -384,11 +384,43 @@
               "manual_hold": "Manual control hold",
               "pausing_return": "Pausing return; waiting for confirmation",
               "return_opening": "Return paused; opening door",
-              "resuming_return": "Door open; resuming the same return"
+              "resuming_return": "Door open; resuming the same return",
+              "held_at_door": "Return held; on-site handling required"
             }
           },
           "reason": {
-            "name": "Blocking reason"
+            "name": "Blocking reason",
+            "state": {
+              "geometry_unconfirmed": "Door geometry is not confirmed. Review the same robot and map on site.",
+              "position_unverifiable": "No valid position was obtained from a new map request after this pause. Opening is blocked and the robot remains paused.",
+              "position_timeout": "No usable position arrived before the timeout. The door stays unchanged.",
+              "robot_in_door_sweep": "The robot overlaps the door movement area. Keep the door still and clear the robot from the sweep area on site.",
+              "pause_not_observed": "Pause was not confirmed after the command. No door movement or resume is allowed.",
+              "resume_not_observed": "Return was not observed after resume. No repeated resume or closing command is sent.",
+              "return_continue_required": "This return is held. After on-site handling, use Resume task to retry all safety checks; it is not a bypass.",
+              "return_context_lost": "The original paused return cannot be verified. No automatic continuation is available; handle it on site.",
+              "door_in_motion": "The door is moving. Wait for it to reach an endpoint, then press Return to base again.",
+              "open_not_confirmed": "The door is not confirmed fully open.",
+              "geometry_calibration_requires_docked": "Dock the robot before confirming its physically checked parked body position.",
+              "invalid_door_geometry": "Check the door model and finite, in-range measurements. Dimensions and margin must be positive.",
+              "map_source_unverified": "The image cannot be linked to this robot, floor and map calibration. Reload the matching map.",
+              "dock_position_unavailable": "The real dock reference is unavailable. No default coordinate is used.",
+              "map_calibration_unverified": "The map calibration cannot be verified. Load the matching map before confirming.",
+              "zone_does_not_cover_sweep": "The original danger zone does not cover the complete expanded door area. Review both areas; no zone was changed automatically.",
+              "geometry_confirmation_changed": "The parameters or map reference changed. Review the new preview on site.",
+              "map_coordinates_changed": "The current map coordinates cannot be verified against the saved reference. Return is paused.",
+              "door_reference_review_required": "The previous door setup needs a one-time review. Once the robot is docked, reload its position in Roborock Plus Zones, check the body outline, door direction and preview, then save.",
+              "dock_reference_drift": "The dock reference shifted beyond the configured safety margin. Return stays paused. Check the physical dock position and its location on the map.",
+              "physical_check_required": "Complete the physical checks before confirming geometry.",
+              "preview_changed": "The preview is out of date. Reload and review it before confirming.",
+              "invalid_parked_position": "The raw parked body position is invalid. Read it again; never substitute the dock marker.",
+              "dock_inside_sweep": "The checked parked robot body overlaps the door movement area. Verify the measurements and physical layout.",
+              "door_sweep_draft_changed": "The preview draft expired or changed. Generate and review a new preview.",
+              "alignment_confirmation_required": "Confirm the exit direction and door-center alignment or measured offset.",
+              "invalid_door_placement": "The exit direction or door-center offset is invalid. Select and review it again.",
+              "geometry_calibration_update_required": "Update the old geometry by measuring the parked-body gap and confirming it on the map.",
+              "parked_candidate_required": "Read a valid raw parked robot position first."
+            }
           },
           "cover_entity_id": {
             "name": "Controlled door"
@@ -955,7 +987,8 @@
           "manual_hold": "Manual control hold",
           "pausing_return": "Pausing return; waiting for confirmation",
           "return_opening": "Return paused; opening door",
-          "resuming_return": "Door open; resuming the same return"
+          "resuming_return": "Door open; resuming the same return",
+          "held_at_door": "Return held; on-site handling required"
         },
         "state_attributes": {
           "session_id": {
@@ -976,11 +1009,43 @@
               "resuming_return": "Door open, resuming the return",
               "pausing_exit": "Pausing before closing the door",
               "controlled_exit": "Driving out of the cabinet",
-              "blocked": "Door feedback unusable"
+              "blocked": "Door feedback unusable",
+              "held_at_door": "Return held; on-site handling required"
             }
           },
           "reason": {
-            "name": "Blocking reason"
+            "name": "Blocking reason",
+            "state": {
+              "geometry_unconfirmed": "Door geometry is not confirmed. Review the same robot and map on site.",
+              "position_unverifiable": "No valid position was obtained from a new map request after this pause. Opening is blocked and the robot remains paused.",
+              "position_timeout": "No usable position arrived before the timeout. The door stays unchanged.",
+              "robot_in_door_sweep": "The robot overlaps the door movement area. Keep the door still and clear the robot from the sweep area on site.",
+              "pause_not_observed": "Pause was not confirmed after the command. No door movement or resume is allowed.",
+              "resume_not_observed": "Return was not observed after resume. No repeated resume or closing command is sent.",
+              "return_continue_required": "This return is held. After on-site handling, use Resume task to retry all safety checks; it is not a bypass.",
+              "return_context_lost": "The original paused return cannot be verified. No automatic continuation is available; handle it on site.",
+              "door_in_motion": "The door is moving. Wait for it to reach an endpoint, then press Return to base again.",
+              "open_not_confirmed": "The door is not confirmed fully open.",
+              "geometry_calibration_requires_docked": "Dock the robot before confirming its physically checked parked body position.",
+              "invalid_door_geometry": "Check the door model and finite, in-range measurements. Dimensions and margin must be positive.",
+              "map_source_unverified": "The image cannot be linked to this robot, floor and map calibration. Reload the matching map.",
+              "dock_position_unavailable": "The real dock reference is unavailable. No default coordinate is used.",
+              "map_calibration_unverified": "The map calibration cannot be verified. Load the matching map before confirming.",
+              "zone_does_not_cover_sweep": "The original danger zone does not cover the complete expanded door area. Review both areas; no zone was changed automatically.",
+              "geometry_confirmation_changed": "The parameters or map reference changed. Review the new preview on site.",
+              "map_coordinates_changed": "The current map coordinates cannot be verified against the saved reference. Return is paused.",
+              "door_reference_review_required": "The previous door setup needs a one-time review. Once the robot is docked, reload its position in Roborock Plus Zones, check the body outline, door direction and preview, then save.",
+              "dock_reference_drift": "The dock reference shifted beyond the configured safety margin. Return stays paused. Check the physical dock position and its location on the map.",
+              "physical_check_required": "Complete the physical checks before confirming geometry.",
+              "preview_changed": "The preview is out of date. Reload and review it before confirming.",
+              "invalid_parked_position": "The raw parked body position is invalid. Read it again; never substitute the dock marker.",
+              "dock_inside_sweep": "The checked parked robot body overlaps the door movement area. Verify the measurements and physical layout.",
+              "door_sweep_draft_changed": "The preview draft expired or changed. Generate and review a new preview.",
+              "alignment_confirmation_required": "Confirm the exit direction and door-center alignment or measured offset.",
+              "invalid_door_placement": "The exit direction or door-center offset is invalid. Select and review it again.",
+              "geometry_calibration_update_required": "Update the old geometry by measuring the parked-body gap and confirming it on the map.",
+              "parked_candidate_required": "Read a valid raw parked robot position first."
+            }
           },
           "cover_entity_id": {
             "name": "Controlled door"
@@ -1150,8 +1215,32 @@
     "update_options_failed": {
       "message": "Failed to update Roborock options"
     },
+    "door_reference_review_required": {
+      "message": "The previous door setup needs a one-time review. Once the robot is docked, reload its position in Roborock Plus Zones, check the body outline, door direction and preview, then save."
+    },
+    "dock_reference_drift": {
+      "message": "The dock reference shifted beyond the configured safety margin. Return stays paused. Check the physical dock position and its location on the map."
+    },
     "garage_control_error": {
       "message": "Garage control rejected the operation: {reason}"
+    },
+    "door_sweep_draft_changed": {
+      "message": "The preview draft expired or changed. Generate and review a new preview."
+    },
+    "alignment_confirmation_required": {
+      "message": "Confirm the exit direction and door-center alignment or measured offset."
+    },
+    "invalid_door_placement": {
+      "message": "The exit direction or door-center offset is invalid. Select and review it again."
+    },
+    "geometry_calibration_update_required": {
+      "message": "Update the old geometry by measuring the parked-body gap and confirming it on the map."
+    },
+    "parked_candidate_required": {
+      "message": "Read a valid raw parked robot position first."
+    },
+    "invalid_parked_position": {
+      "message": "The raw parked body position is invalid. Read it again; never substitute the dock marker."
     }
   },
   "issues": {
@@ -1309,7 +1398,7 @@
       },
       "garage": {
         "title": "Garage settings and sources",
-        "description": "Configure {robot}. Choose the door, task mode and open/closed evidence sources first. Enabling continues to the selected feedback and safety confirmation; control starts only after the complete binding is saved. Disable to save an incomplete draft. New bindings default to disabled and hold_open.",
+        "description": "Configure {robot}. Choose the door, task mode and open/closed evidence sources first. Enabling continues to the selected feedback and safety confirmation; control starts only after the complete binding is saved. Disable to save an incomplete draft. New bindings default to disabled and after_exit.",
         "data": {
           "enabled": "Enable garage control",
           "cover_entity_id": "Garage door cover",
@@ -1321,7 +1410,7 @@
         "data_description": {
           "enabled": "Enable only after the binding, hardware calibration and handover are complete. Disabled bindings are saved as drafts.",
           "cover_entity_id": "Select the cover that supports opening and closing. Support for setting position does not prove physical position feedback.",
-          "task_door_mode": "hold_open keeps the door open throughout the task. after_exit opens the door and confirms passage before starting the robot, without an extra departure pause; it closes only after trusted position confirms the robot is outside the door danger zone. Return must pause and confirm the robot has stopped, wait for full-open passage evidence, then use app_resume to resume the same return. Pause, door or resume failures block automation for manual handling. Users must validate the hardware timing, clearance and pause/resume behavior.",
+          "task_door_mode": "hold_open keeps the door open throughout the task. after_exit opens the door and confirms passage before starting the robot, without an extra departure pause; it closes only after trusted position confirms the robot is outside the door danger zone. Return must pause and confirm the robot has stopped, wait for full-open passage evidence, then use app_resume to resume the same return. Pause, door or resume failures block automation for manual handling. Users must validate the hardware timing, clearance and pause/resume behavior. Return opening uses a new map request after pause is confirmed. Its position is assumed to be the final stopped position; this is a design assumption, not a verified firmware guarantee. A failed or invalid read (position_unverifiable), or a position inside the door sweep, keeps the robot paused.",
           "open_source": "Choose explicitly: a contact endpoint, position feedback, or timing. An unavailable selected source never falls back to another source.",
           "close_source": "Choose independently from the open endpoint. Not closed does not mean fully open.",
           "close_permission_entity": "Optional input_boolean or binary_sensor, read only. Only on allows closing; off, unknown and unavailable deny it. Leaving this empty adds no household restriction."
@@ -1351,7 +1440,7 @@
       },
       "garage_timing": {
         "title": "Timing and handover",
-        "description": "Usually only measured opening or closing travel needs entering. Auxiliary values are suggested and can be adjusted; existing values are preserved. Starred fields are required. Verify and manually select the two confirmations. Inactive-source values are retained; offline feedback cannot authorize passage.",
+        "description": "Usually only measured opening or closing travel needs entering. Auxiliary values are suggested and can be adjusted; existing values are preserved. Starred fields are required. Verify and manually select the two confirmations. Inactive-source values are retained; offline feedback cannot authorize passage. Return opening uses a new map request after pause is confirmed. Its position is assumed to be the final stopped position; this is a design assumption, not a verified firmware guarantee. A failed or invalid read (position_unverifiable), or a position inside the door sweep, keeps the robot paused.",
         "data": {
           "open_travel_seconds": "Full opening travel time",
           "close_travel_seconds": "Full closing travel time",
@@ -1385,6 +1474,42 @@
         "description_placeholders": {
           "exit_from_dock": "Distance from the dock"
         }
+      },
+      "garage_geometry": {
+        "title": "Door dimensions and parked-body gap",
+        "description": "Select a door model and submit to show its dimensions. Measure the horizontal perpendicular gap from the door-facing edge of the normally docked robot to the closed door plane. Existing values take priority. The first margin suggestion is 100 mm; unknown dimensions stay blank. Saving creates a draft only: then read the body circle on the map, select the exit arrow, review alignment and confirm on site. A new map request after pause is assumed to report the stopped position; a failed read (position_unverifiable) keeps the robot paused. Saved margin: {saved_margin} mm; saved single-leaf length: {saved_leaf} mm (— means not saved).",
+        "data": {
+          "door_type": "Door model",
+          "door_width_mm": "Door span",
+          "door_leaf_width_mm": "Single leaf hinge-to-edge length",
+          "door_hinge_side": "Hinge side",
+          "door_left_leaf_width_mm": "Left leaf hinge-to-edge length",
+          "door_right_leaf_width_mm": "Right leaf hinge-to-edge length",
+          "door_panel_height_mm": "Top hinge-to-edge length",
+          "door_sweep_side": "Door movement side",
+          "robot_diameter_mm": "Circular body diameter",
+          "safety_margin_mm": "Safety margin",
+          "enabled": "Enable garage control",
+          "parked_body_to_door_gap_mm": "Parked body edge to closed door gap",
+          "show_advanced_settings": "Advanced: entities, feedback and timing",
+          "equal_door_leaves": "I confirm both leaves are equal"
+        },
+        "data_description": {
+          "door_type": "Only fixed-hinge swing doors opening at most 90 degrees and fixed top-hinged lift doors are supported. Select a model, submit to show its fields, then save a draft and review it on the map. Saving does not confirm geometry.",
+          "door_width_mm": "Measure the lateral span between the hinge axes or door panel edges used by the selected model.",
+          "door_leaf_width_mm": "Saved values take priority; otherwise the entered door span is suggested. Measure and review on site.",
+          "door_hinge_side": "Left or right while facing outward from the cabinet.",
+          "door_left_leaf_width_mm": "Measure the left leaf independently; do not assume equal leaves.",
+          "door_right_leaf_width_mm": "Measure the right leaf independently; do not assume equal leaves.",
+          "door_panel_height_mm": "Top fixed hinge to the furthest panel edge. This sets the conservative sweep depth, not the door width.",
+          "door_sweep_side": "Outside points into the room; inside points into the cabinet. Choose both if movement uses both sides.",
+          "robot_diameter_mm": "Measure the circular body including protrusions; do not guess. Confirm only when a circle is appropriate and the raw coordinate is its actual center.",
+          "safety_margin_mm": "Saved values take priority. First suggestion: 100 mm, subject to on-site review. Allows for position, measurement and door-thickness error; not a safety guarantee.",
+          "enabled": "New bindings start disabled; saving dimensions does not confirm geometry.",
+          "parked_body_to_door_gap_mm": "Measure the horizontal perpendicular distance in mm. Only a circular body whose raw map point is its actual center is supported; do not confirm if uncertain.",
+          "show_advanced_settings": "Open to configure the cover, endpoint feedback or timing. Hidden saved settings are preserved.",
+          "equal_door_leaves": "Select and submit to suggest half the door span for missing widths; saved widths are never overwritten. Review on site."
+        }
       }
     },
     "error": {
@@ -1411,10 +1536,40 @@
       "missing_monitoring_fields": "Fill in these required monitoring fields: {fields}.",
       "invalid_monitoring_fields": "Fill in or correct these monitoring fields: {fields}. Use whole numbers within each field's allowed range.",
       "required_field": "This field is required.",
-      "invalid_monitoring_number": "Enter a whole number within the allowed range."
+      "invalid_monitoring_number": "Enter a whole number within the allowed range.",
+      "geometry_unconfirmed": "Door geometry is not confirmed. Review the same robot and map on site.",
+      "position_unverifiable": "No valid position was obtained from a new map request after this pause. Opening is blocked and the robot remains paused.",
+      "position_timeout": "No usable position arrived before the timeout. The door stays unchanged.",
+      "robot_in_door_sweep": "The robot overlaps the door movement area. Keep the door still and clear the robot from the sweep area on site.",
+      "pause_not_observed": "Pause was not confirmed after the command. No door movement or resume is allowed.",
+      "resume_not_observed": "Return was not observed after resume. No repeated resume or closing command is sent.",
+      "return_continue_required": "This return is held. After on-site handling, use Resume task to retry all safety checks; it is not a bypass.",
+      "return_context_lost": "The original paused return cannot be verified. No automatic continuation is available; handle it on site.",
+      "door_in_motion": "The door is moving. Wait for it to reach an endpoint, then press Return to base again.",
+      "open_not_confirmed": "The door is not confirmed fully open.",
+      "geometry_calibration_requires_docked": "Dock the robot before confirming its physically checked parked body position.",
+      "invalid_door_geometry": "Check the door model and finite, in-range measurements. Dimensions and margin must be positive.",
+      "map_source_unverified": "The image cannot be linked to this robot, floor and map calibration. Reload the matching map.",
+      "dock_position_unavailable": "The real dock reference is unavailable. No default coordinate is used.",
+      "map_calibration_unverified": "The map calibration cannot be verified. Load the matching map before confirming.",
+      "zone_does_not_cover_sweep": "The original danger zone does not cover the complete expanded door area. Review both areas; no zone was changed automatically.",
+      "geometry_confirmation_changed": "The parameters or map reference changed. Review the new preview on site.",
+      "map_coordinates_changed": "The current map coordinates cannot be verified against the saved reference. Return is paused.",
+      "door_reference_review_required": "The previous door setup needs a one-time review. Once the robot is docked, reload its position in Roborock Plus Zones, check the body outline, door direction and preview, then save.",
+      "dock_reference_drift": "The dock reference shifted beyond the configured safety margin. Return stays paused. Check the physical dock position and its location on the map.",
+      "physical_check_required": "Complete the physical checks before confirming geometry.",
+      "preview_changed": "The preview is out of date. Reload and review it before confirming.",
+      "invalid_parked_position": "The raw parked body position is invalid. Read it again; never substitute the dock marker.",
+      "dock_inside_sweep": "The checked parked robot body overlaps the door movement area. Verify the measurements and physical layout.",
+      "door_sweep_draft_changed": "The preview draft expired or changed. Generate and review a new preview.",
+      "alignment_confirmation_required": "Confirm the exit direction and door-center alignment or measured offset.",
+      "invalid_door_placement": "The exit direction or door-center offset is invalid. Select and review it again.",
+      "geometry_calibration_update_required": "Update the old geometry by measuring the parked-body gap and confirming it on the map.",
+      "parked_candidate_required": "Read a valid raw parked robot position first."
     },
     "abort": {
-      "no_supported_v1": "No loaded V1 robot is available in this entry. Restore the integration connection first."
+      "no_supported_v1": "No loaded V1 robot is available in this entry. Restore the integration connection first.",
+      "options_changed": "The settings changed after this form was opened. Reopen the form to see the latest settings."
     }
   },
   "selector": {
@@ -1461,6 +1616,27 @@
         "west": "West (-X)",
         "east": "East (+X)"
       }
+    },
+    "garage_door_type": {
+      "options": {
+        "unconfigured": "Not configured",
+        "swing_single": "Single swing leaf",
+        "swing_double": "Double swing leaves",
+        "lift_up": "Fixed top-hinged lift"
+      }
+    },
+    "garage_door_sweep_side": {
+      "options": {
+        "outside": "Into the room",
+        "inside": "Into the cabinet",
+        "both": "Both sides"
+      }
+    },
+    "garage_door_hinge_side": {
+      "options": {
+        "left": "Left facing out",
+        "right": "Right facing out"
+      }
     }
   },
   "services": {
@@ -1488,7 +1664,7 @@
     },
     "resume_task": {
       "name": "Resume task",
-      "description": "Resumes the current paused cleaning or docking task."
+      "description": "Resumes the current paused cleaning or docking task. For a held garage return, explicitly retries all safety checks for the same return. It never bypasses unknown position or an unconfirmed door."
     },
     "get_dock_position": {
       "name": "Get dock position",
@@ -1539,12 +1715,38 @@
         "max_y": {
           "name": "Max Y",
           "description": "Maximum Y coordinate of the safe zone."
+        },
+        "image_entity_id": {
+          "name": "Editor map image",
+          "description": "Image entity displayed by the Zones editor."
+        },
+        "zone_snapshot_id": {
+          "name": "Editor snapshot",
+          "description": "Snapshot ID supplied by the Zones editor."
+        },
+        "coordinate_space": {
+          "name": "Vacuum map coordinates",
+          "description": "For scripts managing a rectangle in native map coordinates, select vacuum."
         }
       }
     },
     "clear_safe_zone": {
       "name": "Clear safe zone",
-      "description": "Removes the saved safe zone for the selected vacuum."
+      "description": "Removes the saved safe zone for the selected vacuum.",
+      "fields": {
+        "image_entity_id": {
+          "name": "Editor map image",
+          "description": "Image entity displayed by the Zones editor."
+        },
+        "zone_snapshot_id": {
+          "name": "Editor snapshot",
+          "description": "Snapshot ID supplied by the Zones editor."
+        },
+        "coordinate_space": {
+          "name": "Vacuum map coordinates",
+          "description": "For scripts managing a rectangle in native map coordinates, select vacuum."
+        }
+      }
     },
     "get_safe_zone_editor_context": {
       "name": "Get safe zone editor context",
@@ -1575,6 +1777,51 @@
     "reset_garage_control": {
       "name": "Recheck garage control",
       "description": "Reobserve and clear recoverable faults or manual hold without moving the door or robot or erasing an active task. The next explicit request still passes all guards."
+    },
+    "confirm_door_sweep": {
+      "name": "Confirm door geometry",
+      "description": "Save the geometry and automatically read parked-position candidate reviewed on the matching map. The candidate is valid for five minutes. This only changes configuration and never moves devices; a successful map read does not prove the device's position capture time.",
+      "fields": {
+        "preview_revision": {
+          "name": "Preview revision"
+        },
+        "image_entity_id": {
+          "name": "Matching map image"
+        },
+        "candidate_id": {
+          "name": "Displayed parked-position candidate"
+        },
+        "physical_checked": {
+          "name": "Physical review completed"
+        },
+        "draft_id": {
+          "name": "Reviewed preview draft"
+        },
+        "image_snapshot_id": {
+          "name": "Reviewed immutable map snapshot"
+        }
+      }
+    },
+    "preview_door_sweep": {
+      "name": "Preview door sweep",
+      "description": "Generate a draft from the raw parked candidate and reviewed placement; no device action.",
+      "fields": {
+        "candidate_id": {
+          "name": "Parked candidate"
+        },
+        "heading_deg": {
+          "name": "Native map exit direction"
+        },
+        "lateral_offset_mm": {
+          "name": "Door center offset to the right"
+        },
+        "alignment_confirmed": {
+          "name": "Direction and alignment reviewed"
+        },
+        "image_snapshot_id": {
+          "name": "Reviewed immutable map snapshot"
+        }
+      }
     }
   }
 }

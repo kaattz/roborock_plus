@@ -13,11 +13,18 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
 
-from .coordinator import RoborockConfigEntry, RoborockDataUpdateCoordinator
+from .coordinator import (
+    RoborockConfigEntry,
+    RoborockDataUpdateCoordinator,
+    live_map_signal,
+)
 from .entity import RoborockCoordinatedEntityV1
 from .v1_map_render import rerender_map_image
+from .v1_position_trust import ResolvedPosition, resolve_position_trust
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,6 +58,7 @@ class RoborockMap(RoborockCoordinatedEntityV1, ImageEntity):
     """A class to let you visualize the map."""
 
     _attr_has_entity_name = True
+    _attr_content_type = "image/png"
     image_last_updated: datetime
     _attr_name: str
 
@@ -74,7 +82,10 @@ class RoborockMap(RoborockCoordinatedEntityV1, ImageEntity):
         self._attr_name = map_name
         self._home_trait = home_trait
         self.map_flag = map_flag
-        self.cached_map: bytes | None = None
+        # The SDK's discovery and floor selection also write the home cache.
+        # After bootstrap, only accept snapshots published for this entity.
+        self._map_content: MapContent | None = (home_trait.home_map_content or {}).get(map_flag)
+        self._display_key: tuple[bytes, ResolvedPosition | None] | None = None
         # Keyed on the inputs that decide the rendering, so a dashboard polling
         # the image does not re-render an identical map on every fetch.
         self._corrected_cache: tuple[tuple[Any, ...], bytes] | None = None
@@ -84,16 +95,51 @@ class RoborockMap(RoborockCoordinatedEntityV1, ImageEntity):
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass load any previously cached maps from disk."""
         await super().async_added_to_hass()
-        self._attr_image_last_updated = self.coordinator.last_home_update
-        self.async_write_ha_state()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, live_map_signal(self.coordinator.duid), self._handle_live_map_update
+            )
+        )
+        self._handle_live_map_update()
 
-    @property
-    def _map_content(self) -> MapContent | None:
-        if self._home_trait.home_map_content and (
-            map_content := self._home_trait.home_map_content.get(self.map_flag)
+    def _dock_correction(self, map_data: Any) -> ResolvedPosition | None:
+        """Only the current floor can use the robot's docked status."""
+        status = self.coordinator.properties_api.status
+        if (
+            map_data is None
+            or status.current_map != self.map_flag
+            or not self.coordinator.is_map_position_fresh()
         ):
-            return map_content
-        return None
+            return None
+        resolved = resolve_position_trust(
+            state=status.state, position=map_data.vacuum_position, charger=map_data.charger
+        )
+        return resolved if resolved.from_dock else None
+
+    def _update_image_timestamp(self) -> bool:
+        frame = self.coordinator.live_map_frame
+        stamp = self.coordinator.last_home_update
+        if frame is not None and frame.map_flag == self.map_flag:
+            self._map_content = frame.content
+            stamp = frame.updated_at
+        content = self._map_content
+        if content is None or not content.image_content:
+            return False
+        key = (content.image_content, self._dock_correction(content.map_data))
+        if key == self._display_key:
+            return False
+        if stamp is None or (
+            self._attr_image_last_updated is not None and stamp <= self._attr_image_last_updated
+        ):
+            stamp = dt_util.utcnow()
+        self._display_key = key
+        self._attr_image_last_updated = stamp
+        return True
+
+    @callback
+    def _handle_live_map_update(self) -> None:
+        if self._update_image_timestamp():
+            self.async_write_ha_state()
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -101,11 +147,7 @@ class RoborockMap(RoborockCoordinatedEntityV1, ImageEntity):
 
         If the coordinator has updated the map, we can update the image.
         """
-        if self.coordinator.data is None or (map_content := self._map_content) is None:
-            return
-        if self.cached_map != map_content.image_content:
-            self.cached_map = map_content.image_content
-            self._attr_image_last_updated = self.coordinator.last_home_update
+        self._update_image_timestamp()
         super()._handle_coordinator_update()
 
     async def async_image(self) -> bytes | None:
@@ -124,7 +166,9 @@ class RoborockMap(RoborockCoordinatedEntityV1, ImageEntity):
 
         image = map_content.image_content
         map_data = map_content.map_data
-        resolved = self.coordinator.resolve_vacuum_position()
+        resolved = self._dock_correction(map_data)
+        if resolved is None:
+            return image
 
         drawn = (
             None
@@ -133,7 +177,7 @@ class RoborockMap(RoborockCoordinatedEntityV1, ImageEntity):
         )
 
         cache_key = (
-            id(map_content.raw_api_response),
+            map_content.raw_api_response,
             drawn,
             resolved.x,
             resolved.y,

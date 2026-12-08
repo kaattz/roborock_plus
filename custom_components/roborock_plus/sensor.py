@@ -599,11 +599,21 @@ class RoborockSensorEntity(RoborockCoordinatedEntityV1, SensorEntity):
             is_dock_entity=description.is_dock_entity,
         )
 
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if self.entity_description.key == "status":
+            self.async_on_remove(
+                self.coordinator.display_status.add_update_listener(self.async_write_ha_state)
+            )
+
     @property
     def native_value(self) -> StateType | datetime.datetime:
         """Return the value reported by the sensor."""
         if self.coordinator.data is None:
             return None
+        if self.entity_description.key == "status":
+            state = self.coordinator.display_status.state
+            return state.display_name if state is not None else None
         return self.entity_description.value_fn(self.coordinator.data)
 
 

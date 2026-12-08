@@ -277,15 +277,6 @@ def test_ownership_allows_a_robot_holding_its_own_door(config):
     config.validate_binding_ownership({"enabled": False}, duid="v1", entry_id="entry", entries=entries)
 
 
-def test_the_retired_legacy_ownership_check_is_a_no_op(config):
-    """The flat guard is gone, so its ownership check must not reject anything."""
-    legacy = {"garage_guard_enabled": True, "garage_door_entity_id": "cover.garage"}
-    config.validate_legacy_guard_ownership(legacy, entry_id="entry", entries=[("entry", legacy, ("v1", "other"))])
-    owner = ("new", {"garage_bindings": {"third": binding()}}, ("third",))
-    config.validate_legacy_guard_ownership(
-        legacy, entry_id="entry", entries=[("entry", legacy, ("v1", "other")), owner])
-
-
 @pytest.mark.parametrize("version", [True, "1", 1.0, None])
 def test_configuration_version_is_an_integer_not_a_coercion(config, version):
     with pytest.raises(config.GarageConfigError, match="unsupported_configuration_version"):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
@@ -14,7 +15,7 @@ from .entity import RoborockEntity
 
 GARAGE_PHASES = (
     "idle", "opening", "outside", "closing", "closed_outside",
-    "pausing_return", "resuming_return", "pausing_exit", "controlled_exit", "blocked",
+    "pausing_return", "resuming_return", "pausing_exit", "controlled_exit", "blocked", "held_at_door",
 )
 BINARY_KEYS = (
     "garage_open_confirmed", "garage_closed_confirmed",
@@ -149,6 +150,16 @@ class GaragePhaseSensor(GarageDiagnosticEntity, SensorEntity):
     @property
     def native_value(self) -> str:
         return self._phase
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        attributes = super().extra_state_attributes
+        if timing := getattr(self._controller, "return_pause_timing", None):
+            attributes["return_pause_timing"] = {
+                name: datetime.fromtimestamp(value, UTC).isoformat() if value is not None else None
+                for name, value in timing.items()
+            }
+        return attributes
 
 
 def build_garage_binary_entities(coordinators: Iterable[Any]) -> list[GarageBinarySensor]:

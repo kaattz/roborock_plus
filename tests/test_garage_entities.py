@@ -13,6 +13,7 @@ These tests pin the meanings that a household actually sees.
 
 import ast
 from collections.abc import Mapping
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,6 +57,8 @@ def entities():
         "SensorDeviceClass": SimpleNamespace(ENUM="enum"),
         "EntityCategory": SimpleNamespace(DIAGNOSTIC="diagnostic"),
         "Mapping": Mapping,
+        "UTC": UTC,
+        "datetime": datetime,
         "callback": lambda fn: fn,
     }
     exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), scope)
@@ -170,6 +173,18 @@ def test_phase_attributes_expose_evidence_without_a_session(entities):
     assert attrs["open_source"] == "position"
     assert attrs["open_quality"] == "confirmed"
     assert "session_id" not in attrs, 'task attribution was removed from the design'
+
+
+def test_phase_exposes_a_snapshot_of_return_pause_times(entities):
+    rt = runtime()
+    sensor = entities.build_garage_sensor_entities([coordinator(runtime=rt)])[0]
+    rt.controller.return_pause_timing = {
+        "sent_at": 100., "ack_at": 101., "push_at": None, "confirmed_at": 109.85}
+    snapshot = sensor.extra_state_attributes["return_pause_timing"]
+    assert snapshot["push_at"] is None
+    assert snapshot["confirmed_at"] == "1970-01-01T00:01:49.850000+00:00"
+    rt.controller.return_pause_timing["push_at"] = 103.
+    assert snapshot["push_at"] is None
 
 
 @pytest.mark.parametrize("phase", ["idle", "opening", "outside", "closing",

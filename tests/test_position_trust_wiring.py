@@ -79,7 +79,8 @@ class TestServiceWiring:
         assert source.count("self.coordinator.note_map_position_sample()") == 2
         assert "        if refreshed:\n            self.coordinator.note_map_position_sample()\n" in source
         assert (
-            "        if await self._async_try_refresh_map_content(map_content_trait):\n"
+            "        map_read_succeeded = await self._async_try_refresh_map_content(map_content_trait)\n"
+            "        if map_read_succeeded:\n"
             "            self.coordinator.note_map_position_sample()\n"
         ) in source
 
@@ -100,12 +101,15 @@ class TestServiceWiring:
 
     def test_editor_context_resolves_before_the_map_guard(self) -> None:
         """`resolved` is used by the result dict, so it must bind unconditionally."""
-        source = _read("vacuum.py")
-        marker = "        resolved = self.coordinator.resolve_vacuum_position()\n"
-        assert marker in source
-        assert source.index(marker) < source.index(
-            "        if map_content_trait.map_data is not None:\n"
-        )
+        import asyncio
+        from test_door_sweep_services import editor_entity
+
+        entity, context, _ = editor_entity(map_read=False)
+        entity.coordinator.properties_api.map_content.map_data = None
+        result = asyncio.run(context(entity, prepare_candidate=False))
+        assert result["current_position"] is None
+        assert result["position_source"] == "docked_at_charger"
+        assert result["position_trusted"] is True
 
     def test_editor_context_reports_provenance(self) -> None:
         source = _read("vacuum.py")
@@ -128,7 +132,8 @@ class TestImageWiring:
 
     def test_image_entity_passes_the_resolved_position(self) -> None:
         source = _read("image.py")
-        assert "resolved = self.coordinator.resolve_vacuum_position()" in source
+        assert "resolved = self._dock_correction(map_data)" in source
+        assert "position=map_data.vacuum_position, charger=map_data.charger" in source
         assert "resolved_x=resolved.x,\n" in source
         assert "resolved_y=resolved.y,\n" in source
         assert "trusted=resolved.trusted," in source
@@ -169,7 +174,7 @@ class TestImageWiring:
     def test_image_cache_key_covers_every_rendering_input(self) -> None:
         source = _read("image.py")
         for field in (
-            "id(map_content.raw_api_response),",
+            "map_content.raw_api_response,",
             "drawn,",
             "resolved.x,",
             "resolved.y,",

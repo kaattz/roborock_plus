@@ -1,30 +1,9 @@
-"""Garage door control driven by where the robot is, not by which task it is.
+"""Garage door control based on observed robot and door state.
 
-Why this exists
----------------
-The previous design tried to prove "this is the task I authorised" before acting:
-task ids, clean-counter baselines, correlation flags, cancel requests. That
-answers a question this household never asks -- every clean command enters
-through Home Assistant, so a task is authorised by construction. The machinery
-only produced latches: three times the controller refused to work on an idle,
-docked robot until someone pressed reset, and reset itself was blocked by the
-same record.
-
-What it does instead
---------------------
-Two rules, both about physical facts:
-
-* opening is **proactive** -- the door is opened and confirmed before a clean
-  command is sent, because waiting to observe ``cleaning`` means the robot has
-  already moved. Measured 2026-10-23: pausing it mid-manoeuvre in a narrow
-  opening leaves it spinning in place, never getting out.
-* closing is **reactive** -- closed only after the robot is confirmed past the
-  danger zone, or after the task ends with the robot docked.
-
-Nothing latches. When the door feedback is unusable the controller declines to
-act and waits; the next good sample resumes normal operation with no operator
-step in between. There is deliberately no reset entry, because there is nothing
-to release.
+Departure opens the door before releasing the robot. Return opening additionally
+requires an observed pause and verified clearance. A failed return stays held;
+new observations alone cannot retry it. Closing retains the existing departure
+and dock-completion rules, with no door movement while a return is held.
 """
 
 from __future__ import annotations
@@ -45,6 +24,21 @@ RETURNING_STATES = frozenset({'returning_home', 'docking', 'going_to_wash_the_mo
 
 #: Robot states in which it is provably not moving and not cleaning.
 PARKED_STATES = frozenset({'charging', 'charging_complete', 'idle'})
+
+#: Robot states in which it is actively cleaning away from the dock.
+ACTIVE_CLEANING_STATES = frozenset({'cleaning', 'segment_cleaning', 'zoned_cleaning', 'spot_cleaning'})
+
+#: Minimum confirmed distance from the door sweep (or danger zone) before closing behind a departing robot.
+DEPARTURE_CLOSE_MIN_DISTANCE_MM = 1500.0
+
+#: Continuous stable duration beyond the safe distance before closing.
+DEPARTURE_CLOSE_SETTLE_SECONDS = 15.0
+
+#: Distinct position/status samples required during the departure settle window.
+DEPARTURE_CLOSE_MIN_SAMPLES = 2
+
+#: Distance below which an in-flight departure close must abort (stop door + pause robot).
+DEPARTURE_CLOSE_ABORT_DISTANCE_MM = 800.0
 
 
 class GarageControlError(ValueError):
@@ -78,6 +72,12 @@ class GarageController:
         close_allowed: Callable[[], bool],
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        utc: Callable[[], float] = time.time,
+        passage_clearance: Callable[[], str | None] | None = None,
+        prepare_passage_clearance: Callable[[], Awaitable[None]] | None = None,
+        read_return_status: Callable[[], Awaitable[None]] | None = None,
+        departure_distance_mm: Callable[[], float | None] | None = None,
+        stop_door: Callable[[], Awaitable[Any]] | None = None,
     ) -> None:
         self.binding = dict(binding)
         self.door_observation = door_observation
@@ -86,6 +86,30 @@ class GarageController:
         self.close_allowed = close_allowed
         self.clock = clock
         self.sleep = sleep
+        self.utc = utc
+        self.passage_clearance = passage_clearance or (lambda: 'position_unverifiable')
+        self.prepare_passage_clearance = prepare_passage_clearance
+        self.read_return_status = read_return_status
+        self.departure_distance_mm = departure_distance_mm
+        self.stop_door = stop_door
+        self._departure_clear_since: float | None = None
+        self._departure_clear_samples: set[Any] = set()
+        self._return_pause = False
+        self._pause_loss_reason = 'return_context_lost'
+        self.held_at_door = False
+        self._pause_owned = False
+        self._pause_pending = False
+        self._pause_seen = False
+        self.return_pause_observation = 0
+        self._pause_map: Any = None
+        self._dock_revoked_at: float | None = None
+        self._pause_started: float | None = None
+        self.return_pause_timing: dict[str, float | None] | None = None
+        self._return_pause_push: asyncio.Event | None = None
+        self._pause_before: Any = None
+        self._command_epoch = 0
+        self._pause_epoch = -1
+        self._manual_return_dispatch: tuple[Any, float] | None = None
 
         self.evidence = DoorEvidence(self.binding)
         self.phase = 'idle'
@@ -128,7 +152,57 @@ class GarageController:
     def refresh(self) -> None:
         """Re-read both sides. Never commands anything."""
         self.robot = self.robot_observation()
+        map_flag = getattr(self.robot, 'map_flag', None)
+        # While pause is pending, the scalar snapshot may predate a paused push.
+        if self._pause_owned or (self._pause_pending and map_flag != self._pause_map):
+            self.observe_live_status(self.robot_state(), map_flag)
         self.state = self._observe_door()
+
+    def observe_live_status(self, state: str, map_flag: Any) -> None:
+        """Revoke on movement or map changes; never grant pause ownership."""
+        if state not in ('charging', 'charging_complete'):
+            self._dock_revoked_at = self.utc()
+        if not (self._pause_pending or self._pause_owned):
+            return
+        if (map_flag != self._pause_map
+                or (state != 'paused' and (self._pause_seen or self._pause_owned))):
+            if self._return_pause:
+                if map_flag != self._pause_map:
+                    self._pause_loss_reason = 'return_map_changed'
+                elif state == 'unknown':
+                    self._pause_loss_reason = 'return_status_unavailable'
+                else:
+                    self._pause_loss_reason = 'return_robot_moved'
+            self.cancel_return()
+            self.hold_at_door(self._pause_loss_reason)
+        elif state == 'paused' and not self._pause_seen:
+            self._pause_seen = True
+            if self.phase == 'pausing_return':
+                self.return_pause_observation += 1
+
+    def observe_status_sample(self) -> None:
+        """Only a poll started after departure can restore docked permission."""
+        self.observe_live_status(self.robot_state(), getattr(self.robot, 'map_flag', None))
+        if (self._dock_revoked_at is not None
+                and self.robot_state() in ('charging', 'charging_complete')
+                and getattr(self.robot, 'docked', False) is True
+                and self._sample_after(None, self._dock_revoked_at)):
+            self._dock_revoked_at = None
+
+    def observe_pause_push(self) -> None:
+        """Record the first push while this return awaits or owns the pause."""
+        timing = self.return_pause_timing
+        if (self._return_pause and (self._pause_pending or (self._pause_owned and not self.held_at_door))
+                and self._pause_epoch == self._command_epoch
+                and timing is not None and timing['push_at'] is None):
+            timing['push_at'] = self.utc()
+            if self._return_pause_push is not None:
+                self._return_pause_push.set()
+
+    @property
+    def waiting_for_return_pause(self) -> bool:
+        """The outer 15 s deadline already bounds this attempt's status reads."""
+        return self._return_pause_push is not None
 
     @property
     def passage_allowed(self) -> bool | None:
@@ -172,7 +246,9 @@ class GarageController:
         )
 
     def robot_docked(self) -> bool:
-        return bool(getattr(self.robot, 'docked', False))
+        return (self._dock_revoked_at is None
+                and getattr(self.robot, 'fresh', False) is True
+                and getattr(self.robot, 'docked', False) is True)
 
     def robot_state(self) -> str:
         state = getattr(self.robot, 'state', '')
@@ -205,6 +281,8 @@ class GarageController:
         door was reopened for it, and the departure rule closed it again. Hence the
         latch.
         """
+        if self.manual_return_waiting():
+            return True
         if self.return_in_progress and not self.return_completed:
             # The latch outranks the snapshot, but not reality: a robot confirmed on
             # its dock is home, so the return it was in cannot still be in progress.
@@ -224,6 +302,23 @@ class GarageController:
     def note_return_completed(self) -> None:
         """Mark that the robot is home again, so the door is no longer its way in."""
         self.return_completed = True
+
+    def begin_manual_return(self) -> None:
+        """Latch before dispatch, with a new dock observation required."""
+        self._pause_owned = False
+        self._manual_return_dispatch = (getattr(self.robot, 'sample_id', None), self.utc())
+        self.note_return_latched()
+
+    def manual_return_waiting(self) -> bool:
+        """Hold the passage until a poll begun after dispatch proves docking."""
+        if self._manual_return_dispatch is None:
+            return False
+        previous, sent_at = self._manual_return_dispatch
+        if self.robot_docked() and self._sample_after(previous, sent_at):
+            self._manual_return_dispatch = None
+            self.note_return_completed()
+            return False
+        return True
 
     def contained_position(self) -> tuple[float, float] | None:
         """Return the trusted map coordinate, or None when it cannot be used.
@@ -316,8 +411,8 @@ class GarageController:
 
     # -- door actions --------------------------------------------------------
 
-    async def open_door(self) -> None:
-        """Open and confirm, or stand down without latching.
+    async def open_door(self, *, continuing_return: bool = False) -> None:
+        """Open and confirm only after the applicable safety checks.
 
         Called *before* a clean command. The confirmation requirement is what
         makes "proactive" safe: the robot is not released until the door is known
@@ -333,6 +428,8 @@ class GarageController:
         value the departure rule closes the door on (measured 2026-11-08 14:33:16).
         """
         self.refresh()
+        if self.held_at_door and not continuing_return:
+            raise GarageControlError('return_continue_required')
         reason = self.door_blocked_reason()
         if reason is not None:
             self.phase = 'blocked'
@@ -343,6 +440,8 @@ class GarageController:
             self.phase = 'outside'
             self.last_error = None
             return
+        if not self.robot_docked():
+            self.require_passage_clearance()
         self.phase = 'opening'
         try:
             self.evidence.invalidate('opening')
@@ -371,9 +470,15 @@ class GarageController:
             self.last_error = getattr(err, 'reason', None) or 'door_command_failed'
             raise GarageControlError(self.last_error) from err
 
-    async def close_door(self) -> None:
+    async def close_door(
+        self,
+        *,
+        on_tick: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         """Close, but only when the evidence and the household allow it."""
         self.refresh()
+        if self.held_at_door or self.manual_return_waiting():
+            raise GarageControlError('return_continue_required')
         reason = self.door_blocked_reason()
         if reason is not None:
             self.phase = 'blocked'
@@ -389,7 +494,7 @@ class GarageController:
         try:
             self.evidence.invalidate('closing')
             await self.move_door('close')
-            await self._wait_for('close')
+            await self._wait_for('close', on_tick=on_tick)
             self.last_error = None
         except GarageControlError:
             raise
@@ -398,7 +503,12 @@ class GarageController:
             self.last_error = getattr(err, 'reason', None) or 'door_command_failed'
             raise GarageControlError(self.last_error) from err
 
-    async def _wait_for(self, direction: str) -> None:
+    async def _wait_for(
+        self,
+        direction: str,
+        *,
+        on_tick: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         """Wait until the endpoint is confirmed, bounded by the operation timeout."""
         timeout = float(self.binding.get('operation_timeout_seconds', 90))
         deadline = self.clock() + timeout
@@ -407,139 +517,147 @@ class GarageController:
             self.refresh()
             if confirm():
                 return
+            if on_tick is not None:
+                await on_tick()
+                if confirm():
+                    return
             if self.clock() >= deadline:
                 raise GarageControlError(f'{direction}_not_confirmed')
             await self.sleep(0.2)
 
     # -- the reactive rules --------------------------------------------------
 
+    def _reset_departure_settle(self) -> None:
+        self._departure_clear_since = None
+        self._departure_clear_samples.clear()
+
+    def _departure_distance(self) -> float | None:
+        if self.departure_distance_mm is None:
+            return None
+        try:
+            value = self.departure_distance_mm()
+        except Exception:  # noqa: BLE001 - unreadable distance must refuse closing
+            return None
+        if type(value) not in (int, float) or not math.isfinite(value):
+            return None
+        return float(value)
+
+    def _departure_sample_key(self) -> Any:
+        pos_id = getattr(self.robot, 'position_sample_id', None)
+        if pos_id is not None:
+            return pos_id
+        return getattr(self.robot, 'sample_id', None)
+
     async def update_after_departure(
         self,
         *,
         pause: Callable[[], Awaitable[Any]] | None = None,
-        resume: Callable[[], Awaitable[Any]] | None = None,
     ) -> bool:
-        """Close once the robot is confirmed outside and the door is open.
+        """Close behind a robot once it is actively cleaning well clear of the door.
 
-        The robot is paused first. Measured 2026-10-27: it often cleans right next
-        to the dock before coming back to charge, so "outside the danger zone" and
-        "far from the door" are not the same thing. A door swinging shut behind a
-        robot that is still a few centimetres away can hit it, and a pause costs
-        nothing here -- the robot simply waits, then carries on.
-
-        Returns whether anything was decided, so the caller can stop processing.
-        Only ever closes, never opens: a slow sample can therefore not leave a
-        robot facing a shut door.
+        Never pauses a working robot just to close the door. Instead, waits until
+        the robot is actively cleaning at least 1,500 mm clear of the door sweep
+        (or danger zone) for 15 continuous seconds across distinct position
+        samples, then closes while watching for any sudden approach or return.
         """
         self.refresh()
-        if self.is_on_the_way_back():
-            # The robot is driving in, or is home with work still to do. Whatever
-            # its position says, this is not "the clean went out and the door can
-            # be shut" -- that mistake closed the door on a returning robot at
-            # 14:33:16 on 2026-11-08 and left it stuck outside.
+        if self.binding.get('task_door_mode') == 'hold_open':
+            self._reset_departure_settle()
             return False
-        if not self.robot_outside():
+        if self.held_at_door or self.is_on_the_way_back():
+            self._reset_departure_settle()
             return False
         if self.closed_confirmed():
+            self._reset_departure_settle()
             self.phase = 'closed_outside'
             return True
-        if self.door_blocked_reason() is not None:
+
+        distance = self._departure_distance()
+        sample_key = self._departure_sample_key()
+        if (not self.robot_outside()
+                or self.robot_state() not in ACTIVE_CLEANING_STATES
+                or distance is None
+                or distance < DEPARTURE_CLOSE_MIN_DISTANCE_MM
+                or sample_key is None):
+            self._reset_departure_settle()
+            return False
+
+        now = self.clock()
+        if self._departure_clear_since is None or now < self._departure_clear_since:
+            self._departure_clear_since = now
+            self._departure_clear_samples = {sample_key}
+            return False
+        self._departure_clear_samples.add(sample_key)
+        if (now - self._departure_clear_since < DEPARTURE_CLOSE_SETTLE_SECONDS
+                or len(self._departure_clear_samples) < DEPARTURE_CLOSE_MIN_SAMPLES):
+            return False
+
+        blocked = self.door_blocked_reason()
+        if blocked is not None or not self.close_allowed():
+            self.last_error = blocked or 'close_not_allowed'
             self.phase = 'blocked'
             return True
-        if pause is not None and resume is not None:
-            closed = await self._pause_open_close_resume(pause, resume)
-            # A failure to release the robot is as serious as a failure to close:
-            # the door being shut does not make a robot standing still a success.
-            release_failed = self.phase == 'blocked'
-        else:
-            try:
-                await self.close_door()
-                closed = True
-            except GarageControlError as err:
-                self.last_error = err.reason
-                self.phase = 'blocked'
-                closed = False
-            release_failed = False
-        # The phase reflects what actually happened: reporting "closed_outside"
-        # after a refused close would tell the next tick a lie and hide the fact
-        # that the door is still open.
-        if closed and not release_failed:
-            self.task_in_progress = False
-            self.phase = 'closed_outside'
-        else:
-            # Never overwrite a reason that explains the failure. `close_door()`
-            # clears `last_error` on its success path, and the resume step may have
-            # set a more serious one (`resume_failed` leaves the robot standing
-            # still). Replacing either with a bare 'blocked' hides the cause.
-            self.phase = 'blocked'
-            if self.last_error is None:
-                self.last_error = 'close_not_confirmed'
+
+        epoch = self._command_epoch
+
+        async def abort_close(reason: str, *, pause_robot: bool) -> None:
+            if self.stop_door is not None:
+                try:
+                    await self.stop_door()
+                except Exception as err:  # noqa: BLE001 - still pause and hold
+                    _LOGGER.warning('Could not stop closing door after %s: %s', reason, err)
+            if pause_robot and pause is not None:
+                try:
+                    await pause()
+                except Exception as err:  # noqa: BLE001 - still hold and alert
+                    _LOGGER.warning('Could not pause robot after %s: %s', reason, err)
+            self.hold_at_door(reason)
+            raise GarageControlError(reason)
+
+        async def watch_closing() -> None:
+            if epoch != self._command_epoch:
+                await abort_close('return_context_lost', pause_robot=False)
+            if self.held_at_door:
+                await abort_close(self.last_error or 'return_context_lost', pause_robot=False)
+            current_distance = self._departure_distance()
+            approaching = (
+                self.is_returning()
+                or self.is_on_the_way_back()
+                or getattr(self.robot, 'outside_danger_zone', None) is False
+                or (current_distance is not None and current_distance < DEPARTURE_CLOSE_ABORT_DISTANCE_MM)
+            )
+            if approaching:
+                await abort_close('close_aborted_robot_approaching', pause_robot=True)
+
+        self._reset_departure_settle()
+        try:
+            await self.close_door(on_tick=watch_closing)
+        except GarageControlError as err:
+            reason = 'return_context_lost' if epoch != self._command_epoch else err.reason
+            if not self.held_at_door:
+                if epoch != self._command_epoch and self.stop_door is not None:
+                    try:
+                        await self.stop_door()
+                    except Exception as stop_err:  # noqa: BLE001
+                        _LOGGER.warning('Could not stop closing door after %s: %s', reason, stop_err)
+                self.hold_at_door(reason)
+            return True
+
+        if epoch != self._command_epoch:
+            self.hold_at_door('return_context_lost')
+            return True
+        if not self.closed_confirmed():
+            self.hold_at_door('close_not_confirmed')
+            return True
+        self.phase = 'closed_outside'
         return True
 
-    async def _pause_open_close_resume(
-        self,
-        pause: Callable[[], Awaitable[Any]],
-        resume: Callable[[], Awaitable[Any]],
-    ) -> bool:
-        """Hold the robot still for the moment the door is moving.
-
-        The pause must be observed before the door is told to move: a door
-        commanded while the robot is still driving is exactly the collision this
-        is meant to prevent. If the pause cannot be confirmed the door is left
-        open -- an open door is merely untidy, a door closing on a moving robot is
-        damage.
-
-        The release runs even when the close fails, and a failure of the release
-        itself is recorded instead of being swallowed. Measured 2026-11-08
-        14:33:50: the robot was paused, the close did not go through, and no
-        resume followed -- it stood still until someone noticed.
-
-        Returns whether the door ended up closed.
-        """
-        self.phase = 'pausing_exit'
-        await pause()
-        if not await self._confirm_pause():
-            # Not confirmed stopped: no door movement and no resume. See
-            # `update_returning` for why releasing here is the wrong trade.
-            self.phase = 'blocked'
-            self.last_error = 'pause_not_observed'
-            return False
-        closed = False
-        close_error: str | None = None
-        try:
-            await self.close_door()
-            closed = True
-        except GarageControlError as err:
-            close_error = err.reason
-            self.last_error = err.reason
-            self.phase = 'blocked'
-        finally:
-            # Released even when closing failed: a robot left standing still
-            # forever is a worse outcome than an open door. A failure here is the
-            # more serious one, so it takes precedence in `last_error`.
-            try:
-                await resume()
-            except Exception as err:  # noqa: BLE001 - reported, never swallowed
-                reason = getattr(err, 'reason', None) or 'resume_failed'
-                _LOGGER.error(
-                    'Garage could not release the paused robot (%s) after an exit '
-                    'attempt that %s; it is still paused',
-                    reason,
-                    'closed the door' if closed else f'failed to close ({close_error})',
-                )
-                self.last_error = reason
-                self.phase = 'blocked'
-        return closed
-
-    #: How long a pause command gets to show up in the robot's own status.
-    #:
-    #: One status poll is not enough: the sample read straight after the command is
-    #: usually the one taken *before* it. Measured 2026-11-08 15:19:49 -- the
-    #: robot was paused, the integration read a stale `returning_home`, declared
-    #: `pause_not_observed`, and stopped. Five seconds covers several polls at the
-    #: one-second local cadence and is still far shorter than any door travel.
+    #: Departure pause, later status rechecks and return resume keep their own window.
     PAUSE_CONFIRM_TIMEOUT_SECONDS = 5.0
     PAUSE_CONFIRM_POLL_SECONDS = 0.2
+    # From dispatch of app_pause through the first verified return status.
+    RETURN_PAUSE_TIMEOUT_SECONDS = 15.0
+    RETURN_PAUSE_MAX_READS = math.ceil(RETURN_PAUSE_TIMEOUT_SECONDS / PAUSE_CONFIRM_POLL_SECONDS) + 2
 
     #: How many times the pause confirmation may re-read the status before giving
     #: up, independent of the clock.
@@ -550,7 +668,7 @@ class GarageController:
     #: the loop terminate on its own terms, which is what a safety wait must do.
     PAUSE_CONFIRM_MAX_READS = 60
 
-    async def _confirm_pause(self) -> bool:
+    async def _confirm_pause(self, return_deadline: float | None = None) -> bool:
         """Wait until the robot's own status says it is paused.
 
         Returns whether the pause was observed. The caller must not move the door
@@ -562,15 +680,190 @@ class GarageController:
         Waiting at all is the fix for 2026-11-08 15:19:49, where a single lagging
         sample was read as "the pause failed" while the robot had in fact stopped.
         """
-        deadline = self.clock() + self.PAUSE_CONFIRM_TIMEOUT_SECONDS
-        for _ in range(self.PAUSE_CONFIRM_MAX_READS):
-            self.refresh()
-            if self.robot_state() == 'paused':
-                return True
-            if self.clock() >= deadline:
+        deadline = (self.clock() + self.PAUSE_CONFIRM_TIMEOUT_SECONDS
+                    if return_deadline is None else return_deadline)
+        max_reads = self.PAUSE_CONFIRM_MAX_READS if return_deadline is None else self.RETURN_PAUSE_MAX_READS
+        for _ in range(max_reads):
+            if return_deadline is not None and self.clock() >= deadline:
                 return False
-            await self.sleep(self.PAUSE_CONFIRM_POLL_SECONDS)
+            push = self._return_pause_push
+            if push is not None:
+                push.clear()
+            if self.phase == 'pausing_return' and self.read_return_status is not None:
+                await self.read_return_status()
+            if self._pause_epoch != self._command_epoch:
+                raise GarageControlError(self._pause_loss_reason)
+            self.refresh()
+            if return_deadline is not None and self.clock() >= deadline:
+                return False
+            if push is not None and push.is_set():
+                # The coordinator can queue or retry GET_STATUS internally. Use
+                # its actual request start, not the time this coroutine entered.
+                started = getattr(self.robot, 'sample_started_utc', None)
+                push_at = self.return_pause_timing['push_at']
+                if push_at is None or not isinstance(started, (int, float)) or not started > push_at:
+                    continue
+            if (self.robot_state() == 'paused'
+                    and (self._pause_started is None or self._sample_after(
+                        self._pause_before, self._pause_started))):
+                return True
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                return False
+            delay = min(self.PAUSE_CONFIRM_POLL_SECONDS, remaining)
+            if push is None or self.read_return_status is None:
+                await self.sleep(delay)
+            else:
+                try:
+                    async with asyncio.timeout(delay):
+                        await push.wait()
+                except TimeoutError:
+                    pass  # The regular status poll is due.
         return False
+
+    def _sample_after(self, previous: Any, sent_at: float) -> bool:
+        """A status request begun after the command, not an old in-flight poll."""
+        sample = getattr(self.robot, 'sample_id', None)
+        started = getattr(self.robot, 'sample_started_utc', None)
+        return bool(
+            getattr(self.robot, 'fresh', False) is True
+            and isinstance(sample, (int, float)) and not isinstance(sample, bool)
+            and math.isfinite(sample) and sample != previous
+            and isinstance(started, (int, float)) and not isinstance(started, bool)
+            and math.isfinite(started) and sent_at <= started <= sample <= self.utc()
+        )
+
+    def hold_at_door(self, reason: str) -> None:
+        self.held_at_door = True
+        self.phase = 'held_at_door'
+        self.last_error = reason
+
+    def cancel_return(self) -> None:
+        """Revoke an in-flight permit before a user stop can race with resume."""
+        return_unfinished = self.return_in_progress and not self.return_completed
+        self._command_epoch += 1
+        self._pause_owned = False
+        self._pause_pending = False
+        self._manual_return_dispatch = None
+        self.return_in_progress = False
+        self._reset_departure_settle()
+        if (return_unfinished or self.held_at_door
+                or self.phase in ('pausing_return', 'opening', 'resuming_return')):
+            self.hold_at_door('return_context_lost')
+
+    async def pause_for_passage(
+        self, pause: Callable[[], Awaitable[Any]], *, phase: str = 'pausing_return',
+    ) -> None:
+        self.refresh()
+        self._pause_before = getattr(self.robot, 'sample_id', None)
+        self._pause_started = self.utc()
+        self._pause_epoch = self._command_epoch
+        self._return_pause = phase == 'pausing_return'
+        self._pause_loss_reason = 'return_context_lost'
+        self._pause_owned = False
+        self._pause_pending = True
+        self._pause_seen = False
+        self._pause_map = getattr(self.robot, 'map_flag', None)
+        self.phase = phase
+        deadline = None
+        timing: dict[str, float | None] | None = None
+        if self._return_pause:
+            deadline = self.clock() + self.RETURN_PAUSE_TIMEOUT_SECONDS
+            self._return_pause_push = asyncio.Event()
+            self.return_pause_timing = timing = {
+                'sent_at': self._pause_started, 'ack_at': None, 'push_at': None, 'confirmed_at': None,
+            }
+        timeout = asyncio.timeout(self.RETURN_PAUSE_TIMEOUT_SECONDS if self._return_pause else None)
+        try:
+            async with timeout:
+                await pause()
+                if timing is not None:
+                    timing['ack_at'] = self.utc()
+                if self._pause_epoch != self._command_epoch:
+                    raise GarageControlError(self._pause_loss_reason)
+                confirmed = await self._confirm_pause(deadline)
+            if self._pause_epoch != self._command_epoch:
+                raise GarageControlError(self._pause_loss_reason)
+            if not confirmed:
+                self.hold_at_door('pause_not_observed')
+                raise GarageControlError('pause_not_observed')
+            self._pause_owned = True
+            if timing is not None and self.read_return_status is not None:
+                timing['confirmed_at'] = self.utc()
+        except GarageControlError:
+            raise
+        except Exception as err:
+            if timeout.expired():
+                self.hold_at_door('pause_not_observed')
+                raise GarageControlError('pause_not_observed') from err
+            # The pause RPC may have reached the robot even when its reply is lost.
+            raise GarageControlError('return_command_failed') from err
+        finally:
+            self._pause_pending = False
+            self._return_pause_push = None
+
+    def passage_context_valid(self) -> bool:
+        """A read or door action belongs only to our still-observed pause."""
+        self.refresh()
+        return (self._pause_owned and self._pause_epoch == self._command_epoch
+                and self.robot_state() == 'paused'
+                and getattr(self.robot, 'fresh', False) is True)
+
+    def require_passage_clearance(self) -> None:
+        """Recheck the owned pause and prepared geometry before each action."""
+        if not self.passage_context_valid():
+            reason = self._pause_loss_reason
+        else:
+            reason = self.passage_clearance()
+        if reason is not None:
+            self.hold_at_door(reason)
+            raise GarageControlError(reason)
+
+    async def recheck_return_clearance(self) -> None:
+        """After map I/O or door travel, acquire new pause evidence before acting."""
+        if not self._pause_owned or self._pause_epoch != self._command_epoch:
+            raise GarageControlError(self._pause_loss_reason)
+        if self.read_return_status is not None:
+            await self.read_return_status()
+        self.require_passage_clearance()
+
+    async def continue_return(self, *, resume: Callable[[], Awaitable[Any]]) -> None:
+        """An explicit retry; neither reset nor a new position can call this."""
+        self.refresh()
+        if not self.return_in_progress or not self._pause_owned:
+            raise GarageControlError('return_context_lost')
+        await self._finish_return(resume)
+
+    async def _finish_return(self, resume: Callable[[], Awaitable[Any]]) -> None:
+        try:
+            if self.prepare_passage_clearance is not None:
+                await self.prepare_passage_clearance()
+            await self.recheck_return_clearance()
+            await self.open_door(continuing_return=True)
+            await self.recheck_return_clearance()
+            if not self.open_confirmed():
+                raise GarageControlError('open_not_confirmed')
+            previous = getattr(self.robot, 'sample_id', None)
+            sent_at = self.utc()
+            self.phase = 'resuming_return'
+            self._pause_owned = False  # the permission is consumed even if resume fails
+            await resume()
+            deadline = self.clock() + self.PAUSE_CONFIRM_TIMEOUT_SECONDS
+            for _ in range(self.PAUSE_CONFIRM_MAX_READS):
+                self.refresh()
+                if (self._pause_epoch == self._command_epoch
+                        and self.is_returning() and self._sample_after(previous, sent_at)):
+                    self.held_at_door = False
+                    self.last_error = None
+                    return
+                if self.clock() >= deadline:
+                    break
+                await self.sleep(self.PAUSE_CONFIRM_POLL_SECONDS)
+            raise GarageControlError('resume_not_observed')
+        except Exception as err:
+            reason = getattr(err, 'reason', None) or 'return_command_failed'
+            self.hold_at_door(reason)
+            raise GarageControlError(reason) from err
 
     async def update_returning(
         self,
@@ -592,47 +885,18 @@ class GarageController:
         stopped, and the sequence gave up with the door shut and the robot paused.
         """
         self.refresh()
-        if not self.is_returning():
-            return
-        if self.open_confirmed():
-            # Already open: nothing to do, but the return is still under way, so
-            # latch it -- otherwise a later tick sees `paused` and shuts the door.
-            self.note_return_latched()
+        if self.held_at_door or not self.is_returning():
             return
         self.note_return_latched()
-        self.phase = 'pausing_return'
-        await pause()
-        if not await self._confirm_pause():
-            # Not confirmed stopped. The door is not touched and the robot is NOT
-            # resumed: an unconfirmed stop may still be a moving robot, and a
-            # resume would send it at a door that never opened. It waits for a
-            # human, which is inconvenient and safe.
-            self.phase = 'blocked'
-            self.last_error = 'pause_not_observed'
-            raise GarageControlError('pause_not_observed')
-        self.phase = 'opening'
+        if self.open_confirmed():
+            return
         try:
-            await self.open_door()
-        except GarageControlError:
-            # The pause above was confirmed, so the robot is provably stopped --
-            # but the door is NOT confirmed open, so it is deliberately not
-            # resumed (see AGENTS.md: an unconfirmed door stops the sequence and
-            # raises a warning). What must not happen is the state this left on
-            # 2026-11-12: phase stayed `opening` with `last_error=None`, so
-            # `garage_problem` read "off" and nothing anywhere said the robot was
-            # stranded. `blocked` is the honest phase for "the door cannot be
-            # acted on", and it makes the problem sensor light up.
-            self.phase = 'blocked'
-            if self.last_error is None:
-                self.last_error = 'open_not_confirmed'
-            raise
-        self.phase = 'resuming_return'
-        await resume()
-        # Deliberately not 'outside'. That value means "a clean is running beyond
-        # the door", and the departure rule closes on it -- which is how the door
-        # was shut on a robot driving home at 14:33:16 on 2026-11-08. The return
-        # stays in its own phase until the robot is docked.
-        self.phase = 'resuming_return'
+            await self.pause_for_passage(pause)
+            await self._finish_return(resume)
+        except Exception as err:
+            reason = getattr(err, 'reason', None) or 'return_command_failed'
+            self.hold_at_door(reason)
+            raise GarageControlError(reason) from err
 
     async def sequence_finished(self) -> bool:
         """Advance one running clean. Returns whether the sequence is over.
@@ -656,6 +920,8 @@ class GarageController:
         # snapshot, which is how a robot reported as cleaning was once mistaken for one
         # that had finished.
         self.refresh()
+        if self.held_at_door or self.manual_return_waiting():
+            return False
         if not self.task_in_progress:
             # No clean of ours is running, so this table does not apply at all: the door
             # belongs to the household, whatever position it is in.
@@ -690,9 +956,11 @@ class GarageController:
             self.task_in_progress = False
             self.phase = 'idle'
             return True
-        if self.door_blocked_reason() is not None:
+        reason = self.door_blocked_reason()
+        if reason is not None:
             # Cannot read the door. Do not act on a guess; the sequence ends anyway so
             # a stuck sensor cannot keep a caller blocked for hours.
+            self.last_error = reason
             self.phase = 'blocked'
             self.task_in_progress = False
             return True

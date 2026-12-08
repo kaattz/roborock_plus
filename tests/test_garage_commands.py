@@ -79,10 +79,13 @@ def _coordinator():
     )
 
 
-def _runtime():
+def _runtime(issues=None):
+    issues = [] if issues is None else issues
     return GarageRuntime(
-        NS(states=NS(get=lambda _: None), services=NS(), bus=NS(), data={}),
+        NS(states=NS(get=lambda _: None), services=NS(),
+           bus=NS(async_fire=lambda event, data: issues.append((event, data))), data={}),
         _coordinator(), _binding(), store=None, zone_provider=lambda: None,
+        utc=lambda: 1000.0,
     )
 
 
@@ -145,25 +148,25 @@ def test_a_direct_command_reaches_the_transport_untouched():
 def test_a_clean_command_never_reaches_the_device_without_a_door(command):
     """With no usable door evidence a clean must be refused, not relayed.
 
-    ``app_charge`` is deliberately absent: sending the robot home does not need
-    the door open, and refusing it would strand the robot outside.
+    Explicit return from outside is covered separately by the charge tests.
     """
     device = []
+    issues = []
 
     async def transport():
         device.append('device')
         return {'ok': True}
 
     try:
-        asyncio.run(_runtime().async_send(command, transport))
+        asyncio.run(_runtime(issues).async_send(command, transport))
     except GarageControlError:
         pass
     assert device == [], f'{command} bypassed the garage sequence'
+    assert issues[-1][1]['reason'] == 'feedback_unavailable'
 
 
-def test_app_charge_is_relayed_without_touching_the_door():
-    """Driving home is always allowed: the door is only needed on the way back in,
-    which is handled by the return rule, not by blocking the command."""
+def test_app_charge_while_docked_is_a_noop():
+    """An already docked robot needs no passage through the door."""
     device = []
 
     async def transport():
@@ -171,4 +174,4 @@ def test_app_charge_is_relayed_without_touching_the_door():
         return {'ok': True}
 
     asyncio.run(_runtime().async_send('app_charge', transport))
-    assert device == ['device']
+    assert device == []

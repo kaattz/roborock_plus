@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 CONF_GARAGE_BINDINGS = "garage_bindings"
+INITIALIZED_KEY = "garage_initialized_duids"
 CONF_GARAGE_CONTROL_VERSION = "garage_control_version"
 GARAGE_CONTROL_VERSION = 1
 
@@ -24,12 +25,36 @@ NUMERIC_RANGES = {
     "position_settle_seconds": (0, 60),
     "operation_timeout_seconds": (1, 1800),
     "dock_settle_seconds": (1, 300),
-    "controlled_exit_x": (0, 65535),
-    "controlled_exit_y": (0, 65535),
     "controlled_exit_distance_mm": (1, 65535),
     "controlled_exit_timeout_seconds": (10, 300),
 }
 EVIDENCE_SOURCES = ("contact", "position", "timed")
+
+# Physical dimensions deliberately have no invented defaults. A partial draft is
+# editable, but it cannot create a runtime door-sweep model.
+DOOR_TYPES = ("unconfigured", "swing_single", "swing_double", "lift_up")
+DOOR_SWEEP_SIDES = ("outside", "inside", "both")
+DOOR_HINGE_SIDES = ("left", "right")
+DOOR_NUMERIC_RANGES = {
+    "parked_body_to_door_gap_mm": (0, 65535),
+    "door_heading_deg": (0, 360),  # upper endpoint excluded by validation
+    "dock_to_door_mm": (0, 65535),
+    "door_lateral_offset_mm": (-65535, 65535),
+    "door_width_mm": (0, 65535),
+    "door_leaf_width_mm": (0, 65535),
+    "door_left_leaf_width_mm": (0, 65535),
+    "door_right_leaf_width_mm": (0, 65535),
+    "door_panel_height_mm": (0, 65535),
+    "robot_diameter_mm": (0, 65535),
+    "safety_margin_mm": (0, 65535),
+}
+DOOR_GEOMETRY_FIELDS = (
+    "geometry_schema", "parked_body_to_door_gap_mm",
+    "door_type", "door_heading_deg", "dock_to_door_mm", "door_lateral_offset_mm",
+    "door_width_mm", "door_leaf_width_mm", "door_hinge_side",
+    "door_left_leaf_width_mm", "door_right_leaf_width_mm", "door_panel_height_mm",
+    "door_sweep_side", "robot_diameter_mm", "safety_margin_mm",
+)
 
 # Controlled exit: drive the robot straight out of the cabinet before a clean
 # command, close the door at the waypoint, then start cleaning.
@@ -65,12 +90,6 @@ CONTROLLED_EXIT_FIELDS = (
     "controlled_exit_direction",
     "controlled_exit_timeout_seconds",
 )
-
-#: How far a re-derived waypoint may sit off the axis before the migration logs a
-#: warning. The new model cannot express a lateral offset, so a legacy waypoint
-#: that is mostly sideways loses its sideways component when converted. One robot
-#: body width is the point past which that matters; below it the error is noise.
-CONTROLLED_EXIT_LATERAL_WARN_MM = 1000
 
 
 def resolve_exit_direction(
@@ -220,6 +239,77 @@ class GarageConfigError(ValueError):
         super().__init__(reason if field is None else f"{reason}: {field}")
 
 
+class DoorSweepError(GarageConfigError):
+    """An unavailable or invalid physical door-sweep model."""
+
+
+def validate_door_parameters(binding: Mapping[str, Any], *, complete: bool = False) -> dict[str, Any]:
+    """Copy geometry fields, rejecting bad supplied values even in drafts.
+
+    Missing values are allowed only while editing. This never fabricates a door
+    type, equal double leaves, a zero offset or a robot diameter.
+    """
+    if not isinstance(binding, Mapping):
+        raise DoorSweepError("invalid_door_geometry")
+    result = {key: binding[key] for key in DOOR_GEOMETRY_FIELDS if key in binding}
+    if 'geometry_schema' in result and (type(result['geometry_schema']) is not int
+                                         or result['geometry_schema'] != 2):
+        raise DoorSweepError('geometry_calibration_update_required', 'geometry_schema')
+    for key, choices in (("door_type", DOOR_TYPES), ("door_hinge_side", DOOR_HINGE_SIDES),
+                         ("door_sweep_side", DOOR_SWEEP_SIDES)):
+        if key in result and result[key] not in choices:
+            raise DoorSweepError("invalid_door_geometry", key)
+    for key, (minimum, maximum) in DOOR_NUMERIC_RANGES.items():
+        if key not in result:
+            continue
+        value = result[key]
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not minimum <= value <= maximum or not math.isfinite(value)):
+            raise DoorSweepError("invalid_door_geometry", key)
+        if key == "door_heading_deg":
+            valid = value < maximum
+        elif key in ("door_lateral_offset_mm", "parked_body_to_door_gap_mm"):
+            valid = True
+        else:
+            valid = value > 0
+        if not valid:
+            raise DoorSweepError("invalid_door_geometry", key)
+    if not complete:
+        return result
+    door_type = result.get("door_type", "unconfigured")
+    if door_type == "unconfigured":
+        raise DoorSweepError("geometry_unconfirmed", "door_type")
+    reference_fields = ('parked_body_to_door_gap_mm',) if result.get('geometry_schema') == 2 else (
+        'door_heading_deg', 'dock_to_door_mm', 'door_lateral_offset_mm')
+    required = reference_fields + (
+        "door_width_mm", "door_sweep_side", "robot_diameter_mm", "safety_margin_mm",
+    ) + {
+        "swing_single": ("door_leaf_width_mm", "door_hinge_side"),
+        "swing_double": ("door_left_leaf_width_mm", "door_right_leaf_width_mm"),
+        "lift_up": ("door_panel_height_mm",),
+    }[door_type]
+    for key in required:
+        if key not in result:
+            raise DoorSweepError("geometry_unconfirmed", key)
+    return result
+
+
+def validate_door_placement(placement: Any) -> dict[str, Any]:
+    """Placement is reviewed separately from immutable physical measurements."""
+    if not isinstance(placement, Mapping) or placement.get('alignment_confirmed') is not True:
+        raise DoorSweepError('alignment_confirmation_required')
+    heading = placement.get('heading_deg')
+    lateral = placement.get('lateral_offset_mm')
+    if (type(heading) not in (int, float) or not 0 <= heading < 360
+            or not math.isfinite(heading)):
+        raise DoorSweepError('invalid_door_geometry', 'heading_deg')
+    if (type(lateral) not in (int, float) or not -65535 <= lateral <= 65535
+            or not math.isfinite(lateral)):
+        raise DoorSweepError('invalid_door_geometry', 'lateral_offset_mm')
+    return {'heading_deg': float(heading), 'lateral_offset_mm': float(lateral),
+            'alignment_confirmed': True}
+
+
 def _number(binding: Mapping[str, Any], key: str, minimum: float, maximum: float) -> float:
     if key not in binding:
         raise GarageConfigError("missing_safety_configuration", key)
@@ -264,6 +354,7 @@ def _entity(value: Any, domains: tuple[str, ...], field: str) -> None:
 
 def _validate_supplied_fields(binding: Mapping[str, Any]) -> None:
     """Validate supplied values independently of whether a draft is complete."""
+    validate_door_parameters(binding)
     for key in ("enabled", "allow_estimated", "handover_confirmed", "controlled_exit_enabled"):
         if key in binding and not isinstance(binding[key], bool):
             raise GarageConfigError("invalid_boolean_value", key)
@@ -351,76 +442,21 @@ def validate_binding(binding: Mapping[str, Any], *, supported: bool = True) -> d
     if not result.get("handover_confirmed", False):
         raise GarageConfigError("handover_required", "handover_confirmed")
     if result.get("controlled_exit_enabled", False):
-        # Enabling requires every number stated by the operator. A default
-        # distance paired with a custom direction is a geometry nobody measured.
         direction = result.get("controlled_exit_direction", "auto")
         if direction not in EXIT_DIRECTIONS:
             raise GarageConfigError(
                 "invalid_controlled_exit_direction", "controlled_exit_direction")
         if "controlled_exit_distance_mm" not in result:
-            # Migration from a legacy coordinate waypoint needs the danger zone
-            # and the charger, which a pure validator does not have. It is
-            # performed at runtime instead (GarageRuntime._controlled_exit_settings),
-            # where those facts exist. A binding with only the new field is
-            # complete; one with neither is refused.
-            if not (_is_finite_number(result.get("controlled_exit_x"))
-                    and _is_finite_number(result.get("controlled_exit_y"))):
-                raise GarageConfigError(
-                    "missing_controlled_exit_target", "controlled_exit_distance_mm")
-        else:
-            _number(result, "controlled_exit_distance_mm",
-                    *NUMERIC_RANGES["controlled_exit_distance_mm"])
+            raise GarageConfigError(
+                "missing_controlled_exit_target", "controlled_exit_distance_mm")
+        _number(result, "controlled_exit_distance_mm",
+                *NUMERIC_RANGES["controlled_exit_distance_mm"])
         if "controlled_exit_timeout_seconds" not in result:
             raise GarageConfigError("missing_controlled_exit_target",
                                     "controlled_exit_timeout_seconds")
         _number(result, "controlled_exit_timeout_seconds",
                 *NUMERIC_RANGES["controlled_exit_timeout_seconds"])
     return result
-
-
-def _is_finite_number(value: Any) -> bool:
-    """Return whether a value is a real, finite number (bools are not numbers)."""
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
-
-
-def legacy_exit_distance(
-    *,
-    waypoint: tuple[float, float],
-    dock: tuple[float, float],
-    zone_min: tuple[float, float],
-    zone_max: tuple[float, float],
-    direction: str = "auto",
-) -> tuple[int, float] | None:
-    """Convert a legacy coordinate waypoint into (distance past edge, lateral offset).
-
-    ``None`` when the direction cannot be resolved. Raises when the waypoint sits
-    inside the zone, because that waypoint could never have worked and silently
-    inventing a distance would hide it.
-
-    Returns the lateral offset too, so the caller can warn about what the new
-    model cannot express.
-    """
-    axis = resolve_exit_direction(
-        dock=dock, zone_min=zone_min, zone_max=zone_max, requested=direction)
-    if axis is None:
-        return None
-    x, y = waypoint
-    if axis == "north":
-        distance, lateral = zone_min[1] - y, abs(x - dock[0])
-    elif axis == "south":
-        distance, lateral = y - zone_max[1], abs(x - dock[0])
-    elif axis == "west":
-        distance, lateral = zone_min[0] - x, abs(y - dock[1])
-    else:
-        distance, lateral = x - zone_max[0], abs(y - dock[1])
-    if distance <= 0:
-        raise GarageConfigError(
-            "controlled_exit_target_inside_zone", "controlled_exit_distance_mm")
-    return int(round(distance)), float(lateral)
 
 
 def resolve_binding(options: Mapping[str, Any], duid: str) -> dict[str, Any] | None:
@@ -465,17 +501,3 @@ def validate_binding_ownership(
             if (isinstance(other, Mapping) and other.get("enabled") is True
                     and other.get("cover_entity_id") == cover):
                 raise GarageConfigError("duplicate_binding", "cover_entity_id")
-
-
-def validate_legacy_guard_ownership(
-    options: Mapping[str, Any],
-    *,
-    entry_id: str,
-    entries: Iterable[tuple[str, Mapping[str, Any], Iterable[str]]],
-) -> None:
-    """Retired: the flat guard this protected no longer exists.
-
-    Kept as a no-op so callers written against the old API keep importing, and so
-    the removal is visible here rather than as a silent disappearance. Ownership
-    between native bindings is enforced by ``validate_binding_ownership``.
-    """

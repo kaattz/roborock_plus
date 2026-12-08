@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
 from typing import Any, TypeVar
 
 from propcache.api import cached_property
-from roborock import B01Props
+from roborock import B01Props, RoborockStateCode
 from roborock.data import HomeDataScene
 from roborock.devices.device import RoborockDevice
+from roborock.devices.traits.common import TraitUpdateListener
 from roborock.devices.traits.a01 import DyadApi, ZeoApi
 from roborock.devices.traits.b01 import Q7PropertiesApi, Q10PropertiesApi
 from roborock.devices.traits.v1 import PropertiesApi
+from roborock.devices.traits.v1.map_content import MapContent
 from roborock.exceptions import RoborockDeviceBusy, RoborockException
 from roborock.roborock_message import (
     RoborockB01Props,
+    RoborockDataProtocol,
     RoborockDyadDataProtocol,
     RoborockZeoProtocol,
 )
@@ -29,6 +34,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.issue_registry import (
     IssueSeverity,
     async_create_issue,
@@ -58,6 +64,7 @@ from .v1_map_position import (
 )
 from .v1_position_trust import ResolvedPosition, resolve_position_trust
 from .v1_status_polling import (
+    async_read_status,
     get_v1_local_status_poll_interval,
     should_refresh_full_v1_data,
 )
@@ -81,6 +88,50 @@ MIN_UNAVAILABLE_DURATION = timedelta(minutes=2)
 _LOGGER = logging.getLogger(__name__)
 
 
+def live_map_signal(duid: str) -> str:
+    """Notify image entities belonging to this V1 device."""
+    return f"{DOMAIN}_live_map_{duid}"
+
+
+class V1DisplayStatus(TraitUpdateListener):
+    """Last queried activity, independent of map refresh and the mutable SDK trait."""
+
+    def __init__(self) -> None:
+        super().__init__(_LOGGER)
+        self.state: RoborockStateCode | None = None
+        self._request_started_at: datetime | None = None
+
+    def publish(self, started_at: datetime, state: RoborockStateCode | None) -> None:
+        if self._request_started_at is not None and started_at <= self._request_started_at:
+            return
+        self._request_started_at = started_at
+        if self.state != state:
+            self.state = state
+            self._notify_update()
+
+
+@dataclass(frozen=True, slots=True)
+class LiveMapFrame:
+    """One floor's rendered PNG and the parsed/raw content that produced it."""
+
+    map_flag: int
+    content: MapContent
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveMapRead:
+    map_flag: int
+    discovery_epoch: int
+    sequence: int
+
+
+@dataclass(slots=True)
+class _MapSelection:
+    target: int | None
+    finished: datetime | None = None
+
+
 @dataclass
 class RoborockCoordinators:
     """Roborock coordinators type."""
@@ -89,6 +140,7 @@ class RoborockCoordinators:
     a01: list[RoborockDataUpdateCoordinatorA01]
     b01_q7: list[RoborockB01Q7UpdateCoordinator]
     b01_q10: list[RoborockB01Q10UpdateCoordinator]
+    options_reload_pending: bool = False
 
     def values(
         self,
@@ -109,6 +161,13 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
     """Class to manage fetching data from the API."""
 
     config_entry: RoborockConfigEntry
+    live_map_frame: LiveMapFrame | None = None
+    _live_read_sequence = 0
+    _live_published_sequence = 0
+    _live_read_floor: int | None = None
+    _discovery_epoch = 0
+    _active_discoveries = 0
+    _map_selection: _MapSelection | None = None
 
     def __init__(
         self,
@@ -164,6 +223,31 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         self.last_resume_command: str | None = None
         self._remove_v1_diagnostics_ready_callback = None
         self._setup_v1_raw_message_diagnostics()
+        self._setup_v1_status_observer()
+
+    def _setup_v1_status_observer(self) -> None:
+        """Observe explicit state DPS, including a repeat matching the SDK cache."""
+        def on_dps(values: dict) -> None:
+            if RoborockDataProtocol.STATE in values:
+                raw = values[RoborockDataProtocol.STATE]
+                state = RoborockStateCode(raw).name if type(raw) is int else 'unknown'
+                self.observe_live_status(state, from_push=True)
+
+        unsubscribe = self.properties_api._add_dps_listener(on_dps)
+        self.config_entry.async_on_unload(unsubscribe)
+
+    def observe_live_status(self, state: str | None = None, *, from_push: bool = False) -> None:
+        """Revoke old safety contexts on pushes and direct status refreshes."""
+        status = self.properties_api.status
+        if state is None:
+            state = str(getattr(status.state, 'name', status.state))
+        map_flag = getattr(status, 'current_map', None)
+        if (runtime := getattr(self, 'garage_runtime', None)) is not None:
+            runtime.observe_live_status(state, map_flag, from_push=from_push)
+        if (candidates := getattr(self, 'door_sweep_candidates', None)) is not None:
+            candidates.observe_status(state, map_flag)
+        if map_flag != getattr(self, '_live_read_floor', map_flag):
+            self._change_live_map_floor(map_flag)
 
     def _setup_v1_raw_message_diagnostics(self) -> None:
         """Install raw V1 message logging when the device channel is ready."""
@@ -206,7 +290,7 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         """Set up the coordinator."""
         await self._verify_api()
         try:
-            await self.properties_api.status.refresh()
+            await async_read_status(self, self.properties_api.status)
         except RoborockException as err:
             _LOGGER.debug("Failed to update data during setup: %s", err)
             raise UpdateFailed(
@@ -223,7 +307,7 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         # we'll retry later in `update_map` and in the mean time we won't have
         # all map/room information.
         try:
-            await self.properties_api.home.discover_home()
+            await self._discover_home()
         except RoborockDeviceBusy:
             _LOGGER.info("Home discovery skipped while device is busy/cleaning")
         except RoborockException as err:
@@ -237,22 +321,121 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
             # Force a map refresh on first setup
             self.last_home_update = dt_util.utcnow() - IMAGE_CACHE_INTERVAL
 
-    async def update_map(self) -> None:
-        """Update the currently selected map."""
+    async def _discover_home(self) -> None:
+        # Discovery can temporarily load other floors without the status trait
+        # observing them. Invalidate display reads spanning that interval.
+        self._discovery_epoch += 1
+        self._active_discoveries += 1
         try:
             await self.properties_api.home.discover_home()
-            await self.properties_api.home.refresh()
-        except RoborockException as ex:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="map_failure",
-            ) from ex
-        else:
+        finally:
+            self._active_discoveries -= 1
+
+    async def update_map(self) -> None:
+        """Update the currently selected map."""
+        if self._home_map_lock.locked():
+            return
+        async with self._home_map_lock:
+            if self._map_selection is not None:
+                return
+            try:
+                await self._discover_home()
+                await self._refresh_home_frame()
+            except RoborockException as ex:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="map_failure",
+                ) from ex
             self.last_home_update = dt_util.utcnow()
-            # A full home refresh also refreshes the current map content, which
-            # carries the vacuum position used by the safe-zone entities.
             self.last_map_position_update = dt_util.utcnow()
             self._last_map_position_attempt = dt_util.utcnow()
+
+    @cached_property
+    def _home_map_lock(self) -> asyncio.Lock:
+        """Keep an SDK home-cache write from spanning a user floor change."""
+        return asyncio.Lock()
+
+    @asynccontextmanager
+    async def selecting_map(self, map_flag: int) -> AsyncIterator[None]:
+        """Suppress display reads until the map-load command's floor is known."""
+        async with self._home_map_lock:
+            self._map_selection = selection = _MapSelection(map_flag)
+            self._change_live_map_floor(None)
+            try:
+                yield
+            except (Exception, asyncio.CancelledError):
+                # A failed response may have followed a successful device command.
+                # The next independently requested status determines the active floor.
+                selection.target = None
+                raise
+            finally:
+                selection.finished = dt_util.utcnow()
+            # set_current_map includes its own status refresh. An outstanding
+            # older coordinator query could still overwrite that status.
+            status_lock = getattr(self, '_v1_status_read_lock', None)
+            if (self.properties_api.status.current_map == map_flag
+                    and not (status_lock and status_lock.locked())):
+                self._map_selection = None
+                await self._refresh_home_frame()
+
+    def _confirm_display_floor(self, requested: datetime) -> None:
+        selection = self._map_selection
+        floor = self.properties_api.status.current_map
+        if (selection is not None and selection.finished is not None
+                and requested >= selection.finished and floor is not None
+                and selection.target in (None, floor)):
+            self._map_selection = None
+
+    async def _refresh_home_frame(self) -> None:
+        """Publish only the new snapshot stored by this home refresh."""
+        home = self.properties_api.home
+        read = self._begin_live_map_read()
+        previous = (home.home_map_content or {}).get(read.map_flag) if read else None
+        await home.refresh()
+        if read is not None:
+            content = (home.home_map_content or {}).get(read.map_flag)
+            if content is not None and content is not previous:
+                self._publish_live_map(read, content, dt_util.utcnow())
+
+    def _change_live_map_floor(self, map_flag: int | None) -> None:
+        """Retire even in-flight display reads, including on a switch back."""
+        self._live_read_floor = map_flag
+        self._live_published_sequence = self._live_read_sequence
+        if self.live_map_frame is not None:
+            self.live_map_frame = None
+            async_dispatcher_send(self.hass, live_map_signal(self.duid))
+
+    def _begin_live_map_read(self) -> _LiveMapRead | None:
+        if self._map_selection is not None:
+            return None
+        map_flag = getattr(self.properties_api.status, 'current_map', None)
+        if self._live_read_floor != map_flag:
+            self._change_live_map_floor(map_flag)
+        if map_flag is None or self._active_discoveries:
+            return None
+        self._live_read_sequence += 1
+        return _LiveMapRead(map_flag, self._discovery_epoch, self._live_read_sequence)
+
+    def _publish_live_map(
+        self, read: _LiveMapRead | None, content: MapContent, completed: datetime,
+    ) -> None:
+        if (read is None or self.properties_api.status.current_map != read.map_flag
+                or self._discovery_epoch != read.discovery_epoch
+                or read.sequence <= self._live_published_sequence):
+            return
+        if not content.image_content or not content.raw_api_response or content.map_data is None:
+            return
+        self._live_published_sequence = read.sequence
+        previous = self.live_map_frame
+        if (previous is not None and previous.map_flag == read.map_flag
+                and previous.content.raw_api_response == content.raw_api_response):
+            return
+        # MapContentTrait is mutable, but each parse replaces its fields.
+        # Keep the three matching values together after the next SDK refresh.
+        snapshot = MapContent(image_content=content.image_content, map_data=content.map_data,
+                              raw_api_response=content.raw_api_response)
+        self.live_map_frame = LiveMapFrame(read.map_flag, snapshot, completed)
+        async_dispatcher_send(self.hass, live_map_signal(self.duid))
 
     async def _verify_api(self) -> None:
         """Verify that the api is reachable."""
@@ -298,17 +481,39 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         )
         _LOGGER.debug("Updated device properties")
 
-    async def _update_status(self) -> None:
+    async def async_read_garage_status(self) -> dict[str, Any]:
+        """Request and publish one validated status sample for a door interlock."""
+        return await self._update_status(for_garage=True)
+
+    @cached_property
+    def display_status(self) -> V1DisplayStatus:
+        """State shared only by the two V1 activity displays for this device."""
+        return V1DisplayStatus()
+
+    async def _update_status(self, *, for_garage: bool = False) -> dict[str, Any]:
         """Update only the status trait used by vacuum/status/running entities."""
-        await _refresh_traits([self.properties_api.status])
         status = self.properties_api.status
+        try:
+            request_started_at = await async_read_status(self, status, now=dt_util.utcnow, for_garage=for_garage)
+        except RoborockException as err:
+            raise UpdateFailed(translation_domain=DOMAIN, translation_key="update_data_fail") from err
         self.garage_status_sample = {
+            "request_started_at": request_started_at,
             "sampled_at": dt_util.utcnow(),
             "state": str(getattr(status.state, "name", status.state)),
             "in_cleaning": status.in_cleaning,
             "in_returning": status.in_returning,
         }
+        if for_garage:
+            self.garage_status_sample["map_flag"] = status.current_map
+        if (runtime := getattr(self, 'garage_runtime', None)) is not None:
+            runtime.observe_status()
+        self.observe_live_status()
+        if getattr(self, '_map_selection', None) is not None:
+            self._confirm_display_floor(request_started_at)
+        self.display_status.publish(request_started_at, status.state)
         _LOGGER.debug("Updated device status")
+        return self.garage_status_sample
 
     async def _async_update_data(self) -> DeviceState | None:
         """Update data via library."""
@@ -416,15 +621,18 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
 
     async def _async_update_map_position(self) -> None:
         """Read the map content so the vacuum position is current."""
+        read = self._begin_live_map_read()
         try:
-            await self.properties_api.map_content.refresh()
+            trait = self.properties_api.map_content
+            await trait.refresh()
         except (RoborockException, ValueError) as err:
             # A failed sample leaves the previous position in place; the age
             # check in `is_map_position_fresh` stops trusting it in time.
             _LOGGER.debug("Failed to refresh map position: %s", err)
         else:
-            self.last_map_position_update = dt_util.utcnow()
+            completed = self.last_map_position_update = dt_util.utcnow()
             self._observe_stuck_detection()
+            self._publish_live_map(read, trait, completed)
 
     def _observe_stuck_detection(self) -> None:
         """Feed the freshly sampled position to the stuck detector.

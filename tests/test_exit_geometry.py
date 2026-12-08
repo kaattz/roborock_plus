@@ -38,12 +38,10 @@ def _load():
 
 
 config = _load()
-CONTROLLED_EXIT_LATERAL_WARN_MM = config.CONTROLLED_EXIT_LATERAL_WARN_MM
 EXIT_AXES = config.EXIT_AXES
 EXIT_DIRECTIONS = config.EXIT_DIRECTIONS
 GarageConfigError = config.GarageConfigError
 exit_distance_from_dock = config.exit_distance_from_dock
-legacy_exit_distance = config.legacy_exit_distance
 resolve_exit_direction = config.resolve_exit_direction
 resolve_exit_target = config.resolve_exit_target
 
@@ -164,13 +162,6 @@ def test_a_tie_between_axes_resolves_to_the_vertical_one():
     assert resolve_exit_direction(
         dock=dock, zone_min=ZONE_MIN, zone_max=ZONE_MAX, requested="auto",
     ) in EXIT_AXES
-
-
-# --- the warning threshold ---------------------------------------------------
-
-def test_the_lateral_threshold_is_one_body_width():
-    """Migration warns past this, because a sideways legacy point loses its offset."""
-    assert CONTROLLED_EXIT_LATERAL_WARN_MM == 1000
 
 
 # --- the arrival tolerance ---------------------------------------------------
@@ -294,59 +285,3 @@ def test_an_untrusted_position_reports_no_offset_rather_than_zero():
     )
     c.refresh()
     assert c.controlled_exit_arrival_offset((25656.0, 27023.0)) is None
-
-
-# --- migration from the coordinate model -------------------------------------
-
-def test_the_installed_waypoint_migrates_without_moving_the_robot():
-    """The household's live binding is (25696, 26500); it must become 623.
-
-    Converting and re-deriving has to land on the same point, or upgrading would
-    silently drive the robot somewhere it has never been.
-    """
-    distance, lateral = legacy_exit_distance(
-        waypoint=(25696.0, 26500.0), dock=DOCK,
-        zone_min=ZONE_MIN, zone_max=ZONE_MAX, direction="auto",
-    )
-    assert distance == 623
-    assert lateral == pytest.approx(0.0)
-    assert target("north", distance) == (25696, 26500)
-
-
-@pytest.mark.parametrize("waypoint,axis,expected", [
-    ((25696.0, 26500.0), "north", 623),
-    ((25696.0, 29387.0), "south", 623),
-    ((24374.0, 28439.0), "west", 623),
-    ((26692.0, 28439.0), "east", 623),
-])
-def test_each_axis_round_trips(waypoint, axis, expected):
-    distance, _ = legacy_exit_distance(
-        waypoint=waypoint, dock=DOCK, zone_min=ZONE_MIN, zone_max=ZONE_MAX,
-        direction=axis,
-    )
-    assert distance == expected
-    assert target(axis, distance) == (round(waypoint[0]), round(waypoint[1]))
-
-
-def test_a_sideways_legacy_waypoint_reports_its_offset():
-    """The lateral component cannot be represented; the caller needs the size.
-
-    Warned about rather than refused: this is an existing working configuration,
-    and refusing would block the upgrade. But it must be measurable, because the
-    path will change.
-    """
-    _, lateral = legacy_exit_distance(
-        waypoint=(25800.0, 26500.0), dock=DOCK,
-        zone_min=ZONE_MIN, zone_max=ZONE_MAX, direction="north",
-    )
-    assert lateral == pytest.approx(104.0)
-
-
-def test_a_waypoint_inside_the_zone_is_refused_not_invented():
-    """Such a waypoint could never have worked; inventing a distance hides that."""
-    with pytest.raises(GarageConfigError) as err:
-        legacy_exit_distance(
-            waypoint=(25696.0, 28000.0), dock=DOCK,
-            zone_min=ZONE_MIN, zone_max=ZONE_MAX, direction="north",
-        )
-    assert err.value.reason == "controlled_exit_target_inside_zone"

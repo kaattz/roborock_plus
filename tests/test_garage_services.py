@@ -1,14 +1,41 @@
 """Exercise real native service registration without dispatching device calls."""
 
 import ast
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import yaml
 
 
 COMPONENT = Path(__file__).resolve().parents[1] / "custom_components/roborock_plus"
+
+
+@pytest.mark.parametrize("reason", ["door_reference_review_required", "dock_reference_drift", "return_context_lost"])
+def test_return_button_reports_localized_reference_failure(monkeypatch, reason):
+    from homeassistant.exceptions import ServiceValidationError
+    from custom_components.roborock_plus import vacuum
+
+    calls = []
+
+    async def reject(command, transport):
+        calls.append(command)
+        raise vacuum.GarageControlError(reason)
+
+    entity = object.__new__(vacuum.RoborockVacuum)
+    entity.coordinator = SimpleNamespace(garage_runtime=SimpleNamespace(async_send=reject))
+    monkeypatch.setattr(vacuum, "is_garage_configured", lambda _: True)
+    with pytest.raises(ServiceValidationError) as caught:
+        asyncio.run(entity.async_return_to_base())
+    assert calls == [vacuum.RoborockCommand.APP_CHARGE]
+    expected = "garage_control_error" if reason == "return_context_lost" else reason
+    assert caught.value.translation_key == expected
+    assert caught.value.translation_domain == "roborock_plus"
+    for path in ("strings.json", "translations/en.json", "translations/zh-Hans.json"):
+        message = json.loads((COMPONENT / path).read_text(encoding="utf-8"))["exceptions"][expected]["message"]
+        assert message and (("{reason}" in message) == (expected == "garage_control_error"))
 
 
 def test_garage_services_register_on_vacuum_without_force_schema():
@@ -21,15 +48,22 @@ def test_garage_services_register_on_vacuum_without_force_schema():
         "DOMAIN": "roborock_plus", "VACUUM_DOMAIN": "vacuum", "callback": lambda fn: fn,
         "SupportsResponse": SimpleNamespace(ONLY="only", NONE="none"),
         "service": SimpleNamespace(async_register_platform_entity_service=lambda *args, **kwargs: calls.append((args, kwargs))),
-        "cv": SimpleNamespace(make_entity_service_schema=lambda value: value),
+        "cv": SimpleNamespace(make_entity_service_schema=lambda value: value, entity_id=str),
         "vol": SimpleNamespace(Required=lambda value: value, Optional=lambda value: value,
                                In=lambda value: value, Coerce=lambda value: value,
                                All=lambda *validators: validators,
+                               Any=lambda *validators: validators,
                                Range=lambda **bounds: bounds),
     }
     exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), scope)
     scope["async_setup_services"](object())
     registered = {args[2]: kwargs for args, kwargs in calls}
+    assert set(registered['confirm_door_sweep']['schema']) == {
+        'preview_revision', 'image_entity_id', 'candidate_id', 'physical_checked', 'draft_id', 'image_snapshot_id'}
+    assert set(registered['preview_door_sweep']['schema']) == {
+        'candidate_id', 'heading_deg', 'lateral_offset_mm', 'alignment_confirmed', 'image_snapshot_id'}
+    assert registered['preview_door_sweep']['supports_response'] == 'only'
+    assert registered['preview_door_sweep']['func'] == 'async_preview_door_sweep'
     for name in ("request_garage_close", "request_garage_open", "reset_garage_control"):
         assert name in registered
         assert registered[name]["entity_domain"] == "vacuum"

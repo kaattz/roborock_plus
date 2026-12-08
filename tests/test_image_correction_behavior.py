@@ -107,6 +107,10 @@ class FakeImageEntity:
     def _parse_map_bytes(self, raw: bytes):
         return SimpleNamespace(image_content=b"RENDERED:" + raw)
 
+    def _dock_correction(self, _map_data):
+        resolved = self.coordinator.resolve_vacuum_position()
+        return resolved if resolved.from_dock else None
+
     @property
     def _map_content_trait(self):
         return SimpleNamespace(

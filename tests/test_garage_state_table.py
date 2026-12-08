@@ -12,6 +12,7 @@ integration overrides a household action.
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -31,7 +32,10 @@ class Rig:
         self.outside = outside
         self.trusted = True
         self.fresh = True
+        self.sample_id = time.time()
         self.permit_close = True
+        self.now = 0.0
+        self.departure_distance = 2000.0
 
     def door(self):
         return {
@@ -41,9 +45,14 @@ class Rig:
             'close_contact': 'off' if self.opened else 'on',
         }
 
+    def observe(self, state):
+        self.state = state
+        self.sample_id = time.time()
+
     def robot(self):
         return NS(state=self.state, docked=self.docked, outside_danger_zone=self.outside,
                   position_trusted=self.trusted, fresh=self.fresh,
+                  sample_id=self.sample_id, sample_started_utc=self.sample_id,
                   task_active=self.task_active)
 
     async def move(self, direction):
@@ -64,8 +73,11 @@ class Rig:
             door_observation=self.door,
             robot_observation=self.robot,
             move_door=self.move,
+            # Test-only trustworthy position source.
+            passage_clearance=lambda: None,
             close_allowed=lambda: self.permit_close,
-            clock=lambda: 0.0,
+            clock=lambda: self.now,
+            departure_distance_mm=lambda: self.departure_distance,
         )
 
 
@@ -84,17 +96,11 @@ def test_opening_precedes_the_command():
 def test_leaving_the_zone_closes_the_door_behind_the_robot():
     rig = Rig(opened=True, task_active=True, state='cleaning', docked=False, outside=True)
     controller = rig.build()
-    order = []
 
-    async def pause():
-        order.append('pause')
-        rig.state = 'paused'
-
-    async def resume():
-        order.append('resume')
-
-    assert asyncio.run(controller.update_after_departure(pause=pause, resume=resume)) is True
-    assert order == ['pause', 'resume']
+    assert asyncio.run(controller.update_after_departure()) is False
+    rig.now += 15.0
+    rig.sample_id += 1.0
+    assert asyncio.run(controller.update_after_departure()) is True
     assert rig.calls == ['close']
 
 
@@ -107,10 +113,11 @@ def test_a_return_opens_the_door():
 
     async def pause():
         order.append('pause')
-        rig.state = 'paused'
+        rig.observe('paused')
 
     async def resume():
         order.append('resume')
+        rig.observe('returning_home')
 
     asyncio.run(controller.update_returning(pause=pause, resume=resume))
     assert order == ['pause', 'resume']

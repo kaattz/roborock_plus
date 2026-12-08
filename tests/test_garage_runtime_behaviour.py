@@ -7,7 +7,7 @@ semantics); these test *what the household experiences*:
     a clean opens the door first,
     the door closes once the robot is out,
     a return pauses the robot, opens, resumes,
-    and nothing ever latches waiting for a human.
+    and an unverified return stays held for a human.
 
 The distinction matters: a test that pins a decision procedure has to be rewritten
 whenever the procedure changes, while a test that pins an outcome keeps its value.
@@ -82,15 +82,18 @@ class FakeCoordinator:
             command=NS(send=self._send),
         )
         self.robot_commands = []
+        self.now = 1000.0
+        self._before_pause = None
 
     async def _send(self, name, params=None):
         self.robot_commands.append((name, params))
         # A real robot reports paused when it accepts app_pause; without this the
         # controller would correctly refuse to move the door.
         if name == 'app_pause':
-            self._state = 'paused'
-            if self.garage_status_sample is not None:
-                self.garage_status_sample['state'] = 'paused'
+            self._before_pause = self._state
+            self.sample('paused', docked=self._docked, outside=self._outside, trusted=self._trusted)
+        elif name == 'app_resume':
+            self.sample(self._before_pause, docked=self._docked, outside=self._outside, trusted=self._trusted)
         return {'ok': True}
 
     async def async_refresh(self):
@@ -99,8 +102,10 @@ class FakeCoordinator:
     def resolve_vacuum_position(self):
         return NS(x=self._position.x, y=self._position.y, trusted=self._trusted)
 
-    def sample(self, state, *, docked, outside, trusted=True, now=1000.0):
+    def sample(self, state, *, docked, outside, trusted=True, now=None):
         import datetime as dt
+        self.now = self.now + 1 if now is None else now
+        now = self.now
         self._state = state
         self._docked = docked
         self._outside = outside
@@ -109,6 +114,7 @@ class FakeCoordinator:
         # outside_danger_zone to be computed as true.
         self._position = NS(x=0.0, y=50000.0 if outside else 0.0)
         self.garage_status_sample = {
+            'request_started_at': dt.datetime.fromtimestamp(now, dt.timezone.utc),
             'sampled_at': dt.datetime.fromtimestamp(now, dt.timezone.utc),
             'state': state, 'in_cleaning': 1 if state == 'cleaning' else 0,
             'in_returning': 1 if state == 'returning_home' else 0,
@@ -172,9 +178,12 @@ def build_runtime(*, opened=False, permission=True):
     runtime = GarageRuntime(
         hass, coordinator, binding, store=None,
         zone_provider=lambda: zone,
-        clock=clock, utc=lambda: 1000.0,
+        clock=clock, utc=lambda: coordinator.now,
     )
     runtime.controller.clock = clock
+    # Test-only trustworthy position source; production V1 remains unverified.
+    runtime.controller.passage_clearance = lambda: None
+    runtime.controller.prepare_passage_clearance = None
     states.set('input_boolean.permit', 'off' if not permission else 'on')
     return runtime, coordinator, services, door_entity
 
@@ -244,8 +253,22 @@ def test_the_door_stays_open_while_the_robot_is_still_inside():
 
 def test_the_door_closes_once_the_robot_is_confirmed_outside():
     runtime, coordinator, services, _ = build_runtime(opened=True)
+    runtime.controller.task_in_progress = True
+    coordinator.properties_api.status = NS(current_map=0)
     coordinator.sample('cleaning', docked=False, outside=True)
+
+    step = {'n': 0}
+
+    async def advance_cleaning(_delay):
+        step['n'] += 1
+        if runtime.controller.closed_confirmed():
+            coordinator.sample('charging', docked=True, outside=False)
+        else:
+            coordinator.sample('cleaning', docked=False, outside=True)
+
+    runtime._sequence_sleep = advance_cleaning
     asyncio.run(runtime._finish_sequence())
+    assert coordinator.robot_commands == [], 'active cleaning far from door closes without pausing'
     assert services.calls == [('cover', 'close_cover', 'cover.door')]
 
 
@@ -261,17 +284,17 @@ def test_an_untrusted_position_does_not_close_the_door():
 def test_a_return_pauses_then_opens_then_resumes():
     runtime, coordinator, services, _ = build_runtime(opened=False)
     coordinator.sample('returning_home', docked=False, outside=True)
-    order = []
+    coordinator.properties_api.status = NS(current_map=0)
 
-    async def fake_control(name, params=None):
-        order.append(name)
-        if name == 'app_pause':
-            coordinator.sample('paused', docked=False, outside=True)
-        return None
+    async def read_status():
+        coordinator.sample(coordinator._state, docked=False, outside=True)
+        coordinator.garage_status_sample['map_flag'] = 0
+        return coordinator.garage_status_sample
 
-    runtime.async_control_command = fake_control
+    coordinator.async_read_garage_status = read_status
 
     asyncio.run(runtime._handle_return())
+    order = [name for name, _ in coordinator.robot_commands]
     assert order == ['app_pause', 'app_resume'], 'pause first, resume last'
     assert services.calls == [('cover', 'open_cover', 'cover.door')], (
         'the door opens between the pause and the resume')

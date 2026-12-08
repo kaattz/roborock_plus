@@ -4,16 +4,14 @@ This layer only translates: Home Assistant states in, ``GarageController``
 decisions out. All judgement about *when* a door may move lives in
 ``garage_door.py``, which is pure and testable without Home Assistant.
 
-There is no task bookkeeping here. Every clean command enters through this
-integration, so "is this a task I authorised" is answered by construction. The
-machinery that used to track it (session ids, clean-counter baselines,
-correlation flags) is gone, and with it the latches that kept refusing to work on
-an idle, docked robot.
+Door-moving entries share one lock. A held return keeps its pause ownership and
+cancellation boundary so a new command cannot bypass a failed safety check.
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 from collections.abc import Callable, Mapping
 import logging
 import math
@@ -24,20 +22,20 @@ from typing import Any, NamedTuple
 
 from .garage_commands import SAFE_DIRECT_COMMANDS
 from .garage_config import (
-    CONTROLLED_EXIT_LATERAL_WARN_MM,
     GarageConfigError,
-    legacy_exit_distance,
+    INITIALIZED_KEY,
     resolve_binding,
     resolve_exit_direction,
     resolve_exit_target,
+    validate_binding,
     validate_binding_ownership,
 )
 from .garage_door import GarageControlError, GarageController
+from .return_wall_shadow import passage_extra_uncertainty, return_passage_uncertainty
 from .v1_task_state import is_v1_task_active
 
 REGISTRY_KEY = 'roborock_plus_garage_owners'
 EVENT_GARAGE_ISSUE = 'roborock_plus_garage_issue'
-INITIALIZED_KEY = 'garage_initialized_duids'
 _LOGGER = logging.getLogger(__name__)
 
 _NEW_TASK_COMMANDS = frozenset({
@@ -81,6 +79,8 @@ class RobotObservation(NamedTuple):
     task_active: bool | None = None
     x: float | None = None
     y: float | None = None
+    sample_started_utc: float | None = None
+    map_flag: Any = None
 
 
 def _name(value: Any) -> str:
@@ -130,6 +130,10 @@ class GarageRuntime:
         #: when no exit has run or the position could not be trusted.
         self.exit_arrival_offset_mm: float | None = None
         self.stage_reason: str | None = None
+        self._passage_lock = asyncio.Lock()
+        self._manual_return_pending = False
+        self._manual_return_epoch: int | None = None
+        self._passage_snapshot: dict[str, Any] | None = None
         self.controller = GarageController(
             binding=self.binding,
             door_observation=self.door_observation,
@@ -137,10 +141,284 @@ class GarageRuntime:
             move_door=self.move_door,
             close_allowed=self.close_allowed,
             clock=clock,
+            utc=utc,
+            passage_clearance=self._passage_clearance,
+            prepare_passage_clearance=self._prepare_passage_clearance,
+            read_return_status=self._read_return_status,
+            departure_distance_mm=self.departure_distance_mm,
+            stop_door=self.stop_door,
         )
         self.controller.phase = 'idle'
 
     # -- observations --------------------------------------------------------
+
+    PASSAGE_MAP_TIMEOUT_SECONDS = 10
+
+    def owns_garage_work(self) -> bool:
+        """Include the first command, the running monitor, and an unresolved hold."""
+        controller = self.controller
+        return (self._passage_lock.locked() or self._manual_return_pending or self._manual_return_epoch is not None
+                or (self._sequence_task is not None and not self._sequence_task.done())
+                or controller.held_at_door
+                or (controller.return_in_progress and not controller.return_completed)
+                or (controller.task_in_progress and controller.task_running()))
+
+    def observe_status(self) -> None:
+        """Observe every coordinator sample, including while a door RPC waits."""
+        self.controller.refresh()
+        self.controller.observe_status_sample()
+        if self.controller.held_at_door:
+            self.notify(self.controller.last_error)
+        elif (not self._manual_return_pending and self.controller._manual_return_dispatch is not None
+                and not self.controller.manual_return_waiting()):
+            self._sync_phase_with_door()
+        self.publish()
+
+    def observe_live_status(self, state: str, map_flag: Any, *, from_push: bool = False) -> None:
+        """A live observation can only revoke an existing pause permission."""
+        self.controller.observe_live_status(state, map_flag)
+        if from_push and state == 'paused':
+            self.controller.observe_pause_push()
+        if self.controller.held_at_door:
+            self.notify(self.controller.last_error)
+        self.publish()
+
+    def _passage_bindings(self) -> tuple[dict, dict, dict]:
+        """Freeze physical door identity & geometry; unrelated settings may change freely."""
+        from .door_sweep_context import physical_binding_identity
+
+        configured = self.entry.options.get('garage_bindings', {}).get(self.coordinator.duid, {})
+        try:
+            normalized = validate_binding(configured)
+        except (GarageConfigError, TypeError, ValueError) as err:
+            raise GarageControlError('geometry_confirmation_changed') from err
+        expected = physical_binding_identity(normalized)
+        if (normalized.get('enabled') is not True
+                or expected != physical_binding_identity(self.binding)
+                or expected != physical_binding_identity(self.controller.binding)):
+            raise GarageControlError('geometry_confirmation_changed')
+        return copy.deepcopy((expected, physical_binding_identity(self.binding),
+                              physical_binding_identity(self.controller.binding)))
+
+    def _passage_image_id(self) -> tuple[int, str | None]:
+        """Resolve the current map floor and its image entity (used for v2 legacy confirmations)."""
+        from homeassistant.helpers import entity_registry as er
+
+        api = self.coordinator.properties_api
+        current = getattr(getattr(api, 'home', None), 'current_map_data', None)
+        flag = getattr(getattr(api, 'status', None), 'current_map', None)
+        if current is None or flag is None or flag != current.map_flag:
+            raise GarageControlError('geometry_unconfirmed')
+        name = current.name or f'Map {current.map_flag}'
+        image_id = er.async_get(self.hass).async_get_entity_id(
+            'image', 'roborock_plus', f'{self.coordinator.duid_slug}_map_{name}')
+        return flag, image_id
+
+    def _confirmed_return_sweep(self, confirmation):
+        from .door_sweep_context import build_confirmed_passage_sweep
+        from .garage_config import DoorSweepError
+
+        flag, image_id = self._passage_image_id()
+        try:
+            return build_confirmed_passage_sweep(
+                binding=self.binding, confirmation=confirmation, duid=self.coordinator.duid,
+                map_flag=flag, image_entity_id=image_id, zone=self._zone_provider(),
+            )
+        except DoorSweepError as err:
+            raise GarageControlError(err.reason) from err
+        except ValueError as err:
+            if str(err).startswith('map_reference_'):
+                raise GarageControlError(str(err)) from err
+            raise
+
+    def _return_map_generation(self, confirmation, expected_added_at=None) -> int:
+        from .door_sweep_context import require_passage_generation, saved_map_added_at
+
+        api = self.coordinator.properties_api
+        flag = getattr(getattr(api, 'status', None), 'current_map', None)
+        try:
+            return require_passage_generation(confirmation.get('map_reference'), flag,
+                                              saved_map_added_at(api, flag), expected_added_at)
+        except ValueError as err:
+            raise GarageControlError(str(err)) from err
+
+    def _require_passage_map_reference(self, confirmation: dict | None, raw: Any,
+                                       *, expected_added_at: int | None = None) -> int:
+        """Require the reviewed floor and wall cells before using its coordinates."""
+        from .door_sweep_context import (
+            PASSAGE_REFERENCE_VERSION,
+            require_passage_map_reference,
+            saved_map_added_at,
+        )
+
+        if not confirmation:
+            raise GarageControlError('geometry_unconfirmed')
+        reference = confirmation.get('map_reference')
+        if type(confirmation.get('geometry_schema')) is not int or confirmation['geometry_schema'] != 2:
+            raise GarageControlError('geometry_calibration_update_required')
+        prv = confirmation.get('passage_reference_version')
+        if type(prv) is not int or prv not in (2, PASSAGE_REFERENCE_VERSION):
+            raise GarageControlError('door_reference_review_required')
+        if reference is None:
+            raise GarageControlError('map_reference_required')
+        api = self.coordinator.properties_api
+        flag = getattr(getattr(api, 'status', None), 'current_map', None)
+        try:
+            return require_passage_map_reference(reference, raw, flag, saved_map_added_at(api, flag), expected_added_at)
+        except ValueError as err:
+            raise GarageControlError(str(err)) from err
+
+    def _require_same_return_pause(self, epoch: int, paused_at: float) -> None:
+        controller = self.controller
+        # A status sample may expire during I/O without revoking this pause.
+        # The controller actively reads a new status before opening the door.
+        if (self._closed or not controller._pause_owned
+                or epoch != controller._pause_epoch or epoch != controller._command_epoch
+                or paused_at != controller._pause_started):
+            raise GarageControlError(controller._pause_loss_reason)
+
+    async def _prepare_passage_clearance(self) -> None:
+        """Read position and walls from one native post-pause response."""
+        from roborock.roborock_typing import RoborockCommand
+        from .door_sweep_map_reference import read_return_path_tail, read_return_position
+        from .door_sweep_store import get_door_sweep_store
+
+        self._passage_snapshot = None
+        controller = self.controller
+        if self._closed or not controller.passage_context_valid():
+            raise GarageControlError('return_context_lost')
+        epoch, paused_at = controller._pause_epoch, controller._pause_started
+        entry = 'manual' if self._manual_return_pending else 'automatic'
+        try:
+            bindings = self._passage_bindings()
+            async with asyncio.timeout(self.PASSAGE_MAP_TIMEOUT_SECONDS):
+                store = get_door_sweep_store(self.hass)
+                await store.async_load()
+                trait = self.coordinator.properties_api.map_content
+                confirmation = store.get_loaded(self.coordinator.duid)
+                sweep = self._confirmed_return_sweep(confirmation)
+                map_added_at = self._return_map_generation(confirmation)
+                response = await trait.rpc_channel.send_command(RoborockCommand.GET_MAP_V1)
+                position = read_return_position(response)
+                try:
+                    self._require_passage_map_reference(confirmation, response, expected_added_at=map_added_at)
+                    strict_result = 'matched'
+                except GarageControlError as err:
+                    if err.reason != 'map_reference_walls_changed':
+                        raise
+                    strict_result = err.reason
+                self._require_same_return_pause(epoch, paused_at)
+                try:
+                    padding = await self.hass.async_add_executor_job(
+                        return_passage_uncertainty, entry, confirmation, response, strict_result,
+                    )
+                except ValueError as err:
+                    raise GarageControlError('map_reference_walls_changed') from err
+                if padding is None:
+                    if strict_result != 'matched':
+                        raise GarageControlError(strict_result)
+                    frame_padding = 0.0
+                else:
+                    try:
+                        path_tail = read_return_path_tail(response)
+                        frame_padding = passage_extra_uncertainty(sweep, position, path_tail, padding)
+                    except ValueError as err:
+                        _LOGGER.warning('Post-pause path check failed for %s: %s', self.coordinator.duid, err)
+                        raise GarageControlError('position_unverifiable') from err
+                self._require_same_return_pause(epoch, paused_at)
+                self._passage_snapshot = {
+                    'epoch': epoch, 'paused_at': paused_at, 'position': position,
+                    'frame_padding_mm': frame_padding,
+                    'confirmation': confirmation, 'map_added_at': map_added_at,
+                    'bindings': bindings, 'checked_cached_frame': response,
+                    'cached_map_mismatch_logged': False,
+                }
+        except TimeoutError as err:
+            raise GarageControlError('position_timeout') from err
+        except GarageControlError:
+            raise
+        except Exception as err:
+            _LOGGER.warning('Post-pause map read failed for %s: %s', self.coordinator.duid, err)
+            raise GarageControlError('position_unverifiable') from err
+
+    def _log_cached_passage_map_mismatch(self, snapshot: dict) -> None:
+        """Report background map differences once per attempt."""
+        if snapshot['cached_map_mismatch_logged']:
+            return
+        trait = self.coordinator.properties_api.map_content
+        cached_frame = getattr(trait, 'raw_api_response', None)
+        if cached_frame is None or cached_frame is snapshot['checked_cached_frame']:
+            return
+        snapshot['checked_cached_frame'] = cached_frame
+        try:
+            self._require_passage_map_reference(snapshot['confirmation'], cached_frame,
+                                                expected_added_at=snapshot['map_added_at'])
+        except GarageControlError as err:
+            snapshot['cached_map_mismatch_logged'] = True
+            _LOGGER.warning('Ignoring cached return map for %s: %s', self.coordinator.duid, err.reason)
+
+    def _passage_clearance(self) -> str | None:
+        from .door_sweep_store import get_door_sweep_store
+
+        snapshot = self._passage_snapshot
+        if snapshot is None:
+            return 'position_unverifiable'
+        if (self._closed or not self.controller.passage_context_valid()
+                or snapshot['epoch'] != self.controller._pause_epoch
+                or snapshot['paused_at'] != self.controller._pause_started):
+            return 'return_context_lost'
+        try:
+            if self._passage_bindings() != snapshot['bindings']:
+                return 'geometry_confirmation_changed'
+            confirmation = snapshot['confirmation']
+            self._return_map_generation(confirmation, snapshot['map_added_at'])
+            store = get_door_sweep_store(self.hass)
+            if store.get_loaded(self.coordinator.duid) != confirmation:
+                return 'geometry_confirmation_changed'
+            sweep = self._confirmed_return_sweep(confirmation)
+            self._log_cached_passage_map_mismatch(snapshot)
+            if sweep.hits(*snapshot['position'], uncertainty_mm=snapshot['frame_padding_mm']):
+                return 'robot_in_door_sweep'
+            return None
+        except GarageControlError as err:
+            return err.reason
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            return 'geometry_unconfirmed'
+
+    def departure_distance_mm(self) -> float | None:
+        """Return confirmed distance (mm) from the door sweep, or danger zone outer edge."""
+        position = self.controller.contained_position()
+        if position is None:
+            return None
+        x, y = position
+        try:
+            from .door_sweep_store import get_door_sweep_store
+            confirmation = get_door_sweep_store(self.hass).get_loaded(self.coordinator.duid)
+        except Exception:  # noqa: BLE001
+            confirmation = None
+        if confirmation is not None:
+            map_ref = confirmation.get('map_reference')
+            expected_flag = map_ref.get('map_flag') if isinstance(map_ref, Mapping) else None
+            current_flag = getattr(self.controller.robot, 'map_flag', None)
+            if expected_flag is not None and current_flag is not None and current_flag != expected_flag:
+                return None
+            try:
+                sweep = self._confirmed_return_sweep(confirmation)
+                return sweep.distance_mm(x, y)
+            except (GarageControlError, ValueError, TypeError, AttributeError, OverflowError):
+                pass
+        zone = self._zone_provider()
+        if zone is None:
+            return None
+        try:
+            bounds = (float(zone.min_x), float(zone.max_x), float(zone.min_y), float(zone.max_y))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in bounds) or bounds[0] >= bounds[1] or bounds[2] >= bounds[3]:
+            return None
+        dx = max(bounds[0] - x, 0.0, x - bounds[1])
+        dy = max(bounds[2] - y, 0.0, y - bounds[3])
+        return math.hypot(dx, dy)
 
     def _zone(self) -> Any:
         from .safe_zone_store import get_safe_zone_store
@@ -244,6 +522,9 @@ class GarageRuntime:
                 in_returning=sample.get('in_returning'),
             ),
             x=position_x, y=position_y,
+            sample_started_utc=(sample['request_started_at'].timestamp()
+                                if isinstance(sample.get('request_started_at'), datetime) else None),
+            map_flag=getattr(getattr(getattr(c, 'properties_api', None), 'status', None), 'current_map', None),
         )
 
     def close_allowed(self) -> bool:
@@ -269,6 +550,18 @@ class GarageRuntime:
             blocking=True, context=context,
         )
 
+    async def stop_door(self) -> None:
+        """Stop the cover immediately under our own context when supported."""
+        if not self.supports_stop():
+            return
+        context = self._make_context()
+        self._contexts.append(context.id)
+        self._contexts = self._contexts[-64:]
+        await self.hass.services.async_call(
+            'cover', 'stop_cover', {'entity_id': self.binding['cover_entity_id']},
+            blocking=True, context=context,
+        )
+
     def _make_context(self) -> Any:
         """Build a Home Assistant context, or a stand-in when running headless.
 
@@ -282,7 +575,7 @@ class GarageRuntime:
             return SimpleNamespace(id=f'ctx-{len(self._contexts)}')
         return Context()
 
-    async def async_control_command(self, command: str, params: Any = None) -> Any:
+    async def async_control_command(self, command: str, params: Any = None, *, refresh: bool = True) -> Any:
         """Send the robot commands the controller owns: pause, resume, waypoint."""
         name = command_name(command)
         if name not in ('app_pause', 'app_resume', 'app_goto_target'):
@@ -298,7 +591,8 @@ class GarageRuntime:
         else:
             self.coordinator.last_resume_command = 'app_resume'
             response = await self.coordinator.properties_api.command.send(name)
-        await self.coordinator.async_refresh()
+        if refresh:
+            await self.coordinator.async_refresh()
         return response
 
     # -- lifecycle -----------------------------------------------------------
@@ -320,6 +614,8 @@ class GarageRuntime:
         unreadable. Without this, a phase chosen at start-up (when the contacts had not
         reported yet) would persist for hours and contradict the door it describes.
         """
+        if self.controller.held_at_door:
+            return
         if self.controller.task_in_progress:
             # A sequence owns the phase; it is authoritative about its own progress.
             return
@@ -331,7 +627,10 @@ class GarageRuntime:
         if self.controller.closed_confirmed():
             self.controller.phase = 'idle'
         elif self.controller.open_confirmed():
-            self.controller.phase = 'outside'
+            if self.controller.robot_docked() and not self.controller.task_running():
+                self.controller.phase = 'idle'
+            else:
+                self.controller.phase = 'outside'
         elif self.controller.door_blocked_reason() is not None:
             self.controller.phase = 'blocked'
 
@@ -367,6 +666,7 @@ class GarageRuntime:
         to `shutdown()` must not evict the runtime that replaced us.
         """
         self._closed = True
+        self.controller.cancel_return()
         if self._sequence_task is not None:
             self._sequence_task.cancel()
             self._sequence_task = None
@@ -385,23 +685,48 @@ class GarageRuntime:
     async def _pause_robot(self) -> None:
         await self.async_control_command('app_pause')
 
+    async def _pause_return_robot(self) -> None:
+        # The return controller immediately requests status on its own.
+        await self.async_control_command('app_pause', refresh=False)
+
+    async def _read_return_status(self) -> None:
+        controller = self.controller
+        previous = getattr(controller.robot, 'sample_id', None)
+        requested = self.utc()
+        try:
+            timeout = None if controller.waiting_for_return_pause else controller.PAUSE_CONFIRM_TIMEOUT_SECONDS
+            async with asyncio.timeout(timeout):
+                sample = await self.coordinator.async_read_garage_status()
+        except Exception as err:
+            if controller._pause_epoch != controller._command_epoch:
+                raise GarageControlError(controller._pause_loss_reason) from err
+            raise GarageControlError('return_status_unavailable') from err
+        if self._closed or controller._pause_epoch != controller._command_epoch:
+            raise GarageControlError(controller._pause_loss_reason)
+        controller.refresh()
+        if (sample is not self.coordinator.garage_status_sample
+                or not controller._sample_after(previous, requested)):
+            raise GarageControlError('return_status_unavailable')
+        if sample['map_flag'] != controller._pause_map:
+            raise GarageControlError('return_map_changed')
+        if controller._pause_epoch != controller._command_epoch:
+            raise GarageControlError(controller._pause_loss_reason)
+
     async def _resume_robot(self) -> None:
         await self.async_control_command('app_resume')
 
     async def _handle_return(self) -> bool:
+        async with self._passage_lock:
+            return await self._handle_return_locked()
+
+    async def _handle_return_locked(self) -> bool:
         """Pause, open, resume while the robot is driving home."""
         self.controller.refresh()
         if not self.controller.is_returning():
             return False
 
-        async def pause() -> None:
-            await self.async_control_command('app_pause')
-
-        async def resume() -> None:
-            await self.async_control_command('app_resume')
-
         try:
-            await self.controller.update_returning(pause=pause, resume=resume)
+            await self.controller.update_returning(pause=self._pause_return_robot, resume=self._resume_robot)
         except GarageControlError as err:
             # Held, not swallowed. The robot is stopped in front of a door that is
             # not confirmed open -- the safe outcome, and one a human has to
@@ -415,8 +740,8 @@ class GarageRuntime:
             # So the hold is announced. `notify` deduplicates on the reason, so a
             # loop that keeps retrying the same failure does not spam.
             _LOGGER.warning(
-                'Garage held on return for %s: %s (the robot is stopped and waits '
-                'for a human)', self.coordinator.duid, err.reason)
+                'Garage held on return for %s: %s (door/resume commands withheld; '
+                'waiting for a human)', self.coordinator.duid, err.reason)
             self.notify(err.reason)
         self.publish()
         return True
@@ -424,6 +749,37 @@ class GarageRuntime:
     # -- command entry -------------------------------------------------------
 
     async def async_send(self, command: Any, send: Callable, *, _stage_owner: object | None = None) -> Any:
+        name = command_name(command)
+        if name in _DIRECT_COMMANDS:
+            if name in ('app_stop', 'app_pause'):
+                self.controller.cancel_return()
+            return await send()
+        if name == 'app_charge':
+            return await self._request_manual_return(send)
+        epoch = self.controller._command_epoch
+        async with self._passage_lock:
+            try:
+                self._require_command_epoch(epoch)
+                self.controller.refresh()
+                if self._manual_return_blocks_commands():
+                    raise GarageControlError('return_continue_required')
+                if (name in _RESUME_COMMANDS and self.controller.robot_state() == 'paused'
+                        and not self.controller._pause_owned):
+                    self.controller.hold_at_door('return_context_lost')
+                    raise GarageControlError('return_context_lost')
+                if self.controller.held_at_door:
+                    if name != 'app_resume':
+                        raise GarageControlError('return_continue_required')
+                    await self.controller.continue_return(resume=self._resume_robot)
+                    return None
+                return await self._async_send_locked(command, send, _stage_owner=_stage_owner)
+            except GarageControlError as err:
+                self.notify(err.reason)
+                raise
+            finally:
+                self.publish()
+
+    async def _async_send_locked(self, command: Any, send: Callable, *, _stage_owner: object | None = None) -> Any:
         """Run one cleaning sequence: open, release the robot, wait, close.
 
         This is the whole ordered process, not a wrapper around a command:
@@ -443,32 +799,24 @@ class GarageRuntime:
         which is what closed a hand-opened door seconds after the household opened it.
         """
         name = command_name(command)
-        if name not in _NEW_TASK_COMMANDS | _RESUME_COMMANDS | _DIRECT_COMMANDS | {'app_charge'}:
+        if name not in _NEW_TASK_COMMANDS | _RESUME_COMMANDS | _DIRECT_COMMANDS:
             raise GarageControlError('unsupported_guarded_command')
         if name in _DIRECT_COMMANDS:
             return await send()
         if self._closed:
             raise GarageControlError('control_unloaded')
 
-        if name == 'app_charge':
-            return await self._send_charge(command, send)
-
         if name not in _NEW_TASK_COMMANDS and name not in _RESUME_COMMANDS:
             # Anything else that is not a clean: no sequence to run.
             return await send()
 
-        exited = False
+        epoch = self.controller._command_epoch
         if name in _CONTROLLED_EXIT_COMMANDS and self._should_controlled_exit(name):
             await self._run_controlled_exit()
-            # The exit already opened the door, confirmed it, drove the robot out
-            # and shut it again. Calling `open_door()` next would reopen the door
-            # the trip just closed -- measured against the old entry point, where
-            # `cover.open_cover` was issued twice and the clean then started with
-            # the door open. The robot is past the door now, so it does not need
-            # passage; the spec's REQ-39 says exactly this.
-            exited = True
-        if not exited:
+            self.controller.refresh()
+        if not self.controller.open_confirmed():
             await self.controller.open_door()
+        self._require_command_epoch(epoch)
         self.publish()
         try:
             result = await send()
@@ -481,77 +829,144 @@ class GarageRuntime:
         # The door work that follows the command belongs to this clean, but it must
         # not block the caller: ``vacuum.clean_area`` has to return promptly, and a
         # clean can run for hours. The sequence continues as one owned task.
-        self._sequence_task = asyncio.create_task(self._finish_sequence())
+        if epoch == self.controller._command_epoch:
+            self._sequence_task = asyncio.create_task(self._finish_sequence())
         return result
 
-    async def _send_charge(self, command: Any, send: Callable) -> Any:
-        """Send the robot home with the door already open.
+    def _require_command_epoch(self, epoch: int) -> None:
+        if self._closed:
+            raise GarageControlError('control_unloaded')
+        if epoch != self.controller._command_epoch:
+            raise GarageControlError('return_context_lost')
 
-        `app_charge` used to be forwarded untouched. That is right when the robot
-        is on its dock or already inside, and wrong in exactly one case: a clean is
-        running, the robot is beyond the door, and the door has been shut behind it
-        by the departure rule. The household presses "return to base" in Home
-        Assistant, the robot drives at a closed door.
+    def _manual_return_blocks_commands(self) -> bool:
+        """Keep the passage reserved through final close, including after docking."""
+        return (self._manual_return_pending or self._manual_return_epoch is not None
+                or self.controller.manual_return_waiting())
 
-        So when the robot is working and away from the dock, nothing is sent until
-        the door is confirmed open. Pausing first is not about the door: a robot
-        already driving home may be metres away and turn back, so it is stopped
-        before anything else changes, then released once the way is clear.
-
-        Everything else falls through untouched -- a docked robot, an idle robot,
-        a cancelled sequence. Sending the command late would be a different bug
-        from sending it with the door shut.
-        """
-        self.controller.refresh()
-        if not self._needs_passage_for_charge():
-            return await send()
-
-        _LOGGER.info(
-            'Garage: sending %s home from outside; pausing, opening, then releasing',
-            self.coordinator.duid)
+    async def _request_manual_return(self, send: Callable) -> Any:
+        """Revoke old actions immediately, then take the shared action lock."""
+        if self._manual_return_pending:
+            raise GarageControlError('return_continue_required')
+        controller = self.controller
+        controller.refresh()
+        if controller.robot_docked() and (not self._passage_lock.locked() or controller.task_running()):
+            _LOGGER.info('Manual return skipped: robot is already docked')
+            return None
+        self._manual_return_pending = True
+        sequence = self._sequence_task
+        controller.cancel_return()
+        epoch = controller._command_epoch
         try:
-            await self._pause_robot()
-            self.controller.refresh()
-            if self.controller.robot_state() != 'paused':
-                # Could not stop it. Opening the door is still the safe move: an
-                # open door cannot be driven into.
-                _LOGGER.warning(
-                    'Garage: could not pause %s before sending it home',
-                    self.coordinator.duid)
-            await self.controller.open_door()
+            async with self._passage_lock:
+                self._require_command_epoch(epoch)
+                controller.refresh()
+                if controller.robot_docked():
+                    _LOGGER.info('Manual return skipped: robot is already docked')
+                    return None
+                if sequence is not None:
+                    sequence.cancel()
+                    self._sequence_task = None
+                response = await self._send_charge(send, epoch)
+                if epoch == controller._command_epoch:
+                    controller.task_in_progress = True
+                    controller.held_at_door = False
+                    controller.last_error = None
+                    controller.phase = 'resuming_return'
+                    self.notify(None)
+                    self._manual_return_epoch = epoch
+                    self._sequence_task = asyncio.create_task(self._finish_sequence(manual_return_epoch=epoch))
+                return response
+        except (Exception, asyncio.CancelledError) as err:
+            reason = getattr(err, 'reason', None) or 'return_command_failed'
+            controller.hold_at_door(reason)
+            self._manual_return_pending = False
+            self.notify(reason)
+            if isinstance(err, asyncio.CancelledError):
+                raise
+            raise GarageControlError(reason) from err
+        finally:
+            self._manual_return_pending = False
             self.publish()
-            result = await send()
-        except GarageControlError:
-            self.publish()
-            raise
-        self.publish()
-        return result
 
-    def _needs_passage_for_charge(self) -> bool:
-        """Whether the robot has to come in through the door to reach its dock.
+    def _manual_return_door_open(self) -> bool | None:
+        """Return the physical endpoint, or None while it is still unconfirmed."""
+        controller = self.controller
+        controller.refresh()
+        cover = self.hass.states.get(self.binding.get('cover_entity_id', ''))
+        cover_state = getattr(cover, 'state', None)
+        if cover_state == 'closing':
+            # General passage treats an external close as unavailable. The manual
+            # request can wait for it to settle without granting passage.
+            return None
+        reason = controller.door_blocked_reason()
+        if reason is not None:
+            raise GarageControlError(reason)
+        if cover_state == 'opening':
+            return None
+        if controller.open_confirmed():
+            return True
+        if controller.closed_confirmed():
+            return False
+        return None
 
-        True when the robot is running a task and is not already on the dock. A
-        robot inside the cabinet needs no passage; one outside does, whether the
-        door is open now or was shut moments ago.
-        """
-        if self.controller.robot_docked():
-            return False
-        if not self.controller.task_running():
-            return False
-        # Outside means the door is between it and the dock.
-        return self.controller.robot_outside()
+    async def _wait_for_manual_return_endpoint(
+        self, *, recheck: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
+        controller = self.controller
+        deadline = self.clock() + float(self.binding.get('operation_timeout_seconds', 90))
+        while True:
+            controller.refresh()
+            if (self._closed or not controller._pause_owned
+                    or controller._pause_epoch != controller._command_epoch):
+                raise GarageControlError(controller._pause_loss_reason)
+            endpoint = self._manual_return_door_open()
+            if endpoint is not None:
+                if recheck is not None:
+                    await recheck()
+                elif not controller.passage_context_valid():
+                    await self._read_return_status()
+                if not controller.passage_context_valid():
+                    raise GarageControlError(controller._pause_loss_reason)
+                # The door can start moving while the active status query runs.
+                endpoint = self._manual_return_door_open()
+                if endpoint is not None:
+                    return endpoint
+            if self.clock() >= deadline:
+                raise GarageControlError('open_not_confirmed')
+            await asyncio.sleep(0.2)
+
+    async def _send_charge(self, send: Callable, epoch: int) -> Any:
+        controller = self.controller
+        if self._manual_return_door_open() is not True:
+            await controller.pause_for_passage(self._pause_return_robot)
+            if await self._wait_for_manual_return_endpoint():
+                await self._read_return_status()
+                if not controller.passage_context_valid():
+                    raise GarageControlError(controller._pause_loss_reason)
+            else:
+                if controller.prepare_passage_clearance is not None:
+                    await controller.prepare_passage_clearance()
+                if not await self._wait_for_manual_return_endpoint(recheck=controller.recheck_return_clearance):
+                    await controller.open_door(continuing_return=True)
+                await self._wait_for_manual_return_endpoint(recheck=controller.recheck_return_clearance)
+        self._passage_bindings()
+        if self._manual_return_door_open() is not True:
+            raise GarageControlError('open_not_confirmed')
+        self._require_command_epoch(epoch)
+        controller.begin_manual_return()
+        return await send()
 
     #: How long a clean gets to prove it started before the sequence gives up on it.
     #: Long enough for a command to reach the robot and for the robot to leave its dock;
     #: short enough that a stale sequence cannot survive into the next hour.
     START_CONFIRMATION_SECONDS = 180
 
-    async def _finish_sequence(self) -> None:
-        """Carry one clean through to its end: mid-task returns, then the final close.
+    async def _finish_sequence(self, *, manual_return_epoch: int | None = None) -> None:
+        """Follow an accepted clean or manual return through its final close.
 
-        Started by ``async_send`` right after the command is accepted, so this belongs
-        to exactly one clean. It ends when the robot is home and the door is shut, or
-        when the sequence times out.
+        A manual return skips clean-start observation and only checks the
+        conditions for the final close. The dispatch sample gates its docking proof.
 
         It first waits for proof that the clean actually began. A command can be accepted
         and still never move the robot -- a dropped cloud call, a robot that was busy, a
@@ -562,22 +977,18 @@ class GarageRuntime:
         """
         timeout = float(self.binding.get('sequence_timeout_minutes', 480)) * 60
         deadline = self.clock() + max(1.0, timeout)
+        manual_only = manual_return_epoch is not None
         try:
-            if not await self._await_clean_started():
+            if not manual_only and not await self._await_clean_started():
                 return
             while True:
-                if self._closed:
+                if self._closed or (manual_only and self.controller.held_at_door):
                     return
-                self.controller.refresh()
-                if await self._handle_return():
-                    pass
-                elif await self.controller.update_after_departure(
-                    pause=self._pause_robot, resume=self._resume_robot,
-                ):
-                    pass
-                self.publish()
-                if await self.controller.sequence_finished():
-                    return
+                async with self._passage_lock:
+                    if manual_only and manual_return_epoch != self.controller._command_epoch:
+                        return
+                    if not self._manual_return_pending and await self._sequence_step(manual_only):
+                        return
                 if self.clock() >= deadline:
                     _LOGGER.warning(
                         'Garage sequence for %s did not finish within %.0f minutes; '
@@ -604,7 +1015,27 @@ class GarageRuntime:
             self.notify('sequence_failed')
             self.publish()
         finally:
+            if manual_only and self._manual_return_epoch == manual_return_epoch:
+                self._manual_return_epoch = None
             self.publish()
+
+    async def _sequence_step(self, manual_only: bool) -> bool:
+        controller = self.controller
+        controller.refresh()
+        if manual_only:
+            if controller.task_running():
+                return False
+        elif not await self._handle_return_locked() and not self._manual_return_pending:
+            await controller.update_after_departure(pause=self._pause_robot)
+            if controller.held_at_door:
+                self.notify(controller.last_error)
+        self.publish()
+        if self._manual_return_pending:
+            return False
+        finished = await controller.sequence_finished()
+        if manual_only and finished:
+            self.notify(controller.last_error)
+        return finished
 
     async def _await_clean_started(self) -> bool:
         """Wait until the robot is actually working, or give up on this clean.
@@ -656,46 +1087,11 @@ class GarageRuntime:
         )
 
     def _controlled_exit_distance(self) -> int | None:
-        """Return the distance to drive past the zone edge.
-
-        A binding saved before 0.12.0 stores a coordinate waypoint instead. It is
-        converted here rather than at validation time because the conversion needs
-        the danger zone and the charger, and the validator is a pure function. The
-        legacy coordinates are never read for anything else.
-
-        Returns None when the binding carries neither a distance nor a convertible
-        waypoint, or when the geometry needed to convert is unavailable.
-        """
-        if 'controlled_exit_distance_mm' in self.binding:
-            return int(self.binding['controlled_exit_distance_mm'])
-        geometry = self._exit_geometry()
-        if geometry is None:
-            return None
-        raw_x = self.binding.get('controlled_exit_x')
-        raw_y = self.binding.get('controlled_exit_y')
-        if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
-                   for v in (raw_x, raw_y)):
-            return None
-        try:
-            converted = legacy_exit_distance(
-                waypoint=(float(raw_x), float(raw_y)), dock=geometry[0],
-                zone_min=geometry[1], zone_max=geometry[2],
-                direction=self.binding.get('controlled_exit_direction', 'auto'),
-            )
-        except GarageConfigError as err:
-            _LOGGER.warning(
-                'Garage exit waypoint for %s cannot be converted: %s',
-                self.coordinator.duid, err.reason)
-            return None
-        if converted is None:
-            return None
-        distance, lateral = converted
-        if lateral > CONTROLLED_EXIT_LATERAL_WARN_MM:
-            _LOGGER.warning(
-                'Garage exit waypoint for %s sits %.0f mm off the exit axis; the '
-                'lateral component cannot be represented and is dropped',
-                self.coordinator.duid, lateral)
-        return distance
+        """Return the configured distance to drive past the zone edge."""
+        value = self.binding.get('controlled_exit_distance_mm')
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+            return int(value)
+        return None
 
     def _controlled_exit_settings(self) -> dict[str, Any]:
         """Resolve the waypoint from direction and distance.
@@ -740,37 +1136,37 @@ class GarageRuntime:
         return True
 
     async def _run_controlled_exit(self) -> None:
-        """Drive straight out, shut the door, then let the caller send the clean.
+        """Drive straight out of the cabinet, keeping the door open for the clean.
+
+        The door stays open after arrival so the subsequent clean command can
+        still return to the dock immediately (for example, to detach or wash the
+        mop) without hitting a closed door. Closing behind the robot belongs to
+        ``update_after_departure`` once active cleaning has moved well clear.
 
         Failure is terminal for this attempt: a clean must not start inside the
-        cabinet with the door shut.
-
-        Every exit ends with the controller in a state somebody can reason about.
-        That is not decoration: on 2026-11-08 the arrival check could not succeed,
-        the deadline raised, and nothing else ran -- the sequence flag still said a
-        clean owned the door, the phase still said ``controlled_exit``,
-        ``last_error`` was empty so ``garage_problem`` read "off", and no event was
-        fired. The door stayed open for hours with no alarm. So the countdown is
-        wrapped: on the way out the door is put in the safest state its evidence
-        supports, and the failure is always announced.
+        cabinet with the door shut, and an unconfirmed trip leaves the door open
+        and reports the failure.
         """
         settings = self._controlled_exit_settings()
         target = (settings['x'], settings['y'])
+        epoch = self.controller._command_epoch
         self.controller.refresh()
         await self.controller.open_door()
+        self._require_command_epoch(epoch)
         self.controller.phase = 'controlled_exit'
         self.publish()
         try:
             await self.async_control_command('app_goto_target', list(target))
-            await self._await_controlled_exit_arrival(target, settings['timeout'])
+            await self._await_controlled_exit_arrival(target, settings['timeout'], epoch)
         except BaseException as err:  # noqa: BLE001 - every exit path must settle
-            await self._abandon_controlled_exit(err)
+            if epoch == self.controller._command_epoch:
+                self._record_controlled_exit_failure(err)
             raise
-        await self.controller.close_door()
-        self.controller.phase = 'closed_outside'
+        self._require_command_epoch(epoch)
+        self.controller.phase = 'outside'
         self.publish()
 
-    #: Distinct status samples that must agree before the door may move.
+    #: Distinct status samples that must agree before the robot is considered settled.
     #:
     #: Counted by sample identity, not by loop iteration and not by elapsed time.
     #: ``refresh()`` re-reads the last *cached* sample, and this loop wakes several
@@ -781,7 +1177,7 @@ class GarageRuntime:
     CONTROLLED_EXIT_SETTLE_SAMPLES = 2
 
     async def _await_controlled_exit_arrival(
-        self, target: tuple[float, float], timeout: float,
+        self, target: tuple[float, float], timeout: float, epoch: int,
     ) -> None:
         """Wait until the trip is over and the robot is clear of the zone.
 
@@ -795,6 +1191,7 @@ class GarageRuntime:
         deadline = self.clock() + float(timeout)
         agreeing: set[Any] = set()
         while True:
+            self._require_command_epoch(epoch)
             self.controller.refresh()
             if self.controller.controlled_exit_arrived(target):
                 agreeing.add(self.controller.robot.sample_id)
@@ -810,8 +1207,8 @@ class GarageRuntime:
     def _report_arrival_offset(self, target: tuple[float, float]) -> None:
         """Record how far the robot stopped from the waypoint it was given.
 
-        Not a failure: the trip ended and the robot is outside, so the door can
-        move. But if it stopped well short -- blocked, or the waypoint was
+        Not a failure: the trip ended and the robot is outside, so the clean can
+        begin. But if it stopped well short -- blocked, or the waypoint was
         unreachable -- saying nothing would let the household believe the
         configured distance was honoured.
         """
@@ -827,20 +1224,12 @@ class GarageRuntime:
         if offset > CONTROLLED_EXIT_TOLERANCE_MM:
             _LOGGER.warning(
                 'Garage exit for %s finished %.0f mm from the waypoint (tolerance '
-                '%.0f mm); the door is still safe to close because the robot is '
-                'confirmed outside the danger zone',
+                '%.0f mm); the robot is confirmed outside the danger zone, '
+                'continuing to start the clean',
                 self.coordinator.duid, offset, CONTROLLED_EXIT_TOLERANCE_MM)
 
-    async def _abandon_controlled_exit(self, err: BaseException) -> None:
-        """Leave a failed exit in a state the household can see and act on.
-
-        The door goes shut only when the robot is *confirmed* outside and not on
-        its dock: then the trip it was opened for is over, and an open door has
-        no purpose. When that cannot be shown, the door is left as it is -- open
-        is untidy, closing on a robot that may still be in the doorway is damage.
-        Either way the flag that made this sequence the door's owner is cleared,
-        so a later clean is not refused by work that no longer exists.
-        """
+    def _record_controlled_exit_failure(self, err: BaseException) -> None:
+        """Release ownership and report the failure. Only a settled GOTO can close the door."""
         reason = getattr(err, 'reason', None) or 'controlled_exit_failed'
         if not isinstance(err, GarageControlError):
             _LOGGER.exception('Garage controlled exit for %s failed', self.coordinator.duid)
@@ -850,40 +1239,41 @@ class GarageRuntime:
                 self.coordinator.duid, reason, self.controller.robot_state(),
                 getattr(self.controller.robot, 'outside_danger_zone', None),
             )
-        # The reported failure stays the exit's own, even when the tidy-up below
-        # succeeds: `close_door` clears `last_error` on success, which would hide
-        # the reason this sequence died and leave `garage_problem` reading "off".
-        reported = reason
-        try:
-            if self.controller.robot_outside():
-                await self.controller.close_door()
-        except GarageControlError as close_err:
-            _LOGGER.warning(
-                'Garage controlled exit for %s could not close the door: %s',
-                self.coordinator.duid, close_err.reason,
-            )
-            reported = close_err.reason
-        finally:
-            # The flag says "a sequence owns this door". This sequence is over, so
-            # leaving it set would make every later clean look like a second one.
-            self.controller.task_in_progress = False
-            self.controller.last_error = reported
-            # Report where the door actually is rather than inventing a stuck
-            # phase: the fault is carried by `last_error` / `garage_problem`, and
-            # `blocked` is reserved for "the door cannot be read", which is a
-            # different problem with a different remedy.
-            self._sync_phase_with_door()
-            self.notify(reported)
-            self.publish()
+        self.controller.task_in_progress = False
+        self.controller.last_error = reason
+        self._sync_phase_with_door()
+        self.notify(reason)
+        self.publish()
 
 
     # -- explicit entries ----------------------------------------------------
 
     async def async_request_open(self) -> None:
-        await self.controller.open_door()
-        self.publish()
+        epoch = self.controller._command_epoch
+        async with self._passage_lock:
+            try:
+                self._require_command_epoch(epoch)
+                self.controller.refresh()
+                if self._manual_return_blocks_commands():
+                    raise GarageControlError('return_continue_required')
+                await self.controller.open_door()
+            except GarageControlError as err:
+                self.notify(err.reason)
+                raise
+            finally:
+                self.publish()
 
     async def async_request_close(self) -> None:
+        epoch = self.controller._command_epoch
+        async with self._passage_lock:
+            self._require_command_epoch(epoch)
+            self.controller.refresh()
+            if (self._manual_return_blocks_commands() or self.controller.held_at_door
+                    or self.controller.is_on_the_way_back()):
+                raise GarageControlError('return_continue_required')
+            await self._request_close_locked()
+
+    async def _request_close_locked(self) -> None:
         """Close on explicit request, refusing only when the robot is known to be inside.
 
         The door is the household's, not this integration's, so a request to close it is
@@ -916,22 +1306,24 @@ class GarageRuntime:
         self.publish()
 
     async def async_routine(self, send: Callable) -> Any:
-        """A server-side routine drives the robot, so open the door first."""
-        await self.controller.open_door()
-        self.publish()
-        try:
-            return await send()
-        finally:
+        epoch = self.controller._command_epoch
+        async with self._passage_lock:
+            self._require_command_epoch(epoch)
+            self.controller.refresh()
+            if self._manual_return_blocks_commands():
+                raise GarageControlError('return_continue_required')
+            await self.controller.open_door()
             self.publish()
+            try:
+                self._require_command_epoch(epoch)
+                return await send()
+            finally:
+                self.publish()
 
     def reset(self) -> None:
-        """Re-read reality. Nothing is latched, so there is nothing to release.
-
-        Kept because the service still exists; it is a plain observation refresh,
-        not an escape hatch from a hold.
-        """
+        """Refresh observations without releasing a held return or moving devices."""
         self.controller.refresh()
-        self.controller.phase = 'idle' if self.controller.closed_confirmed() else 'outside'
+        self._sync_phase_with_door()
         self.publish()
 
     # -- stages (kept for the multi-stage scripts) ---------------------------
@@ -950,11 +1342,13 @@ class GarageRuntime:
         command = stage.get('command')
         if command not in _CONTROLLED_EXIT_COMMANDS:
             raise GarageControlError('invalid_stage')
+        epoch = self.controller._command_epoch
         try:
             await self.async_send(command, send)
             await self._await_stage_completion(
                 float(stage.get('timeout_minutes',
-                                self.binding.get('stage_timeout_minutes', 180))) * 60
+                                self.binding.get('stage_timeout_minutes', 180))) * 60,
+                epoch=epoch,
             )
             self.stage_result, self.stage_reason = 'succeeded', None
         except Exception as err:  # noqa: BLE001 - reported to the script
@@ -967,7 +1361,7 @@ class GarageRuntime:
                 'interruption_revision': 0,
                 'result': self.stage_result, 'reason': self.stage_reason}
 
-    async def _await_stage_completion(self, timeout_seconds: float) -> None:
+    async def _await_stage_completion(self, timeout_seconds: float, *, epoch: int | None = None) -> None:
         """Block until the task this stage started is over.
 
         "Over" means the robot reports no active task *and* is back on its dock.
@@ -979,10 +1373,10 @@ class GarageRuntime:
         completion is one nobody can vouch for, and the script must hear that
         rather than move on to the next room.
         """
+        epoch = self.controller._command_epoch if epoch is None else epoch
         deadline = self.clock() + max(1.0, timeout_seconds)
         while True:
-            if self._closed:
-                raise GarageControlError('control_unloaded')
+            self._require_command_epoch(epoch)
             self.controller.refresh()
             if not self.controller.task_running() and self.controller.robot_docked():
                 return
@@ -1023,19 +1417,14 @@ class GarageRuntime:
             attributes['controlled_exit_target'] = [settings['x'], settings['y']]
         if self.exit_arrival_offset_mm is not None:
             attributes['controlled_exit_arrival_offset_mm'] = self.exit_arrival_offset_mm
-        legacy = {
-            key: self.binding[key]
-            for key in ('controlled_exit_x', 'controlled_exit_y')
-            if key in self.binding
-        }
-        if legacy:
-            attributes['controlled_exit_legacy_xy'] = legacy
         return attributes
 
     # -- events and listeners ------------------------------------------------
 
     def notify(self, reason: str | None) -> None:
         """Publish a state-change hint. Never used to demand operator action."""
+        if self._manual_return_pending and reason == 'return_context_lost':
+            return  # Taking over revokes the previous attempt by design.
         if reason == self._last_issue:
             return
         self._last_issue = reason

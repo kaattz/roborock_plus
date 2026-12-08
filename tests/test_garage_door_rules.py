@@ -3,8 +3,8 @@
 Two properties matter more than any other here:
 
 1. opening is proactive and confirmed before the robot is released;
-2. nothing latches. Unusable feedback makes the controller stand down, and the
-   next usable sample resumes normal work with no operator step.
+2. docked opening failures can recover when feedback becomes usable; return
+   passage failures instead stay held until an explicit safe continuation.
 
 The second is the reason this module exists: the previous design required a
 human to "release" a controller that had latched on a stale task record, and the
@@ -14,6 +14,7 @@ release itself was blocked by that same record.
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -38,7 +39,11 @@ class Rig:
         self.state = 'charging'
         self.trusted = True
         self.fresh = True
+        self.sample_id = time.time()
         self.permit_close = True
+        self.departure_distance = 2000.0
+        self.now = 0.0
+        self.auto_tick = True
 
     def door(self):
         if not self.usable:
@@ -54,10 +59,15 @@ class Rig:
             'close_contact': 'off' if self.opened else 'on',
         }
 
+    def observe(self, state):
+        self.state = state
+        self.sample_id = time.time()
+
     def robot(self):
         return NS(
             state=self.state, docked=self.docked, outside_danger_zone=self.outside,
             position_trusted=self.trusted, fresh=self.fresh,
+            sample_id=self.sample_id, sample_started_utc=self.sample_id,
         )
 
     async def move(self, direction):
@@ -66,14 +76,11 @@ class Rig:
         return {'ok': True}
 
     def build(self):
-        # A clock that advances on every read. A frozen clock would make the
-        # pause-confirmation loop spin forever, which is a property of the test
-        # double rather than of the code under test.
-        ticks = {'n': 0}
-
+        # A clock that advances on every read unless stepped explicitly.
         def clock():
-            ticks['n'] += 1
-            return float(ticks['n']) * 0.5
+            if self.auto_tick:
+                self.now += 0.5
+            return self.now
 
         async def instant(_delay):
             return None
@@ -94,9 +101,12 @@ class Rig:
             door_observation=self.door,
             robot_observation=self.robot,
             move_door=self.move,
+            # Test-only trustworthy position source.
+            passage_clearance=lambda: None,
             close_allowed=lambda: self.permit_close,
             clock=clock,
             sleep=instant,
+            departure_distance_mm=lambda: self.departure_distance,
         )
 
 
@@ -172,24 +182,31 @@ def test_there_is_no_reset_entry_at_all():
 def test_closing_happens_only_after_the_robot_is_confirmed_outside():
     rig = Rig(opened=True)
     controller = rig.build()
+    rig.state = 'cleaning'
     rig.outside = False
     assert asyncio.run(controller.update_after_departure()) is False
     assert rig.calls == [], 'a robot still inside must not have the door shut on it'
 
 
-def test_closing_happens_once_the_robot_is_outside():
+def test_outside_alone_cannot_close_without_distance_and_settle():
     rig = Rig(opened=True)
+    rig.departure_distance = None
     controller = rig.build()
+    rig.state = 'cleaning'
     rig.outside = True
     rig.docked = False
-    assert asyncio.run(controller.update_after_departure()) is True
-    assert rig.calls == ['close']
-    assert controller.phase == 'closed_outside'
+    assert asyncio.run(controller.update_after_departure()) is False
+    rig.now += 20.0
+    rig.sample_id += 1.0
+    assert asyncio.run(controller.update_after_departure()) is False
+    assert rig.calls == []
+    assert not controller.held_at_door
 
 
 def test_an_untrusted_position_does_not_authorise_closing():
     rig = Rig(opened=True)
     controller = rig.build()
+    rig.state = 'cleaning'
     rig.outside = True
     rig.docked = False
     rig.trusted = False
@@ -206,6 +223,7 @@ def test_a_docked_robot_never_counts_as_outside_even_if_the_flag_says_so():
     """
     rig = Rig(opened=True)
     controller = rig.build()
+    rig.state = 'cleaning'
     rig.outside = True      # flag says outside
     rig.docked = True       # but the robot is on its dock
     assert controller.robot_outside() is False
@@ -223,8 +241,12 @@ def test_the_family_permission_blocks_closing():
     rig = Rig(opened=True)
     rig.permit_close = False
     controller = rig.build()
+    rig.state = 'cleaning'
     rig.outside = True
     rig.docked = False
+    assert asyncio.run(controller.update_after_departure()) is False
+    rig.now += 15.0
+    rig.sample_id += 1.0
     assert asyncio.run(controller.update_after_departure()) is True
     assert rig.calls == [], 'the door must not be commanded'
     assert controller.phase == 'blocked'
@@ -241,10 +263,11 @@ def test_returning_pauses_before_opening_and_resumes_only_after():
 
     async def pause():
         order.append('pause')
-        rig.state = 'paused'
+        rig.observe('paused')
 
     async def resume():
         order.append('resume')
+        rig.observe('returning_home')
 
     asyncio.run(controller.update_returning(pause=pause, resume=resume))
     assert order == ['pause', 'resume']

@@ -75,11 +75,16 @@ from .garage_config import (
     CONF_GARAGE_CONTROL_VERSION,
     DEFAULT_CONTROLLED_EXIT_DISTANCE,
     DEFAULT_CONTROLLED_EXIT_TIMEOUT,
+    DOOR_TYPES,
+    DOOR_GEOMETRY_FIELDS,
+    DOOR_NUMERIC_RANGES,
+    DOOR_SWEEP_SIDES,
+    DOOR_HINGE_SIDES,
     EVIDENCE_SOURCES,
     exit_distance_from_dock,
-    legacy_exit_distance,
     EXIT_DIRECTIONS,
     GARAGE_CONTROL_VERSION,
+    INITIALIZED_KEY,
     NUMERIC_RANGES,
     GarageConfigError,
     longest_endpoint_wait,
@@ -87,7 +92,6 @@ from .garage_config import (
     suggested_timing_values,
     validate_binding,
     validate_binding_ownership,
-    validate_legacy_guard_ownership,
 )
 from .server_url import (
     is_official_cloud_url,
@@ -363,6 +367,9 @@ class RoborockOptionsFlowHandler(OptionsFlow):
     def __init__(self, config_entry: RoborockConfigEntry) -> None:
         """Initialize options flow."""
         self.options = deepcopy(dict(config_entry.options))
+        self._original_options = deepcopy({
+            key: value for key, value in config_entry.options.items() if key != INITIALIZED_KEY
+        })
         self._garage_duid: str | None = None
         self._garage_draft: dict[str, Any] | None = None
         self._drawables_input: dict[str, Any] | None = None
@@ -433,17 +440,9 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             self.options[CONF_SHOW_WALLS] = user_input.pop(CONF_SHOW_WALLS)
             self.options.setdefault(DRAWABLES, {}).update(user_input)
             if not errors:
-                try:
-                    validate_legacy_guard_ownership(
-                        self.options, entry_id=self.config_entry.entry_id,
-                        entries=self._garage_ownership_entries(),
-                    )
-                except GarageConfigError as error:
-                    errors["base"] = error.reason
-            if not errors:
                 if configure_garage:
                     return await self.async_step_garage_select()
-                return self.async_create_entry(title="", data=self.options)
+                return self._finish_options()
 
         current_interval = self.options.get(
             CONF_V1_LOCAL_STATUS_POLL_INTERVAL,
@@ -628,7 +627,8 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             else:
                 self._garage_duid = user_input["duid"]
                 self._garage_draft = None
-                return await self.async_step_garage()
+                self._garage_equal_leaves = False
+                return await self.async_step_garage_geometry()
         return self.async_show_form(
             step_id="garage_select",
             data_schema=vol.Schema({
@@ -699,7 +699,42 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             self._garage_draft = deepcopy(dict(
                 self.options.get(CONF_GARAGE_BINDINGS, {}).get(self._garage_duid, {})
             ))
+            self._garage_draft.setdefault('task_door_mode', 'after_exit')
         return self._garage_draft
+
+    async def async_step_garage_geometry(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Keep measurements primary; hardware settings stay on their own pages."""
+        if self._garage_duid is None:
+            return await self.async_step_garage_select()
+        values = self._garage_values()
+        if user_input is not None:
+            previous_type = values.get('door_type', 'unconfigured')
+            submitted = dict(user_input)
+            advanced = submitted.pop('show_advanced_settings', False)
+            equal = submitted.pop('equal_door_leaves', False)
+            if not isinstance(advanced, bool) or not isinstance(equal, bool):
+                return self._garage_form('garage_geometry', {'base': 'invalid_boolean_value'})
+            values.update(submitted)
+            values['geometry_schema'] = 2
+            if advanced:
+                return await self.async_step_garage()
+            if equal and not getattr(self, '_garage_equal_leaves', False):
+                width = values.get('door_width_mm')
+                if type(width) in (int, float) and math.isfinite(width) and width > 0:
+                    values.setdefault('door_left_leaf_width_mm', width / 2)
+                    values.setdefault('door_right_leaf_width_mm', width / 2)
+                self._garage_equal_leaves = True
+                return self._garage_form('garage_geometry')
+            self._garage_equal_leaves = equal
+            if values.get('door_type', 'unconfigured') != previous_type:
+                return self._garage_form('garage_geometry')
+            try:
+                return self._save_garage_binding()
+            except GarageConfigError as error:
+                return self._garage_error_form(error)
+        return self._garage_form('garage_geometry')
 
     def _garage_feedback_fields(self) -> tuple[str, ...]:
         values = self._garage_values()
@@ -763,7 +798,19 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             self._validate_garage_ownership(binding)
         self.options[CONF_GARAGE_CONTROL_VERSION] = GARAGE_CONTROL_VERSION
         self.options.setdefault(CONF_GARAGE_BINDINGS, {})[self._garage_duid] = binding
-        return self.async_create_entry(title="", data=self.options)
+        return self._finish_options()
+
+    def _finish_options(self) -> ConfigFlowResult:
+        """Protect settings saved after another editor opened this form."""
+        current = self.config_entry.options
+        current_settings = {key: value for key, value in current.items() if key != INITIALIZED_KEY}
+        if current_settings != self._original_options:
+            return self.async_abort(reason="options_changed")
+        result = dict(self.options)
+        result.pop(INITIALIZED_KEY, None)
+        if INITIALIZED_KEY in current:
+            result[INITIALIZED_KEY] = deepcopy(current[INITIALIZED_KEY])
+        return self.async_create_entry(title="", data=result)
 
     def _garage_fields(self, step_id: str) -> tuple[str, ...]:
         if step_id == "garage":
@@ -771,6 +818,18 @@ class RoborockOptionsFlowHandler(OptionsFlow):
         if step_id == "garage_feedback":
             return self._garage_feedback_fields()
         values = self._garage_values()
+        if step_id == 'garage_geometry':
+            fields = ['enabled', 'door_type', 'show_advanced_settings']
+            door_type = values.get('door_type', 'unconfigured')
+            if door_type in DOOR_TYPES and door_type != 'unconfigured':
+                fields.extend(('parked_body_to_door_gap_mm', 'door_width_mm',
+                               'door_sweep_side', 'robot_diameter_mm', 'safety_margin_mm'))
+                fields.extend({
+                    'swing_single': ('door_leaf_width_mm', 'door_hinge_side'),
+                    'swing_double': ('equal_door_leaves', 'door_left_leaf_width_mm', 'door_right_leaf_width_mm'),
+                    'lift_up': ('door_panel_height_mm',),
+                }[door_type])
+            return tuple(fields)
         fields = list(required_timing_fields(values))
         sources = (values.get("open_source"), values.get("close_source"))
         if "timed" in sources or ("position" in sources and values.get("position_kind") == "estimated"):
@@ -837,30 +896,6 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             (float(zone.max_x), float(zone.max_y)),
         )
 
-    def _legacy_distance_suggestion(self) -> int | None:
-        """Convert a pre-0.12.0 coordinate waypoint into a distance, for prefill.
-
-        Display only. The binding keeps its coordinates until the operator saves,
-        and the runtime does the authoritative conversion in the same way.
-        """
-        values = self._garage_values()
-        geometry = self._exit_geometry()
-        if geometry is None:
-            return None
-        raw_x, raw_y = values.get("controlled_exit_x"), values.get("controlled_exit_y")
-        if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
-                   for v in (raw_x, raw_y)):
-            return None
-        try:
-            converted = legacy_exit_distance(
-                waypoint=(float(raw_x), float(raw_y)), dock=geometry[0],
-                zone_min=geometry[1], zone_max=geometry[2],
-                direction=values.get("controlled_exit_direction", "auto"),
-            )
-        except GarageConfigError:
-            return None
-        return None if converted is None else converted[0]
-
     def _exit_distance_placeholder(self) -> str:
         """Phrase the distance the way the household thinks about it.
 
@@ -889,7 +924,7 @@ class RoborockOptionsFlowHandler(OptionsFlow):
         errors = {"base": error.reason}
         if error.field:
             errors[error.field] = error.reason
-        for step_id in ("garage", "garage_feedback", "garage_timing"):
+        for step_id in ("garage_geometry", "garage", "garage_feedback", "garage_timing"):
             if error.field in self._garage_fields(step_id):
                 return self._garage_form(step_id, errors)
         if error.field:
@@ -908,6 +943,10 @@ class RoborockOptionsFlowHandler(OptionsFlow):
     ) -> ConfigFlowResult:
         values = self._garage_values()
         timing_suggestions = suggested_timing_values(values) if step_id == "garage_timing" else {}
+        if step_id == 'garage_geometry':
+            timing_suggestions['safety_margin_mm'] = 100
+            if values.get('door_type') == 'swing_single':
+                timing_suggestions['door_leaf_width_mm'] = values.get('door_width_mm')
         if step_id == "garage_timing":
             # Prefill the waypoint from the measured geometry. These are form
             # defaults only: validation still refuses to enable the feature
@@ -919,14 +958,6 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             ):
                 if key not in values:
                     timing_suggestions[key] = value
-            # A binding saved before 0.12.0 has a coordinate waypoint and no
-            # distance. Without this the field would render empty and the
-            # operator would have to guess what number preserves their setup.
-            if 'controlled_exit_distance_mm' not in values and (
-                    'controlled_exit_x' in values or 'controlled_exit_y' in values):
-                migrated = self._legacy_distance_suggestion()
-                if migrated is not None:
-                    timing_suggestions['controlled_exit_distance_mm'] = migrated
         def field(key: str, default: Any = None) -> Any:
             # The waypoint numbers are only shown once the switch is on, so they
             # cannot be Required: a hidden Required field would block the form.
@@ -934,6 +965,7 @@ class RoborockOptionsFlowHandler(OptionsFlow):
                 "allow_estimated", "handover_confirmed",
                 "controlled_exit_enabled", "controlled_exit_direction",
                 "controlled_exit_distance_mm", "controlled_exit_timeout_seconds",
+                *DOOR_GEOMETRY_FIELDS,
             )
             marker = vol.Required if step_id in ("garage_feedback", "garage_timing") and key not in optional else vol.Optional
             if key in values and values[key] not in (None, ""):
@@ -951,7 +983,9 @@ class RoborockOptionsFlowHandler(OptionsFlow):
         selectors = {
             field("enabled", False): bool,
             field("cover_entity_id"): EntitySelector(EntitySelectorConfig(domain="cover")),
-            field("task_door_mode", "hold_open"): choice(["hold_open", "after_exit"], "garage_task_mode"),
+            field("task_door_mode", "after_exit"): choice(["hold_open", "after_exit"], "garage_task_mode"),
+            field('show_advanced_settings', False): bool,
+            field('equal_door_leaves', getattr(self, '_garage_equal_leaves', False)): bool,
             field("open_source"): choice(list(EVIDENCE_SOURCES), "garage_evidence_source"),
             field("close_source"): choice(list(EVIDENCE_SOURCES), "garage_evidence_source"),
             field("open_contact"): EntitySelector(EntitySelectorConfig(domain="binary_sensor")),
@@ -965,25 +999,34 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             field("controlled_exit_enabled", False): bool,
             field("controlled_exit_direction", "auto"): choice(
                 list(EXIT_DIRECTIONS), "garage_exit_direction"),
+            field("door_type", "unconfigured"): choice(list(DOOR_TYPES), "garage_door_type"),
+            field("door_sweep_side"): choice(list(DOOR_SWEEP_SIDES), "garage_door_sweep_side"),
+            field("door_hinge_side"): choice(list(DOOR_HINGE_SIDES), "garage_door_hinge_side"),
         }
         for key, (minimum, maximum) in {
-            **NUMERIC_RANGES, "open_position": (0, 100), "close_position": (0, 100)
+            **NUMERIC_RANGES, **DOOR_NUMERIC_RANGES, 'parked_body_to_door_gap_mm': (0, 65535),
+            "open_position": (0, 100), "close_position": (0, 100)
         }.items():
             if key == "controlled_exit_direction":
                 continue
             default = timing_suggestions.get(key) if key not in values else None
             selectors[field(key, default)] = NumberSelector(NumberSelectorConfig(
-                min=minimum, max=maximum, step=1,
+                min=minimum, max=maximum, step=0.1 if key == "door_heading_deg" else 1,
                 mode=NumberSelectorMode.BOX,
                 unit_of_measurement=(
                     "%" if key.endswith("_position")
-                    else "mm" if key.startswith("controlled_exit_distance")
+                    else "°" if key == "door_heading_deg"
+                    else "mm" if key.endswith("_mm")
                     else "s"
                 ),
             ))
         visible = (*self._garage_fields(step_id), *extra_fields)
         data_schema = {key: selector for key, selector in selectors.items() if key.schema in visible}
         placeholders = {"robot": self._garage_devices().get(self._garage_duid, self._garage_duid)}
+        if step_id == 'garage_geometry':
+            saved = self.options.get('garage_bindings', {}).get(self._garage_duid, {})
+            placeholders['saved_margin'] = str(saved.get('safety_margin_mm', '—'))
+            placeholders['saved_leaf'] = str(saved.get('door_leaf_width_mm', '—'))
         if step_id == "garage_timing" and values.get("controlled_exit_enabled"):
             placeholders["exit_from_dock"] = self._exit_distance_placeholder()
         if errors and "operation_timeout_too_short" in errors.values():

@@ -51,8 +51,10 @@ from .resume_logic import (
     select_resume_command_from_status,
     select_start_or_resume_command,
 )
-from .safe_zone import DEFAULT_DOCK_X, DEFAULT_DOCK_Y, SafeZone, suggest_safe_zone
+from .safe_zone import SafeZone, suggest_safe_zone
 from .safe_zone_store import get_safe_zone_store
+from .door_sweep_context import build_preview, read_dock_position, validate_confirmation
+from .door_sweep_store import get_door_sweep_store
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -185,6 +187,12 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         self._home_trait = coordinator.properties_api.home
         self._maps_trait = coordinator.properties_api.maps
 
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            self.coordinator.display_status.add_update_listener(self.async_write_ha_state)
+        )
+
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator.
@@ -215,9 +223,10 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
     @property
     def activity(self) -> VacuumActivity | None:
         """Return the status of the vacuum cleaner."""
-        if self.coordinator.data is None or self._status_trait.state is None:
+        if self.coordinator.data is None:
             return None
-        return STATE_CODE_TO_STATE.get(self._status_trait.state)
+        state = self.coordinator.display_status.state
+        return STATE_CODE_TO_STATE.get(state) if state is not None else None
 
     @property
     def fan_speed(self) -> str | None:
@@ -241,6 +250,8 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
                     command, lambda: super(RoborockVacuum, self).send(command, params),
                 )
         except GarageControlError as err:
+            if err.reason in ("door_reference_review_required", "dock_reference_drift"):
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key=err.reason) from err
             raise ServiceValidationError(
                 translation_domain=DOMAIN, translation_key='garage_control_error',
                 translation_placeholders={'reason': err.reason},
@@ -589,8 +600,11 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         return True
 
     async def get_dock_position(self) -> ServiceResponse:
-        """Get the fixed dock reference position."""
-        return {"x": DEFAULT_DOCK_X, "y": DEFAULT_DOCK_Y}
+        """Get the real marker in the currently loaded map, never a default."""
+        dock = read_dock_position(self.coordinator.properties_api.map_content.map_data)
+        if dock is None:
+            raise HomeAssistantError('dock_position_unavailable')
+        return dock
 
     async def get_safe_zone(self) -> ServiceResponse:
         """Get the currently configured safe zone."""
@@ -606,29 +620,28 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         close_margin: int,
     ) -> ServiceResponse:
         """Get a suggested safe zone from dock-relative geometry."""
-        zone = suggest_safe_zone(
-            dock_x=DEFAULT_DOCK_X,
-            dock_y=DEFAULT_DOCK_Y,
-            cabinet_direction=cabinet_direction,
-            safe_distance_front=safe_distance_front,
-            safe_half_width=safe_half_width,
-            close_margin=close_margin,
-        )
-        result: dict[str, Any] = {
-            "dock_x": DEFAULT_DOCK_X,
-            "dock_y": DEFAULT_DOCK_Y,
-            **zone.as_dict(),
-        }
         map_content_trait = self.coordinator.properties_api.map_content
         try:
             await map_content_trait.refresh()
         except (RoborockException, ValueError) as err:
             _LOGGER.debug(
                 "Safe-zone suggestion map refresh failed for %s: %s",
-                self.entity_id,
-                err,
+                self.entity_id, err,
             )
-            return result
+        dock = await self.get_dock_position()
+        zone = suggest_safe_zone(
+            dock_x=dock['x'],
+            dock_y=dock['y'],
+            cabinet_direction=cabinet_direction,
+            safe_distance_front=safe_distance_front,
+            safe_half_width=safe_half_width,
+            close_margin=close_margin,
+        )
+        result: dict[str, Any] = {
+            "dock_x": dock['x'],
+            "dock_y": dock['y'],
+            **zone.as_dict(),
+        }
         if (
             map_content_trait.map_data is not None
             and map_content_trait.map_data.image is not None
@@ -657,7 +670,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         )
         return result
 
-    async def get_safe_zone_editor_context(self) -> ServiceResponse:
+    async def get_safe_zone_editor_context(self, *, prepare_candidate: bool = True) -> ServiceResponse:
         """Get all frontend editor context in one response.
 
         The map/home reads below are best-effort: the device refuses or times
@@ -665,15 +678,42 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         editor is far more useful with the last known map than with a 500. Only
         a completely unknown map is treated as an error.
         """
+        from .door_sweep_candidate import (
+            async_prepare_candidate, async_read_entity_status, get_candidates, placement_suggestion,
+        )
+        candidates = get_candidates(self.coordinator)
+        generation = candidates.begin() if prepare_candidate else None
+        home_read_succeeded = False
+        map_before = None
         try:
-            await self._home_trait.refresh()
+            await async_read_entity_status(self)
+            map_before = self._status_trait.current_map
+        except (RoborockException, ValueError) as err:
+            _LOGGER.debug("Editor initial status read failed for %s: %s", self.entity_id, err)
+
+        map_content_trait = self.coordinator.properties_api.map_content
+        map_read_succeeded = await self._async_try_refresh_map_content(map_content_trait)
+        if map_read_succeeded:
+            self.coordinator.note_map_position_sample()
+        try:
+            # Initial discovery switches through every floor. A preview is not
+            # permission to load maps, so only refresh an already discovered home.
+            # Home.refresh also reads map_content and saves that response under
+            # its floor. Run it LAST: another map read here would leave home at A
+            # and map_content at B, defeating the raw-response guard below.
+            if map_before is not None and getattr(self._home_trait, '_discovery_completed', False) is True:
+                await self._home_trait.refresh()
+                home_read_succeeded = True
         except (RoborockException, ValueError) as err:
             _LOGGER.debug(
                 "Falling back to cached home data for %s: %s", self.entity_id, err
             )
-        map_content_trait = self.coordinator.properties_api.map_content
-        if await self._async_try_refresh_map_content(map_content_trait):
-            self.coordinator.note_map_position_sample()
+        map_after = None
+        try:
+            await async_read_entity_status(self)
+            map_after = self._status_trait.current_map
+        except (RoborockException, ValueError):
+            pass  # Browsing cached content is allowed; confirmation is not.
 
         current_map = self._home_trait.current_map_data
         if current_map is None:
@@ -691,6 +731,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         image_entity_id = entity_registry.async_get_entity_id(
             "image", DOMAIN, expected_unique_id
         )
+        exact_image_entity_id = image_entity_id
         image_entries = []
         if image_entity_id is None:
             image_entries = [
@@ -768,6 +809,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         ) is not None:
             image_url = image_state.attributes.get("entity_picture")
 
+        stored_zone = await get_safe_zone_store(self.hass).async_get(self.coordinator.duid)
         current_position = None
         calibration = None
         image_meta = None
@@ -775,14 +817,15 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         # the home data above still produced a map, and the trust fields below
         # are reported either way.
         resolved = self.coordinator.resolve_vacuum_position()
-        if map_content_trait.map_data is not None:
+        # Capture all products of this parse in the same event-loop turn.
+        frame_data = map_content_trait.map_data
+        frame_png = getattr(map_content_trait, 'image_content', None)
+        if frame_data is not None:
             if resolved.x is not None and resolved.y is not None:
                 current_position = {"x": resolved.x, "y": resolved.y}
-            calibration = map_content_trait.map_data.calibration()
-            if map_content_trait.map_data.image is not None:
-                image_meta = map_content_trait.map_data.image.as_dict()
-
-        stored_zone = await get_safe_zone_store(self.hass).async_get(self.coordinator.duid)
+            calibration = frame_data.calibration()
+            if frame_data.image is not None:
+                image_meta = frame_data.image.as_dict()
         result = {
             "vacuum_entity_id": self.entity_id,
             "image_entity_id": image_entity_id,
@@ -793,7 +836,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
                 }
             ),
             "image_url": image_url,
-            "dock_position": {"x": DEFAULT_DOCK_X, "y": DEFAULT_DOCK_Y},
+            "dock_position": read_dock_position(frame_data),
             "current_position": current_position,
             "position_trusted": resolved.trusted,
             "position_source": resolved.reason,
@@ -805,8 +848,126 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
             "image_meta": image_meta,
             "calibration": calibration,
         }
-        _LOGGER.debug("Safe-zone editor context for %s: %s", self.entity_id, result)
+        # The exact image entity and HomeTrait's map-keyed payload must agree.
+        # This only associates the preview geometry with its floor, and says
+        # nothing about when the robot position inside that payload was sampled.
+        home_content = (self._home_trait.home_map_content or {}).get(current_map.map_flag)
+        raw = getattr(map_content_trait, 'raw_api_response', None)
+        source_verified = bool(
+            home_read_succeeded and map_read_succeeded
+            and map_before is not None and map_before == map_after == current_map.map_flag
+            and exact_image_entity_id is not None and image_entity_id == exact_image_entity_id
+            and image_url and raw is not None and home_content is not None
+            and getattr(home_content, 'raw_api_response', None) == raw
+        )
+        store = get_door_sweep_store(self.hass)
+        await store.async_load()
+        binding = self.coordinator.config_entry.options.get('garage_bindings', {}).get(self.coordinator.duid, {})
+        confirmation = store.get_loaded(self.coordinator.duid)
+        result['door_sweep'] = build_preview(
+            binding=binding, duid=self.coordinator.duid, map_flag=current_map.map_flag,
+            map_data=frame_data, image_entity_id=exact_image_entity_id,
+            calibration=calibration, image_meta=image_meta, source_verified=source_verified,
+            zone=None if stored_zone is None else stored_zone.zone,
+            confirmation=confirmation,
+        )
+        result['door_sweep']['parameters'] = dict(binding)
+        suggestion, suggestion_source = placement_suggestion(binding, confirmation)
+        result['door_sweep'].update(placement_suggestion=suggestion,
+                                   placement_suggestion_source=suggestion_source)
+        if prepare_candidate:
+            await async_prepare_candidate(self, result, generation)
+            from .safe_zone_editor import issue_zone_snapshot
+            zone_png = frame_png
+            if (getattr(resolved, 'from_dock', False) and isinstance(raw, bytes)
+                    and (converter := getattr(map_content_trait, 'converter', None)) is not None
+                    and callable(getattr(converter, 'parse_map_content', None))):
+                from functools import partial
+                from .v1_map_render import rerender_map_image
+                drawn = (
+                    None
+                    if frame_data is None or getattr(frame_data, 'vacuum_position', None) is None
+                    else (frame_data.vacuum_position.x, frame_data.vacuum_position.y)
+                )
+                rerender = partial(
+                    rerender_map_image,
+                    raw=raw,
+                    drawn=drawn,
+                    resolved_x=resolved.x,
+                    resolved_y=resolved.y,
+                    trusted=resolved.trusted,
+                    from_dock=resolved.from_dock,
+                    parse=converter.parse_map_content,
+                )
+                executor = getattr(self.hass, 'async_add_executor_job', None)
+                corrected = await executor(rerender) if callable(executor) else rerender()
+                if corrected is not None:
+                    zone_png = corrected
+            result['zone_editor_snapshot'] = issue_zone_snapshot(self, result, zone_png)
+        _LOGGER.debug("Safe-zone editor context prepared for %s", self.entity_id)
         return result
+
+    async def async_preview_door_sweep(
+        self, candidate_id: str, heading_deg: float, lateral_offset_mm: float,
+        alignment_confirmed: bool, image_snapshot_id: str | None = None,
+    ) -> ServiceResponse:
+        """Preview a placement using the current parked candidate, without actions."""
+        from .door_sweep_candidate import prepare_preview
+        try:
+            context = await self.get_safe_zone_editor_context(prepare_candidate=False)
+            preview = prepare_preview(
+                self, candidate_id, context, heading_deg=heading_deg,
+                lateral_offset_mm=lateral_offset_mm, alignment_confirmed=alignment_confirmed,
+            )
+            return {'door_sweep': preview}
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
+
+    async def async_confirm_door_sweep(
+        self, preview_revision: str, image_entity_id: str,
+        candidate_id: str, physical_checked: bool,
+        draft_id: str | None = None, image_snapshot_id: str | None = None,
+    ) -> None:
+        """Confirm manually checked physical geometry; never move a device or reload HA."""
+        from .door_sweep_candidate import get_candidates, validate_preview_for_confirm
+        from .return_wall_shadow import build_reference
+        candidates = get_candidates(self.coordinator)
+        try:
+            context = await self.get_safe_zone_editor_context(prepare_candidate=False)
+            saved = validate_preview_for_confirm(self, candidate_id, context)
+            preview = saved['preview']
+            point = saved['parked_position']
+            parked = validate_confirmation(
+                preview, revision=preview_revision, image_entity_id=image_entity_id,
+                parked_x=point['x'], parked_y=point['y'], physical_checked=physical_checked,
+            )
+            wall_reference = None
+            if (source := saved.get('wall_reference_source')) is not None and preview['map_reference'] is not None:
+                try:
+                    wall_reference = build_reference(source, {
+                        'revision': preview_revision, 'map_reference': preview['map_reference'],
+                        'parked_position': parked, 'reviewed_dock': preview['reviewed_dock'],
+                    })
+                except ValueError as err:
+                    if str(err) not in ('insufficient_anchors', 'wall_pattern_ambiguous'):
+                        raise
+                    _LOGGER.info(
+                        'Return wall reference skipped for %s (%s); keeping exact local wall check',
+                        self.coordinator.duid, err,
+                    )
+            await get_door_sweep_store(self.hass).async_confirm(
+                self.coordinator.duid, preview_revision, parked,
+                geometry_schema=2, placement=saved['placement'],
+                validate=lambda: validate_preview_for_confirm(self, candidate_id, context),
+                map_reference=preview['map_reference'],
+                passage_reference_version=preview['passage_reference_version'],
+                reviewed_dock=preview['reviewed_dock'],
+                return_wall_reference=wall_reference,
+            )
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
+        if candidates.last_preview is saved:
+            candidates.begin()
 
     async def async_set_safe_zone(
         self,
@@ -814,14 +975,27 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         max_x: int,
         min_y: int,
         max_y: int,
+        *, image_entity_id: str | None = None, zone_snapshot_id: str | None = None,
+        coordinate_space: str | None = None,
     ) -> None:
         """Save a manual safe zone."""
+        from .safe_zone_editor import write_zone
         zone = SafeZone(min_x=min_x, max_x=max_x, min_y=min_y, max_y=max_y)
-        await get_safe_zone_store(self.hass).async_set(self.coordinator.duid, zone)
+        if min_x >= max_x or min_y >= max_y:
+            raise ServiceValidationError("Invalid danger zone bounds")
+        try:
+            await write_zone(self, zone)
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
 
-    async def async_clear_safe_zone(self) -> None:
+    async def async_clear_safe_zone(self, *, image_entity_id: str | None = None,
+                                   zone_snapshot_id: str | None = None, coordinate_space: str | None = None) -> None:
         """Clear the saved safe zone."""
-        await get_safe_zone_store(self.hass).async_clear(self.coordinator.duid)
+        from .safe_zone_editor import write_zone
+        try:
+            await write_zone(self, None)
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
 
 
 class RoborockQ7Vacuum(RoborockCoordinatedEntityB01Q7, StateVacuumEntity):
@@ -997,6 +1171,21 @@ class RoborockQ7Vacuum(RoborockCoordinatedEntityB01Q7, StateVacuumEntity):
         """Get the dock position."""
         raise ServiceNotSupported(DOMAIN, "get_dock_position", self.entity_id)
 
+    async def async_preview_door_sweep(
+        self, candidate_id: str, heading_deg: float, lateral_offset_mm: float,
+        alignment_confirmed: bool, image_snapshot_id: str | None = None,
+    ) -> ServiceResponse:
+        """Geometry calibration is available only for V1 map devices."""
+        raise ServiceNotSupported(DOMAIN, "preview_door_sweep", self.entity_id)
+
+    async def async_confirm_door_sweep(
+        self, preview_revision: str, image_entity_id: str,
+        candidate_id: str, physical_checked: bool,
+        draft_id: str | None = None, image_snapshot_id: str | None = None,
+    ) -> None:
+        """Geometry calibration is available only for V1 map devices."""
+        raise ServiceNotSupported(DOMAIN, "confirm_door_sweep", self.entity_id)
+
     async def get_safe_zone(self) -> ServiceResponse:
         """Get the safe zone."""
         raise ServiceNotSupported(DOMAIN, "get_safe_zone", self.entity_id)
@@ -1021,11 +1210,12 @@ class RoborockQ7Vacuum(RoborockCoordinatedEntityB01Q7, StateVacuumEntity):
         max_x: int,
         min_y: int,
         max_y: int,
+        **source: Any,
     ) -> None:
         """Set the safe zone."""
         raise ServiceNotSupported(DOMAIN, "set_safe_zone", self.entity_id)
 
-    async def async_clear_safe_zone(self) -> None:
+    async def async_clear_safe_zone(self, **source: Any) -> None:
         """Clear the safe zone."""
         raise ServiceNotSupported(DOMAIN, "clear_safe_zone", self.entity_id)
 
@@ -1225,6 +1415,21 @@ class RoborockQ10Vacuum(RoborockCoordinatedEntityB01Q10, StateVacuumEntity):
         """Get the dock position."""
         raise ServiceNotSupported(DOMAIN, "get_dock_position", self.entity_id)
 
+    async def async_preview_door_sweep(
+        self, candidate_id: str, heading_deg: float, lateral_offset_mm: float,
+        alignment_confirmed: bool, image_snapshot_id: str | None = None,
+    ) -> ServiceResponse:
+        """Geometry calibration is available only for V1 map devices."""
+        raise ServiceNotSupported(DOMAIN, "preview_door_sweep", self.entity_id)
+
+    async def async_confirm_door_sweep(
+        self, preview_revision: str, image_entity_id: str,
+        candidate_id: str, physical_checked: bool,
+        draft_id: str | None = None, image_snapshot_id: str | None = None,
+    ) -> None:
+        """Geometry calibration is available only for V1 map devices."""
+        raise ServiceNotSupported(DOMAIN, "confirm_door_sweep", self.entity_id)
+
     async def get_safe_zone(self) -> ServiceResponse:
         """Get the safe zone."""
         raise ServiceNotSupported(DOMAIN, "get_safe_zone", self.entity_id)
@@ -1249,11 +1454,12 @@ class RoborockQ10Vacuum(RoborockCoordinatedEntityB01Q10, StateVacuumEntity):
         max_x: int,
         min_y: int,
         max_y: int,
+        **source: Any,
     ) -> None:
         """Set the safe zone."""
         raise ServiceNotSupported(DOMAIN, "set_safe_zone", self.entity_id)
 
-    async def async_clear_safe_zone(self) -> None:
+    async def async_clear_safe_zone(self, **source: Any) -> None:
         """Clear the safe zone."""
         raise ServiceNotSupported(DOMAIN, "clear_safe_zone", self.entity_id)
 

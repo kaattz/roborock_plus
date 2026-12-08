@@ -16,9 +16,7 @@ Two things went wrong.
    next tick, ``update_after_departure()`` saw "robot outside, door open" and shut
    the door -- on a robot that was driving home through it.
 
-2. The second pause had no matching resume. ``_pause_open_close_resume`` releases
-   in a ``finally``, but that release was not verified, so a failure there left the
-   robot standing still forever.
+2. The second pause had no matching resume or actionable error.
 
 The same shape appears mid-task: a robot that goes back to charge, empty or wash
 during a clean also reports ``returning_home`` while ``task_active`` is still on.
@@ -28,6 +26,7 @@ It has to be excluded too, or the door is shut on it for the same reason.
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -36,11 +35,31 @@ import garage_pkg_loader  # noqa: F401 - builds the package namespace
 from _garage_pkg.garage_door import GarageControlError, GarageController
 
 
+async def verified_outside():
+    """Simulate the position reader confirming the stopped robot is outside."""
+    return None
+
+
+def publish_sample(box, state):
+    """Publish a status response only when the scripted robot reports it."""
+    box["state"] = state
+    box["sample_id"] = time.time()
+    box["sample_started_utc"] = box["sample_id"]
+
+
+def settle_departure(c, box, *, pause=None):
+    """Drive two distinct clear samples 15 s apart through update_after_departure."""
+    assert asyncio.run(c.update_after_departure(pause=pause)) is False
+    box["now"] += 15.0
+    box["sample_id"] += 1.0
+    return asyncio.run(c.update_after_departure(pause=pause))
+
+
 def controller(*, state, docked=False, outside=True, task_active=False,
                opened=False, close_raises=None, resume_raises=None):
     """A controller whose door and robot the test drives explicitly."""
     box = {"opened": opened, "calls": [], "close_raises": close_raises,
-           "resume_raises": resume_raises}
+           "resume_raises": resume_raises, "now": 0.0, "distance": 2000.0}
 
     def door():
         # Polarity as deployed: BOTH contacts read 'off' at their own endpoint
@@ -53,7 +72,7 @@ def controller(*, state, docked=False, outside=True, task_active=False,
             "close_contact": "off" if not box["opened"] else "on",
         }
 
-    box["state"] = state
+    publish_sample(box, state)
     box["docked"] = docked
     box["outside"] = outside
     box["task_active"] = task_active
@@ -62,6 +81,8 @@ def controller(*, state, docked=False, outside=True, task_active=False,
         return NS(state=box["state"], docked=box["docked"],
                   outside_danger_zone=box["outside"],
                   position_trusted=True, fresh=True,
+                  sample_id=box["sample_id"],
+                  sample_started_utc=box["sample_started_utc"],
                   task_active=box.get("task_active", task_active),
                   x=25696.0, y=26500.0)
 
@@ -70,6 +91,9 @@ def controller(*, state, docked=False, outside=True, task_active=False,
             raise GarageControlError(box["close_raises"])
         box["calls"].append(direction)
         box["opened"] = direction == "open"
+
+    async def stop_door():
+        box["calls"].append("stop")
 
     async def instant(_delay):
         """The pause-confirmation loop sleeps; tests should not."""
@@ -86,7 +110,12 @@ def controller(*, state, docked=False, outside=True, task_active=False,
         robot_observation=robot,
         move_door=move,
         close_allowed=lambda: True,
+        clock=lambda: box["now"],
         sleep=instant,
+        # Test-only trustworthy position source; production V1 cannot prove it.
+        passage_clearance=lambda: None,
+        departure_distance_mm=lambda: box["distance"],
+        stop_door=stop_door,
     )
     c.refresh()
     return c, box
@@ -142,9 +171,13 @@ def test_a_working_robot_outside_still_closes_the_door():
     """
     c, box = controller(state="cleaning", outside=True, opened=True, task_active=True)
     assert c.is_on_the_way_back() is False
-    decided = asyncio.run(c.update_after_departure())
-    assert decided is True, "a robot working beyond the door must still close it"
-    assert c.phase in ("closed_outside", "blocked")
+
+    async def pause():
+        box["calls"].append("pause")
+
+    assert settle_departure(c, box, pause=pause) is True
+    assert box["calls"] == ["close"]
+    assert c.phase == "closed_outside"
 
 
 def test_a_return_does_not_leave_the_phase_looking_like_an_exit():
@@ -157,11 +190,11 @@ def test_a_return_does_not_leave_the_phase_looking_like_an_exit():
 
     async def fake_pause():
         # `update_returning` requires the pause to be observed before opening.
-        box["state"] = "paused"
+        publish_sample(box, "paused")
 
     async def fake_resume():
         box["calls"].append("resume")
-        box["state"] = "returning_home"
+        publish_sample(box, "returning_home")
 
     asyncio.run(c.update_returning(pause=fake_pause, resume=fake_resume))
 
@@ -195,15 +228,16 @@ def test_the_pause_is_waited_for_rather_than_read_once():
 
     async def resume():
         order.append("resume")
+        publish_sample(box, "returning_home")
 
-    # Each refresh publishes a newer sample; the robot is paused from the third.
+    # A delayed status response reports paused on the third poll only.
     original_refresh = c.refresh
 
     def refresh_and_age():
         original_refresh()
         samples["n"] += 1
-        if samples["n"] >= 3:
-            box["state"] = "paused"
+        if samples["n"] == 3:
+            publish_sample(box, "paused")
 
     c.refresh = refresh_and_age
 
@@ -238,7 +272,7 @@ def test_a_pause_that_never_arrives_neither_opens_nor_resumes():
     assert order == ["pause"], "the robot must not be resumed"
     assert box["calls"] == [], "the door must not move"
     assert c.last_error == "pause_not_observed"
-    assert c.phase == "blocked"
+    assert c.phase == "held_at_door"
 
 
 def test_the_pause_this_integration_commands_does_not_unlatch_the_return():
@@ -308,76 +342,96 @@ def test_a_latched_return_stops_the_departure_rule_for_the_whole_trip():
     assert "close" not in box["calls"]
 
 
-def test_a_failed_pause_in_the_exit_path_also_stays_put():
-    """Same rule on the way out: an unconfirmed stop is not released."""
+def test_departure_does_not_close_before_15s_or_without_distance():
+    """A robot just past the edge or not yet settled must not trigger a close."""
     c, box = controller(state="cleaning", outside=True, opened=True, task_active=True)
-    box["state"] = "cleaning"            # the pause never shows up
+    box["distance"] = 1499.0
+    assert asyncio.run(c.update_after_departure()) is False
+    box["now"] += 20.0
+    box["sample_id"] += 1.0
+    assert asyncio.run(c.update_after_departure()) is False
+    assert box["calls"] == []
+    assert not c.held_at_door
 
-    paused, resumed = {"n": 0}, {"n": 0}
-
-    async def pause():
-        paused["n"] += 1
-
-    async def resume():
-        resumed["n"] += 1
-        box["calls"].append("resume")
-
-    decided = asyncio.run(c.update_after_departure(pause=pause, resume=resume))
-
-    assert decided is True
-    assert paused["n"] == 1
-    assert resumed["n"] == 0, "no resume while the stop is unconfirmed"
-    assert "close" not in box["calls"], "and no door movement either"
-    assert c.last_error == "pause_not_observed"
+    box["distance"] = 1500.0
+    assert asyncio.run(c.update_after_departure()) is False
+    box["now"] += 14.9
+    box["sample_id"] += 1.0
+    assert asyncio.run(c.update_after_departure()) is False
+    assert box["calls"] == []
 
 
-def test_a_failed_close_still_resumes_the_robot():
-    """THE 14:33:50 STUCK PAUSE.
-
-    The robot is paused, the close fails, and the release has to happen anyway --
-    a robot left standing still forever is worse than an open door.
-    """
-    c, box = controller(state="cleaning", outside=True, opened=True,
-                        task_active=True, close_raises="close_not_confirmed")
-    paused = {"n": 0}
-    resumed = {"n": 0}
+@pytest.mark.parametrize("state", ["returning_home", "docking", "going_to_wash_the_mop"])
+def test_return_during_departure_close_aborts_stops_door_and_pauses(state):
+    c, box = controller(state="cleaning", outside=True, opened=True, task_active=True)
 
     async def pause():
-        paused["n"] += 1
-        box["state"] = "paused"
+        box["calls"].append("pause")
+        publish_sample(box, "paused")
 
-    async def resume():
-        resumed["n"] += 1
-        box["calls"].append("resume")
+    async def slow_close(direction):
+        box["calls"].append(direction)
+        # Door starts moving (neither open nor closed confirmed), and robot turns back.
+        box["state"] = state
+        c.door_observation = lambda: {"cover_available": True, "open_contact": "on", "close_contact": "on"}
 
-    decided = asyncio.run(c.update_after_departure(pause=pause, resume=resume))
+    c.move_door = slow_close
+    assert settle_departure(c, box, pause=pause) is True
+    assert box["calls"] == ["close", "stop", "pause"]
+    assert c.held_at_door and c.phase == "held_at_door"
+    assert c.last_error == "close_aborted_robot_approaching"
 
-    assert decided is True
-    assert paused["n"] == 1
-    assert resumed["n"] == 1, "the robot must not be left paused"
-    assert c.phase == "blocked"
+
+@pytest.mark.parametrize("hazard", ["inside_zone", "distance_under_800"])
+def test_robot_approaching_door_during_close_aborts_stops_door_and_pauses(hazard):
+    c, box = controller(state="cleaning", outside=True, opened=True, task_active=True)
+
+    async def pause():
+        box["calls"].append("pause")
+        publish_sample(box, "paused")
+
+    async def slow_close(direction):
+        box["calls"].append(direction)
+        if hazard == "inside_zone":
+            box["outside"] = False
+        else:
+            box["distance"] = 799.0
+        c.door_observation = lambda: {"cover_available": True, "open_contact": "on", "close_contact": "on"}
+
+    c.move_door = slow_close
+    assert settle_departure(c, box, pause=pause) is True
+    assert box["calls"] == ["close", "stop", "pause"]
+    assert c.held_at_door and c.last_error == "close_aborted_robot_approaching"
+
+
+def test_missing_close_contact_after_dispatch_holds_through_the_next_tick():
+    c, box = controller(state="cleaning", outside=True, opened=True, task_active=True)
+    c.binding["operation_timeout_seconds"] = 0
+
+    async def move(direction):
+        box["calls"].append(direction)
+        c.door_observation = lambda: {"cover_available": True, "open_contact": None, "close_contact": None}
+
+    c.move_door = move
+    assert settle_departure(c, box) is True
+    # Subsequent tick while held must never retry close.
+    box["now"] += 20.0
+    box["sample_id"] += 1.0
+    assert asyncio.run(c.update_after_departure()) is False
+    assert box["calls"] == ["close"]
+    assert c.held_at_door and c.phase == "held_at_door"
     assert c.last_error == "close_not_confirmed"
 
 
-def test_a_failed_resume_is_reported_rather_than_swallowed():
-    """If the release itself fails, the caller has to hear about it.
-
-    Swallowing it leaves a paused robot nobody will ever release, with a phase
-    that claims the door work is done.
-    """
+def test_user_stop_during_departure_close_stops_door_and_holds():
     c, box = controller(state="cleaning", outside=True, opened=True, task_active=True)
-    paused = {"n": 0}
 
-    async def pause():
-        paused["n"] += 1
-        box["state"] = "paused"
+    async def move_then_cancel(direction):
+        box["calls"].append(direction)
+        c.door_observation = lambda: {"cover_available": True, "open_contact": "on", "close_contact": "on"}
+        c.cancel_return()
 
-    async def resume():
-        raise GarageControlError("resume_failed")
-
-    decided = asyncio.run(c.update_after_departure(pause=pause, resume=resume))
-
-    assert decided is True
-    assert c.last_error == "resume_failed", (
-        "a failed release must be visible, not silently discarded")
-    assert c.phase == "blocked"
+    c.move_door = move_then_cancel
+    assert settle_departure(c, box) is True
+    assert box["calls"] == ["close", "stop"]
+    assert c.held_at_door and c.last_error == "return_context_lost"

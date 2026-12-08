@@ -25,7 +25,7 @@ from ha_native_garage import options_schema_input
 PACKAGE = "custom_components.roborock_plus"
 
 
-@pytest.mark.parametrize("route", ["polling_drawables", "garage_enabled", "garage_disabled_draft"])
+@pytest.mark.parametrize("route", ["polling_drawables", "active_clean", "garage_enabled", "garage_disabled_draft"])
 def test_real_options_manager_finishes_with_one_existing_listener_reload(route):
     async def exercise():
         integration = importlib.import_module(PACKAGE)
@@ -46,6 +46,16 @@ def test_real_options_manager_finishes_with_one_existing_listener_reload(route):
             entry.runtime_data = SimpleNamespace(v1=[
                 SimpleNamespace(duid="memory-robot", device=SimpleNamespace(name="Memory robot")),
             ])
+            ordinary_only = route in {"polling_drawables", "active_clean"}
+            if route == "active_clean":
+                from test_garage_charge_command import build
+
+                runtime, robot = build()
+                finished = asyncio.Event()
+                monitor = runtime._sequence_task = asyncio.create_task(finished.wait())
+                entry.runtime_data.v1[0].garage_runtime = runtime
+                entry.runtime_data.options_reload_pending = False
+                integration._watch_deferred_options(hass, entry)
             # Register without ConfigEntries.async_add: that API also sets up
             # the integration and could attempt account access.
             hass.config_entries._entries[entry.entry_id] = entry
@@ -76,19 +86,19 @@ def test_real_options_manager_finishes_with_one_existing_listener_reload(route):
                 "clean_command_watch_timeout": 90, "v1_stuck_detection_enabled": True,
                 "v1_stuck_window": 120, "v1_stuck_radius": 200,
                 "garage_guard_enabled": False, "garage_door_entity_id": "cover.memory_garage",
-                "show_background": False, "show_rooms": True, "show_walls": True,
+                "show_background": False, "show_rooms": route != "active_clean", "show_walls": True,
                 "path": False,
-                "do_configure_garage": route != "polling_drawables",
+                "do_configure_garage": not ordinary_only,
             })
             page = await flow.async_step_drawables(ordinary)
-            if route != "polling_drawables":
+            if not ordinary_only:
                 assert page["step_id"] == "garage_select"
                 page = await flow.async_step_garage_select(
                     page["data_schema"]({"duid": "memory-robot"})
                 )
                 values = {
                     "enabled": route == "garage_enabled", "cover_entity_id": "cover.memory_garage",
-                    "task_door_mode": "after_exit",
+                    "task_door_mode": "after_exit", "show_advanced_settings": True,
                 }
                 if values["enabled"]:
                     values.update({
@@ -107,8 +117,8 @@ def test_real_options_manager_finishes_with_one_existing_listener_reload(route):
                     submitted = page["data_schema"]({key: value for key, value in values.items() if key in fields})
                     page = await getattr(flow, f"async_step_{page['step_id']}")(submitted)
                 assert visited == (
-                    {"garage", "garage_feedback", "garage_timing"}
-                    if values["enabled"] else {"garage"}
+                    {"garage_geometry", "garage", "garage_feedback", "garage_timing"}
+                    if values["enabled"] else {"garage_geometry", "garage"}
                 )
             assert page["type"] is FlowResultType.CREATE_ENTRY
             assert dict(entry.options) == previous
@@ -119,19 +129,28 @@ def test_real_options_manager_finishes_with_one_existing_listener_reload(route):
             assert result["type"] is FlowResultType.CREATE_ENTRY
             assert dict(entry.options) == result["data"]
             assert entry.options["v1_local_status_poll_interval"] == 3
-            assert entry.options["show_rooms"] is True
+            assert entry.options["show_rooms"] is (route != "active_clean")
             assert entry.options["show_background"] is False
             assert entry.options["drawables"]["path"] is False
             assert entry.options["retained_option"] == "kept"
             assert entry.options["garage_initialized_duids"] == ["previous-robot"]
             assert entry.options["garage_bindings"]["previous-robot"] == {"enabled": False}
-            if route != "polling_drawables":
+            if not ordinary_only:
                 saved = entry.options["garage_bindings"]["memory-robot"]
                 assert saved["enabled"] is (route == "garage_enabled")
                 assert saved["task_door_mode"] == "after_exit"
                 if route == "garage_disabled_draft":
                     assert "open_source" not in saved
             assert listener_calls == [dict(entry.options)]
+            if route == "active_clean":
+                assert not runtime._closed and not monitor.done()
+                assert reload_requests == []
+                finished.set()
+                await monitor
+                runtime.publish()
+                await asyncio.sleep(0)
+                await hass.async_block_till_done()
+                assert runtime._closed and robot.events == []
             assert reload_requests == [entry.entry_id]
 
             # Saving the same options again must not fire the listener twice.

@@ -5,6 +5,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 
@@ -23,15 +24,23 @@ class UpdateFailed(Exception):
 
 def methods(clock):
     """Compile production methods, not a test reimplementation of their logic."""
+    import garage_pkg_loader  # noqa: F401
+    from _garage_pkg.v1_status_polling import async_read_status
+    from roborock import RoborockStateCode
+    from roborock.roborock_message import RoborockDataProtocol
     tree = ast.parse(PATH.read_text(encoding="utf-8"))
     coordinator = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "RoborockDataUpdateCoordinator")
-    selected = [node for node in coordinator.body if isinstance(node, ast.AsyncFunctionDef) and node.name in {
-        "_update_status", "_update_device_prop", "_async_update_data",
+    selected = [node for node in coordinator.body if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and node.name in {
+        "_update_status", "async_read_garage_status", "_update_device_prop", "_async_update_data",
+        "observe_live_status", "_setup_v1_status_observer",
     }]
     helper = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "_refresh_traits")
     wrapper = ast.ClassDef(name="Coordinator", bases=[], keywords=[], body=selected, decorator_list=[])
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), helper, wrapper], type_ignores=[])
     scope = {
+        "async_read_status": async_read_status,
+        "RoborockStateCode": RoborockStateCode,
+        "RoborockDataProtocol": RoborockDataProtocol,
         "dt_util": NS(utcnow=lambda: clock.now),
         "_LOGGER": NS(debug=lambda *_: None),
         "RoborockException": RpcError,
@@ -62,6 +71,7 @@ class Harness:
         self.status = NS(state=NS(name="charging"), state_name="charging", in_cleaning=0, in_returning=0, refresh=self.status_rpc)
         self.other = NS(refresh=self.other_rpc)
         self.coordinator = methods(self.clock)()
+        self.coordinator.display_status = Mock()
         self.coordinator.properties_api = NS(
             status=self.status, consumables=self.other, clean_summary=None,
             dnd=None, dust_collection_mode=None, wash_towel_mode=None,
@@ -101,7 +111,7 @@ def test_status_rpc_success_publishes_independent_scalar_snapshot():
     h = Harness()
     asyncio.run(h.coordinator._update_status())
     sample = h.coordinator.garage_status_sample
-    assert sample == {"sampled_at": h.clock.now, "state": "charging", "in_cleaning": 0, "in_returning": 0}
+    assert sample == {"request_started_at": h.clock.now, "sampled_at": h.clock.now, "state": "charging", "in_cleaning": 0, "in_returning": 0}
     h.status.state.name = "cleaning"
     h.status.in_cleaning = 1
     assert sample["state"] == "charging"
@@ -117,6 +127,53 @@ def test_same_values_from_new_successful_rpc_have_new_sample_identity():
         await h.coordinator._update_status()
         assert h.coordinator.garage_status_sample is not previous
         assert h.coordinator.garage_status_sample["sampled_at"] > previous["sampled_at"]
+    asyncio.run(exercise())
+
+
+def test_request_start_is_captured_before_waiting_for_the_status_response():
+    h = Harness()
+    started = h.clock.now
+
+    async def delayed_status():
+        h.clock.advance(2)
+
+    h.status.refresh = delayed_status
+    asyncio.run(h.coordinator._update_status())
+    sample = h.coordinator.garage_status_sample
+    assert sample["request_started_at"] == started
+    assert sample["sampled_at"] == started + timedelta(seconds=2)
+
+
+def test_each_status_sample_notifies_garage_before_other_work():
+    h = Harness()
+    observed = []
+    h.coordinator.garage_runtime = NS(observe_status=lambda: observed.append(
+        h.coordinator.garage_status_sample['state']), observe_live_status=lambda state, flag, **kw: None)
+    async def exercise():
+        for state in ('returning_home', 'paused'):
+            h.status.state.name = state
+            await h.coordinator._update_status()
+            assert observed[-1] == state
+    asyncio.run(exercise())
+    assert observed == ['returning_home', 'paused']
+
+
+def test_each_status_sample_permanently_revokes_departed_parked_candidate():
+    import garage_pkg_loader  # noqa: F401
+    from _garage_pkg.door_sweep_candidate import get_candidates
+    h = Harness()
+    h.status.current_map = 0
+    candidates = get_candidates(h.coordinator)
+    candidates.map_flag = 0
+    candidates.pending = {'candidate': {'id': 'candidate'}, 'created': candidates.clock()}
+    async def exercise():
+        await h.coordinator._update_status()
+        assert candidates.require('candidate')
+        for state in ('cleaning', 'charging'):
+            h.status.state.name = state
+            await h.coordinator._update_status()
+        with pytest.raises(ValueError, match='parked_candidate_changed'):
+            candidates.require('candidate')
     asyncio.run(exercise())
 
 

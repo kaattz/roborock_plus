@@ -134,6 +134,7 @@ class Coordinator:
         self.samples += 1
         stamp = dt.datetime.fromtimestamp(1000.0 + self.samples, dt.timezone.utc)
         self.garage_status_sample = {
+            'request_started_at': stamp,
             'sampled_at': stamp,
             'state': self.robot.state,
             'in_cleaning': self.robot.in_cleaning,
@@ -269,7 +270,7 @@ def issues(runtime):
 
 # --- the trip itself ---------------------------------------------------------
 
-def test_the_door_is_shut_at_the_waypoint_and_only_then_is_the_clean_sent():
+def test_the_door_stays_open_at_the_waypoint_so_the_clean_can_start_without_reopening():
     runtime, coordinator, door, services = build()
 
     async def goto():
@@ -287,10 +288,11 @@ def test_the_door_is_shut_at_the_waypoint_and_only_then_is_the_clean_sent():
     runtime.async_control_command = _goto_then(goto)
     run(runtime.async_send('app_segment_clean', send))
 
-    assert services.calls == [('cover', 'open_cover'), ('cover', 'close_cover')], (
-        'the exit opens once and closes once')
-    assert sent == [False], 'the clean runs with the door shut, behind a robot already outside'
-    assert runtime.controller.phase == 'closed_outside'
+    assert services.calls == [('cover', 'open_cover')], (
+        'the exit opens once and leaves closing to active-cleaning departure')
+    assert sent == [True], 'the clean starts with the door open in case the robot returns to detach/wash the mop'
+    assert runtime.controller.phase == 'outside'
+    assert runtime.controller.task_in_progress is True
 
 
 def _goto_then(after):
@@ -302,6 +304,40 @@ def _goto_then(after):
         return {'ok': True}
 
     return command
+
+
+@pytest.mark.parametrize('goto_error', [False, True])
+def test_manual_return_preempts_a_controlled_exit_without_closing(goto_error):
+    runtime, coordinator, door, services = build()
+    for binding in (runtime.binding, runtime.controller.binding):
+        binding['dock_settle_seconds'] = 1
+    runtime.entry.options = {'garage_bindings': {'robot': dict(runtime.binding)}}
+
+    async def exercise():
+        goto_sent = asyncio.Event()
+        settle_goto = asyncio.Event()
+
+        async def goto():
+            coordinator.observe(state='going_to_target', x=WAYPOINT[0], y=WAYPOINT[1])
+            goto_sent.set()
+            await settle_goto.wait()
+            if goto_error:
+                raise TimeoutError
+
+        runtime.async_control_command = _goto_then(goto)
+        clean = asyncio.create_task(runtime.async_send('app_start', lambda: coordinator._send('app_start')))
+        await asyncio.wait_for(goto_sent.wait(), timeout=3)
+        manual = asyncio.create_task(runtime.async_send('app_charge', lambda: coordinator._send('app_charge')))
+        await asyncio.sleep(0)
+        settle_goto.set()
+        with pytest.raises(TimeoutError if goto_error else GarageControlError):
+            await clean
+        await manual
+        assert services.calls == [('cover', 'open_cover')]
+        assert door.open
+        assert coordinator.commands == [('app_charge', None)]
+
+    run(exercise())
 
 
 def test_a_relocalisation_gap_mid_trip_is_not_read_as_never_arriving():
@@ -330,7 +366,7 @@ def test_a_relocalisation_gap_mid_trip_is_not_read_as_never_arriving():
     runtime.async_control_command = _goto_then(goto)
     run(runtime.async_send('app_segment_clean', send))
 
-    assert ('cover', 'close_cover') in services.calls, 'the door must end up shut'
+    assert services.calls == [('cover', 'open_cover')], 'the door opens once and stays open for clean start'
     assert sent == [True], 'the clean must still start'
     assert issues(runtime) == [], 'a trip that worked is not an incident'
 
@@ -345,8 +381,7 @@ def test_arrival_is_not_declared_while_the_robot_is_still_driving_out():
     runtime, coordinator, door, services = build()
 
     async def goto():
-        coordinator.observe(state='going_to_target', x=25696.0, y=27300.0)  # just out
-        coordinator.observe(state='going_to_target', x=25696.0, y=27200.0)
+        coordinator.observe(state='going_to_target', x=25696.0, y=ZONE.min_y - 1)
 
     sent = []
     runtime.async_control_command = _goto_then(goto)
@@ -365,28 +400,19 @@ def test_arrival_is_not_declared_while_the_robot_is_still_driving_out():
 
 # --- what a failed exit leaves behind ---------------------------------------
 
-def test_a_failed_exit_shuts_the_door_when_the_robot_is_confirmed_outside():
-    """Today's actual outcome: the trip worked, only the check was broken.
-
-    A robot that is outside has no reason to be given an open door for hours, and
-    the household gets told either way. This drives the failure handler directly,
-    because a predicate that correctly reports "arrived" cannot also be a timeout
-    -- the point here is what happens once an exit has been declared failed.
-    """
+def test_a_goto_response_error_after_one_outside_idle_report_leaves_the_door_open():
     runtime, coordinator, door, services = build()
 
-    async def scenario():
-        await runtime.controller.open_door()
-        runtime.controller.phase = 'controlled_exit'
+    async def goto():
         coordinator.observe(state='idle', x=WAYPOINT[0], y=WAYPOINT[1])
         runtime.controller.refresh()
-        await runtime._abandon_controlled_exit(
-            GarageControlError('controlled_exit_failed'))
+        raise TimeoutError('goto response not received')
 
-    run(scenario())
-
-    assert ('cover', 'close_cover') in services.calls, (
-        'the robot is outside and stopped, so the door it came through is closed')
+    runtime.async_control_command = _goto_then(goto)
+    with pytest.raises(TimeoutError):
+        run(runtime.async_send('app_segment_clean', lambda: pytest.fail('unexpected clean')))
+    assert services.calls == [('cover', 'open_cover')]
+    assert door.open
     assert runtime.controller.task_in_progress is False
     assert runtime.controller.last_error == 'controlled_exit_failed'
     assert [i['reason'] for i in issues(runtime)] == ['controlled_exit_failed']
@@ -425,7 +451,7 @@ def test_the_exit_failure_is_reported_with_its_own_reason_not_a_door_fault():
     an unreadable one, and send the household looking for a sensor fault.
     """
     runtime, coordinator, door, services = build(timeout=8)
-    coordinator.observe(state='going_to_target', x=25696.0, y=28000.0)
+    # Begin on the dock; the goto below, not a pre-existing move, is this exit.
 
     async def goto():
         coordinator.observe(state='going_to_target', x=25696.0, y=28000.0)
@@ -499,6 +525,7 @@ def test_a_single_sample_of_trip_end_is_not_enough_to_close_the_door():
         run(runtime._run_controlled_exit())
     assert err.value.reason == 'controlled_exit_failed'
     assert runtime.controller.phase != 'closed_outside'
+    assert services.calls == [('cover', 'open_cover')]
 
     # The same reading, confirmed by a second poll, is enough.
     runtime2, coordinator2, door2, services2 = build()
@@ -508,11 +535,13 @@ def test_a_single_sample_of_trip_end_is_not_enough_to_close_the_door():
 
     runtime2.async_control_command = _goto_then(goto2)
     run(runtime2._run_controlled_exit())
-    assert ('cover', 'close_cover') in services2.calls
+    assert services2.calls == [('cover', 'open_cover')]
+    assert runtime2.controller.phase == 'outside'
+    assert door2.open is True
 
 
 def test_the_arrival_offset_is_reported_when_the_robot_stops_short():
-    """The trip ending closes the exit; stopping short must still be visible.
+    """The trip ending releases the clean; stopping short must still be visible.
 
     Silently accepting a waypoint the robot never reached would let the household
     believe the configured distance was honoured.
@@ -533,8 +562,8 @@ def test_the_arrival_offset_is_reported_when_the_robot_stops_short():
 
     run(runtime.async_send('app_segment_clean', send))
 
-    assert ('cover', 'close_cover') in services.calls, (
-        'the trip ended and the robot is outside, so the door is safe to close')
+    assert services.calls == [('cover', 'open_cover')], (
+        'the trip ended outside and keeps the door open until active cleaning moves clear')
     assert sent == [True]
     assert runtime.exit_arrival_offset_mm == pytest.approx(550.0), (
         'the difference between the waypoint and where it stopped must be recorded')
@@ -576,31 +605,28 @@ def test_a_short_configured_distance_is_actually_waited_for():
 
     run(runtime.async_send('app_segment_clean', send))
 
-    assert ('cover', 'close_cover') in services.calls
+    assert services.calls == [('cover', 'open_cover')]
     assert sent == [True]
     assert runtime.exit_arrival_offset_mm == pytest.approx(0.0)
 
 
-def test_a_sideways_legacy_waypoint_warns_about_the_dropped_offset(caplog):
-    """The new model cannot express a lateral offset; say so rather than hide it.
+def test_manual_open_while_docked_and_idle_keeps_phase_idle():
+    """5A: opening the door manually while robot is docked with no task keeps phase idle."""
+    runtime, coordinator, door, _services = build()
+    coordinator.observe(state='charging', x=25696.0, y=28439.0)
+    runtime.controller.refresh()
+    door.open = True
+    door.render()
+    runtime.controller.refresh()
+    assert runtime.controller.open_confirmed()
+    runtime._sync_phase_with_door()
+    assert runtime.controller.phase == 'idle'
 
-    A pre-0.12.0 binding could place the waypoint anywhere. Converting it keeps
-    only the along-axis component, so a waypoint that was mostly sideways ends up
-    describing a different path. Warning is the difference between "the upgrade
-    moved my robot and nobody said" and "the upgrade moved my robot and the log
-    said why".
-    """
-    runtime, coordinator, door, services = build()
-    for key in ('controlled_exit_distance_mm', 'controlled_exit_direction'):
-        runtime.binding.pop(key, None)
-    runtime.binding['controlled_exit_direction'] = 'north'
-    runtime.binding['controlled_exit_x'] = WAYPOINT[0] + 1500
-    runtime.binding['controlled_exit_y'] = WAYPOINT[1]
-
-    with caplog.at_level('WARNING'):
-        runtime._controlled_exit_settings()
-    assert any('lateral' in record.message for record in caplog.records), (
-        'dropping 1500mm of sideways offset must be reported')
+    # Once robot leaves the dock with an open door, phase accurately reports outside.
+    coordinator.observe(state='idle', x=25696.0, y=26500.0)
+    runtime.controller.refresh()
+    runtime._sync_phase_with_door()
+    assert runtime.controller.phase == 'outside'
 
 
 def test_the_robot_observation_carries_a_usable_position():

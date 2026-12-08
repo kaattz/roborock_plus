@@ -345,11 +345,43 @@
               "manual_hold": "人工接管保持",
               "pausing_return": "正在暂停返航并等待确认",
               "return_opening": "返航已暂停，正在开门",
-              "resuming_return": "门已全开，恢复同一返航"
+              "resuming_return": "门已全开，恢复同一返航",
+              "held_at_door": "返航已暂停，等待现场处理"
             }
           },
           "reason": {
-            "name": "阻塞原因"
+            "name": "阻塞原因",
+            "state": {
+              "geometry_unconfirmed": "门几何尚未确认，请在同一机器人和地图上现场核对。",
+              "position_unverifiable": "未取得本次暂停后新地图请求中的有效位置，已阻止开门并保持暂停。",
+              "position_timeout": "等待位置超时，门保持不动。",
+              "robot_in_door_sweep": "机器人位于门扇碰撞范围内。保持门不动，先到现场确保机身离开门运动范围。",
+              "pause_not_observed": "命令发出后未确认暂停，不允许动门或恢复。",
+              "resume_not_observed": "恢复后未观察到返航，不重复恢复或追加关门。",
+              "return_continue_required": "本次返航已暂停等待处理。现场处理后可用“恢复任务”重新检查所有条件，不会绕过安全检查。",
+              "return_context_lost": "无法确认原暂停返航上下文，不能自动继续，请现场处理。",
+              "door_in_motion": "柜门正在移动。请等柜门到位后重新点「回基站」。",
+              "open_not_confirmed": "柜门尚未确认全开。",
+              "geometry_calibration_requires_docked": "请在机器人确实停靠基站后，核对停靠机身位置再确认几何。",
+              "invalid_door_geometry": "请检查门型和有限范围内的尺寸；长度和安全余量必须大于0。",
+              "map_source_unverified": "无法确认底图属于当前机器人、楼层和地图校准，请重新加载匹配地图。",
+              "dock_position_unavailable": "真实基站参考点不可用，不使用默认坐标代替。",
+              "map_calibration_unverified": "地图坐标校准无法核实，请加载匹配地图再确认。",
+              "zone_does_not_cover_sweep": "原危险区未覆盖完整扩张后的门扇危险区，请核对两区范围；系统未自动修改原区域。",
+              "geometry_confirmation_changed": "参数或地图参考点已变化，请重新现场核对新预览。",
+              "map_coordinates_changed": "当前地图坐标无法与保存的基准核对，返航开门保持暂停。",
+              "door_reference_review_required": "旧版确认需要更新一次。机器人停靠后，在 Roborock Plus Zones 重新读取，核对机身圆圈、柜门方向和预览，再保存防撞设置。",
+              "dock_reference_drift": "基站参考点偏移超过安全余量。机器人保持暂停，请现场核对基站位置及地图定位。",
+              "physical_check_required": "请先完成现场核对，再确认几何配置。",
+              "preview_changed": "预览已过期，请重新加载并核对后确认。",
+              "invalid_parked_position": "原始停靠机身坐标无效，请重新读取；不能用基站标记代替。",
+              "dock_inside_sweep": "已核对的停靠机身与门运动范围重叠，请检查测量值和实际布局。",
+              "door_sweep_draft_changed": "预览草稿已过期或变化，请重新生成并核对。",
+              "alignment_confirmation_required": "请确认出库方向及门中心居中或实际偏移。",
+              "invalid_door_placement": "出库方向或门中心偏移无效，请重新选择和核对。",
+              "geometry_calibration_update_required": "旧几何须重新测量停靠机身间隙并在地图确认。",
+              "parked_candidate_required": "请先读取有效的原始停靠机器人坐标。"
+            }
           },
           "cover_entity_id": {
             "name": "受控门实体"
@@ -632,7 +664,8 @@
           "manual_hold": "人工接管保持",
           "pausing_return": "正在暂停返航并等待确认",
           "return_opening": "返航已暂停，正在开门",
-          "resuming_return": "门已全开，恢复同一返航"
+          "resuming_return": "门已全开，恢复同一返航",
+          "held_at_door": "返航已暂停，等待现场处理"
         },
         "state_attributes": {
           "session_id": {
@@ -653,11 +686,43 @@
               "resuming_return": "门已开，继续返航",
               "pausing_exit": "出区后暂停，准备关门",
               "controlled_exit": "受控出库中",
-              "blocked": "门反馈不可用"
+              "blocked": "门反馈不可用",
+              "held_at_door": "返航已暂停，等待现场处理"
             }
           },
           "reason": {
-            "name": "阻塞原因"
+            "name": "阻塞原因",
+            "state": {
+              "geometry_unconfirmed": "门几何尚未确认，请在同一机器人和地图上现场核对。",
+              "position_unverifiable": "未取得本次暂停后新地图请求中的有效位置，已阻止开门并保持暂停。",
+              "position_timeout": "等待位置超时，门保持不动。",
+              "robot_in_door_sweep": "机器人位于门扇碰撞范围内。保持门不动，先到现场确保机身离开门运动范围。",
+              "pause_not_observed": "命令发出后未确认暂停，不允许动门或恢复。",
+              "resume_not_observed": "恢复后未观察到返航，不重复恢复或追加关门。",
+              "return_continue_required": "本次返航已暂停等待处理。现场处理后可用“恢复任务”重新检查所有条件，不会绕过安全检查。",
+              "return_context_lost": "无法确认原暂停返航上下文，不能自动继续，请现场处理。",
+              "door_in_motion": "柜门正在移动。请等柜门到位后重新点「回基站」。",
+              "open_not_confirmed": "柜门尚未确认全开。",
+              "geometry_calibration_requires_docked": "请在机器人确实停靠基站后，核对停靠机身位置再确认几何。",
+              "invalid_door_geometry": "请检查门型和有限范围内的尺寸；长度和安全余量必须大于0。",
+              "map_source_unverified": "无法确认底图属于当前机器人、楼层和地图校准，请重新加载匹配地图。",
+              "dock_position_unavailable": "真实基站参考点不可用，不使用默认坐标代替。",
+              "map_calibration_unverified": "地图坐标校准无法核实，请加载匹配地图再确认。",
+              "zone_does_not_cover_sweep": "原危险区未覆盖完整扩张后的门扇危险区，请核对两区范围；系统未自动修改原区域。",
+              "geometry_confirmation_changed": "参数或地图参考点已变化，请重新现场核对新预览。",
+              "map_coordinates_changed": "当前地图坐标无法与保存的基准核对，返航开门保持暂停。",
+              "door_reference_review_required": "旧版确认需要更新一次。机器人停靠后，在 Roborock Plus Zones 重新读取，核对机身圆圈、柜门方向和预览，再保存防撞设置。",
+              "dock_reference_drift": "基站参考点偏移超过安全余量。机器人保持暂停，请现场核对基站位置及地图定位。",
+              "physical_check_required": "请先完成现场核对，再确认几何配置。",
+              "preview_changed": "预览已过期，请重新加载并核对后确认。",
+              "invalid_parked_position": "原始停靠机身坐标无效，请重新读取；不能用基站标记代替。",
+              "dock_inside_sweep": "已核对的停靠机身与门运动范围重叠，请检查测量值和实际布局。",
+              "door_sweep_draft_changed": "预览草稿已过期或变化，请重新生成并核对。",
+              "alignment_confirmation_required": "请确认出库方向及门中心居中或实际偏移。",
+              "invalid_door_placement": "出库方向或门中心偏移无效，请重新选择和核对。",
+              "geometry_calibration_update_required": "旧几何须重新测量停靠机身间隙并在地图确认。",
+              "parked_candidate_required": "请先读取有效的原始停靠机器人坐标。"
+            }
           },
           "cover_entity_id": {
             "name": "受控门实体"
@@ -749,8 +814,32 @@
     "garage_guard_open_timeout": {
       "message": "柜门实体 {entity_id} 超时后仍未打开到 95%。"
     },
+    "door_reference_review_required": {
+      "message": "旧版确认需要更新一次。机器人停靠后，在 Roborock Plus Zones 重新读取，核对机身圆圈、柜门方向和预览，再保存防撞设置。"
+    },
+    "dock_reference_drift": {
+      "message": "基站参考点偏移超过安全余量。机器人保持暂停，请现场核对基站位置及地图定位。"
+    },
     "garage_control_error": {
       "message": "车库控制拒绝了操作：{reason}"
+    },
+    "door_sweep_draft_changed": {
+      "message": "预览草稿已过期或变化，请重新生成并核对。"
+    },
+    "alignment_confirmation_required": {
+      "message": "请确认出库方向及门中心居中或实际偏移。"
+    },
+    "invalid_door_placement": {
+      "message": "出库方向或门中心偏移无效，请重新选择和核对。"
+    },
+    "geometry_calibration_update_required": {
+      "message": "旧几何须重新测量停靠机身间隙并在地图确认。"
+    },
+    "parked_candidate_required": {
+      "message": "请先读取有效的原始停靠机器人坐标。"
+    },
+    "invalid_parked_position": {
+      "message": "原始停靠机身坐标无效，请重新读取；不能用基站标记代替。"
     }
   },
   "options": {
@@ -902,7 +991,7 @@
       },
       "garage": {
         "title": "基本设置与来源",
-        "description": "配置 {robot}。先选门、任务模式和全开／全闭来源；启用后继续填写所选来源需要的参数，最后确认交接才会保存启用。关闭时可直接保存不完整草稿。新绑定默认关闭，任务模式默认为 hold_open。",
+        "description": "配置 {robot}。先选门、任务模式和全开／全闭来源；启用后继续填写所选来源需要的参数，最后确认交接才会保存启用。关闭时可直接保存不完整草稿。新绑定默认关闭，任务模式默认为 after_exit。",
         "data": {
           "enabled": "启用车库控制",
           "cover_entity_id": "车库门 cover 实体",
@@ -914,7 +1003,7 @@
         "data_description": {
           "enabled": "绑定、硬件标定和交接完成后再启用。关闭时可以保存未完整配置的草稿。",
           "cover_entity_id": "选择支持打开和关闭的 cover。支持设置位置，不代表能反馈真实物理位置。",
-          "task_door_mode": "hold_open：整个任务保持开门。after_exit：HA 先开门并确认通行，再启动扫地机，出库不额外暂停；受信位置确认在门口危险区外后关门。返航必须先暂停并确认已停，再等待门全开通行条件，最后用 app_resume 恢复同一返航。暂停、开门或恢复异常时阻塞并等待人工处理。门时长、通行空间及暂停恢复须由用户实测验收。",
+          "task_door_mode": "hold_open：整个任务保持开门。after_exit：HA 先开门并确认通行，再启动扫地机，出库不额外暂停；受信位置确认在门口危险区外后关门。返航必须先暂停并确认已停，再等待门全开通行条件，最后用 app_resume 恢复同一返航。暂停、开门或恢复异常时阻塞并等待人工处理。门时长、通行空间及暂停恢复须由用户实测验收。 回程先确认暂停，再主动读取一次地图；按设计假设将该次响应中的坐标视为最终停止位置，这不是已验证的固件保证。读取失败或坐标无效（position_unverifiable）、位于门扇危险区时保持暂停。",
           "open_source": "明确选择端点触点、位置反馈或计时。所选来源失联后，不会自动切换其他来源。",
           "close_source": "与全开来源独立选择。没有全闭不代表已经全开。",
           "close_permission_entity": "可选 input_boolean 或 binary_sensor，只读。仅 on 允许关门；off、unknown、unavailable 都拒绝。留空表示没有家庭附加限制。"
@@ -944,7 +1033,7 @@
       },
       "garage_timing": {
         "title": "时长和安全确认",
-        "description": "通常只需填写实测开门或关门时间，其他辅助参数已填建议值，可按实际情况修改。星号项必须填写，原有值不会被覆盖。两个确认框请核实后手动勾选。未选来源的旧参数会保留；离线反馈不能产生通行许可。",
+        "description": "通常只需填写实测开门或关门时间，其他辅助参数已填建议值，可按实际情况修改。星号项必须填写，原有值不会被覆盖。两个确认框请核实后手动勾选。未选来源的旧参数会保留；离线反馈不能产生通行许可。 回程先确认暂停，再主动读取一次地图；按设计假设将该次响应中的坐标视为最终停止位置，这不是已验证的固件保证。读取失败或坐标无效（position_unverifiable）、位于门扇危险区时保持暂停。",
         "data": {
           "open_travel_seconds": "完整开门时间",
           "close_travel_seconds": "完整关门时间",
@@ -978,6 +1067,42 @@
         "description_placeholders": {
           "exit_from_dock": "距充电座"
         }
+      },
+      "garage_geometry": {
+        "title": "门尺寸与停靠间隙",
+        "description": "先选门型并提交，再填写尺寸。测量机器人正常停靠时，机身靠门侧最外缘到关闭柜门平面的水平垂直间隙；不用量基站。已有值优先保留，首次安全余量建议 100 mm，实际尺寸未知则留空。保存只保存草稿；随后在地图读取机身圆圈、选择出库箭头、确认居中并现场核对。暂停后新请求的位置按设计假设视为停止位置；读取失败（position_unverifiable）时保持暂停。 已保存安全余量：{saved_margin} mm；已保存单扇长度：{saved_leaf} mm（— 表示未保存）。",
+        "data": {
+          "door_type": "门型",
+          "door_width_mm": "门横向跨度",
+          "door_leaf_width_mm": "单扇铰链到最远边长度",
+          "door_hinge_side": "铰链所在侧",
+          "door_left_leaf_width_mm": "左扇铰链到最远门缘长度",
+          "door_right_leaf_width_mm": "右扇铰链到最远门缘长度",
+          "door_panel_height_mm": "顶铰链到最远门缘长度",
+          "door_sweep_side": "门运动侧",
+          "robot_diameter_mm": "圆形机身直径",
+          "safety_margin_mm": "安全余量",
+          "enabled": "启用车库控制",
+          "parked_body_to_door_gap_mm": "停靠机身靠门侧到柜门间隙",
+          "show_advanced_settings": "高级：实体、反馈与时间",
+          "equal_door_leaves": "我确认双扇门等宽"
+        },
+        "data_description": {
+          "door_type": "支持开角不超过90°的固定铰链平开门、固定顶铰链上翻门。选择门型并提交后填写对应尺寸；保存草稿后到地图现场核对。保存不等于几何已确认。",
+          "door_width_mm": "量取所选门型两侧铰链轴或门板边缘之间的横向跨度。",
+          "door_leaf_width_mm": "已有值优先；缺失时按已填门宽建议，现场测量后确认。",
+          "door_hinge_side": "面朝出库方向观察铰链在左侧还是右侧。",
+          "door_left_leaf_width_mm": "单独测量左扇，不默认两扇等宽。",
+          "door_right_leaf_width_mm": "单独测量右扇，不默认两扇等宽。",
+          "door_panel_height_mm": "从固定顶铰链量到门板最远边缘；它决定保守扫掠深度，不能用门宽代替。",
+          "door_sweep_side": "向外指向房间，向内指向柜内；实际运动涉及两侧时选两侧。",
+          "robot_diameter_mm": "实测包含凸出部分的机身直径；未知不猜。仅在机身可用圆形且原始坐标对应实际圆心时确认。",
+          "safety_margin_mm": "已有值优先；首次建议 100 mm，须现场核对。补偿定位、测量和门厚误差，不是安全保证。",
+          "enabled": "新绑定默认关闭；保存尺寸不会确认几何。",
+          "parked_body_to_door_gap_mm": "实测水平垂直距离，单位 mm。只适用于圆形机身且地图原始坐标是实际圆心；不能确定时不要确认几何。",
+          "show_advanced_settings": "需要设置门实体、到位反馈或时间时打开；未打开的原配置完整保留。",
+          "equal_door_leaves": "勾选并提交后，缺失扇宽按门宽一半预填；已有扇宽不覆盖。仍须现场核对。"
+        }
       }
     },
     "error": {
@@ -1004,10 +1129,40 @@
       "missing_monitoring_fields": "请填写“运行监测”中的必填项：{fields}。",
       "invalid_monitoring_fields": "请填写或修正“运行监测”中的字段：{fields}。数值须为各项允许范围内的整数。",
       "required_field": "请填写此必填项。",
-      "invalid_monitoring_number": "请在允许范围内填写整数。"
+      "invalid_monitoring_number": "请在允许范围内填写整数。",
+      "geometry_unconfirmed": "门几何尚未确认，请在同一机器人和地图上现场核对。",
+      "position_unverifiable": "未取得本次暂停后新地图请求中的有效位置，已阻止开门并保持暂停。",
+      "position_timeout": "等待位置超时，门保持不动。",
+      "robot_in_door_sweep": "机器人位于门扇碰撞范围内。保持门不动，先到现场确保机身离开门运动范围。",
+      "pause_not_observed": "命令发出后未确认暂停，不允许动门或恢复。",
+      "resume_not_observed": "恢复后未观察到返航，不重复恢复或追加关门。",
+      "return_continue_required": "本次返航已暂停等待处理。现场处理后可用“恢复任务”重新检查所有条件，不会绕过安全检查。",
+      "return_context_lost": "无法确认原暂停返航上下文，不能自动继续，请现场处理。",
+      "door_in_motion": "柜门正在移动。请等柜门到位后重新点「回基站」。",
+      "open_not_confirmed": "柜门尚未确认全开。",
+      "geometry_calibration_requires_docked": "请在机器人确实停靠基站后，核对停靠机身位置再确认几何。",
+      "invalid_door_geometry": "请检查门型和有限范围内的尺寸；长度和安全余量必须大于0。",
+      "map_source_unverified": "无法确认底图属于当前机器人、楼层和地图校准，请重新加载匹配地图。",
+      "dock_position_unavailable": "真实基站参考点不可用，不使用默认坐标代替。",
+      "map_calibration_unverified": "地图坐标校准无法核实，请加载匹配地图再确认。",
+      "zone_does_not_cover_sweep": "原危险区未覆盖完整扩张后的门扇危险区，请核对两区范围；系统未自动修改原区域。",
+      "geometry_confirmation_changed": "参数或地图参考点已变化，请重新现场核对新预览。",
+      "map_coordinates_changed": "当前地图坐标无法与保存的基准核对，返航开门保持暂停。",
+      "door_reference_review_required": "旧版确认需要更新一次。机器人停靠后，在 Roborock Plus Zones 重新读取，核对机身圆圈、柜门方向和预览，再保存防撞设置。",
+      "dock_reference_drift": "基站参考点偏移超过安全余量。机器人保持暂停，请现场核对基站位置及地图定位。",
+      "physical_check_required": "请先完成现场核对，再确认几何配置。",
+      "preview_changed": "预览已过期，请重新加载并核对后确认。",
+      "invalid_parked_position": "原始停靠机身坐标无效，请重新读取；不能用基站标记代替。",
+      "dock_inside_sweep": "已核对的停靠机身与门运动范围重叠，请检查测量值和实际布局。",
+      "door_sweep_draft_changed": "预览草稿已过期或变化，请重新生成并核对。",
+      "alignment_confirmation_required": "请确认出库方向及门中心居中或实际偏移。",
+      "invalid_door_placement": "出库方向或门中心偏移无效，请重新选择和核对。",
+      "geometry_calibration_update_required": "旧几何须重新测量停靠机身间隙并在地图确认。",
+      "parked_candidate_required": "请先读取有效的原始停靠机器人坐标。"
     },
     "abort": {
-      "no_supported_v1": "本条目尚无已加载的 V1 扫地机，请先恢复集成连接。"
+      "no_supported_v1": "本条目尚无已加载的 V1 扫地机，请先恢复集成连接。",
+      "options_changed": "打开表单后设置已更新。请重新打开表单查看最新设置，再修改。"
     }
   },
   "selector": {
@@ -1054,12 +1209,33 @@
         "west": "西 / -X",
         "east": "东 / +X"
       }
+    },
+    "garage_door_type": {
+      "options": {
+        "unconfigured": "未配置",
+        "swing_single": "单扇平开",
+        "swing_double": "双扇平开",
+        "lift_up": "固定顶铰链上翻"
+      }
+    },
+    "garage_door_sweep_side": {
+      "options": {
+        "outside": "向外（房间侧）",
+        "inside": "向内（柜内侧）",
+        "both": "两侧"
+      }
+    },
+    "garage_door_hinge_side": {
+      "options": {
+        "left": "面朝出库方向的左侧",
+        "right": "面朝出库方向的右侧"
+      }
     }
   },
   "services": {
     "resume_task": {
       "name": "恢复任务",
-      "description": "恢复当前暂停的清扫或回充任务。"
+      "description": "恢复当前暂停的清扫或回充任务。 对等待处理的车库返航，仅显式重试同一返航的安全检查；不能绕过未知位置或未确认全开的门。"
     },
     "get_dock_position": {
       "name": "获取基站坐标",
@@ -1071,11 +1247,39 @@
     },
     "set_safe_zone": {
       "name": "设置危险区",
-      "description": "保存所选扫地机的手动画框危险区。"
+      "description": "保存所选扫地机的手动画框危险区。",
+      "fields": {
+        "image_entity_id": {
+          "name": "框选时的地图",
+          "description": "Zones 显示并用于框选的图像实体。"
+        },
+        "zone_snapshot_id": {
+          "name": "框选底图编号",
+          "description": "由 Zones 提供的本次编辑快照编号。"
+        },
+        "coordinate_space": {
+          "name": "机器人地图坐标",
+          "description": "直接按原始地图坐标管理红框的脚本请选择 vacuum。"
+        }
+      }
     },
     "clear_safe_zone": {
       "name": "清空危险区",
-      "description": "删除所选扫地机已保存的危险区。"
+      "description": "删除所选扫地机已保存的危险区。",
+      "fields": {
+        "image_entity_id": {
+          "name": "框选时的地图",
+          "description": "Zones 显示并用于框选的图像实体。"
+        },
+        "zone_snapshot_id": {
+          "name": "框选底图编号",
+          "description": "由 Zones 提供的本次编辑快照编号。"
+        },
+        "coordinate_space": {
+          "name": "机器人地图坐标",
+          "description": "直接按原始地图坐标管理红框的脚本请选择 vacuum。"
+        }
+      }
     },
     "get_safe_zone_editor_context": {
       "name": "获取危险区编辑上下文",
@@ -1106,6 +1310,51 @@
     "reset_garage_control": {
       "name": "重新核对车库控制",
       "description": "重新观察并解除可恢复故障或人工保持，不移动门或扫地机，也不清除活动任务。下一次明确请求仍需通过全部守卫。"
+    },
+    "confirm_door_sweep": {
+      "name": "确认门扇几何",
+      "description": "保存已现场核对、匹配机器人和地图的几何配置及自动读取的停靠位置候选。候选有效期5分钟。仅修改配置，不动设备；读图成功不等于已证明设备的位置采集时间。",
+      "fields": {
+        "preview_revision": {
+          "name": "预览版本"
+        },
+        "image_entity_id": {
+          "name": "匹配的地图图像"
+        },
+        "candidate_id": {
+          "name": "画面中已核对的停靠位置候选"
+        },
+        "physical_checked": {
+          "name": "已完成现场核对"
+        },
+        "draft_id": {
+          "name": "已核对的预览草稿"
+        },
+        "image_snapshot_id": {
+          "name": "本次核对的底图快照"
+        }
+      }
+    },
+    "preview_door_sweep": {
+      "name": "预览门扇危险区",
+      "description": "使用原始停靠候选与已核对方向生成草稿；不操作设备。",
+      "fields": {
+        "candidate_id": {
+          "name": "停靠候选"
+        },
+        "heading_deg": {
+          "name": "地图出库方向"
+        },
+        "lateral_offset_mm": {
+          "name": "门中心右侧偏移"
+        },
+        "alignment_confirmed": {
+          "name": "已核对方向和居中"
+        },
+        "image_snapshot_id": {
+          "name": "本次核对的底图快照"
+        }
+      }
     }
   }
 }

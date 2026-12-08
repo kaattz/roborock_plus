@@ -112,7 +112,6 @@ def test_different_native_doors_can_replace_the_old_global_guard_per_robot(modul
     for duid in ("robot-a", "robot-b"):
         config.validate_binding_ownership(config.resolve_binding(options, duid), duid=duid, entry_id="entry", entries=entries)
         assert runtime.configured(coordinator(options, duid)) is True
-    config.validate_legacy_guard_ownership(options, entry_id="entry", entries=entries)
 
 
 def test_options_save_preserves_initialization_markers_and_other_robot_binding(modules):

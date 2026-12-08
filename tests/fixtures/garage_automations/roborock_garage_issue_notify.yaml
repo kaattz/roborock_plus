@@ -1,0 +1,31 @@
+# Only the notification message template is needed by these tests.
+actions:
+- then:
+  - data:
+      message: |-
+        {% if trigger.event.data.phase == 'held_at_door' -%}
+        {% if trigger.event.data.reason == 'door_reference_review_required' %}柜门沿用旧版确认，自动开门已暂停。机器人停靠后，打开 Roborock Plus Zones，点「重新读取」，现场核对机身圆圈、柜门方向和预览，再点「保存防撞设置」。这次核对只需做一次。
+        {% elif trigger.event.data.reason == 'dock_reference_drift' %}基站参考点偏离已核对的位置，超过安全余量。请现场核对基站是否移动、地图是否与现场一致。机器人保持暂停。
+        {% elif trigger.event.data.reason == 'map_reference_walls_changed' %}柜门附近的墙格与保存的地图不一致。机器人保持暂停，请核对当前楼层、地图和柜门位置。
+        {% elif trigger.event.data.reason == 'map_coordinates_changed' %}本次地图坐标无法与保存的基准核对。机器人保持暂停，请检查当前地图和机身位置是否与现场一致。
+        {% elif trigger.event.data.reason == 'geometry_confirmation_changed' %}当前柜门配置与上次确认不符。请核对柜门尺寸、门型和方向。机器人停靠后，在 Roborock Plus Zones 核对预览并保存。
+        {% elif trigger.event.data.reason in ['map_reference_floor_changed', 'map_reference_generation_changed', 'map_reference_generation_unverified', 'map_reference_invalid', 'map_reference_unavailable', 'map_reference_coverage_unverified', 'map_reference_wall_pattern_unverified'] %}无法核实当前楼层或柜门附近的地图基准。机器人保持暂停，请检查当前地图是否与现场一致。
+        {% else -%}
+        {% if trigger.event.data.reason == 'robot_in_danger_zone' %}扫地机停在门口红框内或边界上，已保持暂停，系统未发出关门命令。
+        {% elif trigger.event.data.reason == 'close_aborted_robot_approaching' %}关门过程中扫地机靠近门口或开始返航，系统已急停柜门并暂停扫地机，防止撞门。柜门可能停在半开位置，请先现场确认柜门和扫地机位置。
+        {% elif trigger.event.data.reason == 'close_not_confirmed' %}柜门未确认全闭，扫地机保持暂停。请先查看柜门是否停稳，并检查门磁状态。
+        {% elif trigger.event.data.reason == 'return_context_lost' %}柜门控制已暂停，系统无法确认还能安全继续。
+        {% elif trigger.event.data.reason == 'return_robot_moved' %}扫地机曾离开暂停状态，刚读取的位置需要重新核对。请先查看扫地机和柜门的位置。
+        {% elif trigger.event.data.reason == 'return_map_changed' %}暂停后地图发生变化，刚读取的位置需要重新核对。请检查当前楼层和扫地机位置。
+        {% elif trigger.event.data.reason == 'return_status_unavailable' %}本次状态查询未能确认扫地机已停稳，柜门流程已停。请先查看扫地机状态。
+        {% elif trigger.event.data.reason in ['position_unverifiable', 'position_timeout'] %}无法确认扫地机停在哪里，已暂停柜门流程。
+        {% else %}柜门通行条件需要重新检查，自动流程已暂停。{% endif %}
+        如果扫地机还在柜外，想结束清扫并回站，请打开 HA 的扫地机卡片，点一次「回基站」。系统会重新检查通行条件，确认安全后回站。
+        {% endif %}
+        {% else -%}
+        柜门自动流程已暂停。请先查看扫地机和柜门当前的状态，再根据下方原因处理。
+        {% endif %}
+        原因：{{ trigger.event.data.reason }}
+        阶段：{{ trigger.event.data.phase }}（此前 {{ trigger.event.data.previous_phase or '未知' }}）
+        门：{{ trigger.event.data.cover_entity_id }}
+        机器人：{{ trigger.event.data.vacuum_entity_id or '未知' }}

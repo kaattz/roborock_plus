@@ -259,6 +259,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RoborockConfigEntry) -> 
     )
 
     await async_setup_garages(hass, entry)
+    _watch_deferred_options(hass, entry)
     hass.data.setdefault('roborock_plus_options_snapshot', {})[entry.entry_id] = {
         key: value for key, value in entry.options.items() if key != INITIALIZED_KEY
     }
@@ -421,13 +422,59 @@ async def setup_coordinator(
         return coordinator
 
 
+def _watch_deferred_options(hass: HomeAssistant, entry: RoborockConfigEntry) -> None:
+    """Reconsider saved options after existing garage activity publishes a change."""
+    data = entry.runtime_data
+    runtimes = [c.garage_runtime for c in data.v1 if getattr(c, 'garage_runtime', None) is not None]
+    pending_check: asyncio.Handle | None = None
+
+    def check_idle() -> None:
+        nonlocal pending_check
+        pending_check = None
+        if data.options_reload_pending and not any(rt.owns_garage_work() for rt in runtimes):
+            # The listener rechecks all owners and revokes synchronously before reload.
+            hass.async_create_task(_async_options_updated(hass, entry))
+
+    def on_update() -> None:
+        nonlocal pending_check
+        if data.options_reload_pending and pending_check is None:
+            # The last publish happens inside the sequence's finally block.
+            # Let its task finish and its lock release before testing for idle.
+            pending_check = hass.loop.call_soon(check_idle)
+
+    def cancel_check() -> None:
+        if pending_check is not None:
+            pending_check.cancel()
+
+    for runtime in runtimes:
+        entry.async_on_unload(runtime.add_listener(on_update))
+    entry.async_on_unload(cancel_check)
+
+
 async def _async_options_updated(hass: HomeAssistant, entry: RoborockConfigEntry) -> None:
-    """Apply user options; journal-initialization metadata alone needs no reload."""
+    """Keep a running garage monitor when only ordinary settings change."""
     current = {key: value for key, value in entry.options.items() if key != INITIALIZED_KEY}
     snapshots = hass.data.setdefault('roborock_plus_options_snapshot', {})
-    if snapshots.get(entry.entry_id) == current:
+    previous = snapshots.get(entry.entry_id)
+    data = getattr(entry, 'runtime_data', None)
+    if data is not None:
+        data.options_reload_pending = False
+    if previous == current:
+        return
+    coordinators = getattr(data, 'v1', ())
+    if (previous is not None and previous.get(CONF_GARAGE_BINDINGS) == current.get(CONF_GARAGE_BINDINGS)
+            and any(runtime.owns_garage_work() for c in coordinators
+                    if (runtime := getattr(c, 'garage_runtime', None)) is not None)):
+        data.options_reload_pending = True
         return
     snapshots[entry.entry_id] = current
+    # Revoke synchronously before reload yields: changing back cannot revive
+    # coordinates or permissions belonging to the old configuration.
+    for coordinator in coordinators:
+        if (candidates := getattr(coordinator, 'door_sweep_candidates', None)) is not None:
+            candidates.begin()
+        if (runtime := getattr(coordinator, 'garage_runtime', None)) is not None:
+            runtime.shutdown()
     await hass.config_entries.async_reload(entry.entry_id)
 
 

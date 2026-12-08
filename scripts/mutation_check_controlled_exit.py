@@ -81,52 +81,66 @@ def forget_the_settle(runtime: str, door: str, config: str) -> tuple[str, str, s
     still driving. One sample is not an arrival.
     """
     return runtime.replace(
-        "            if self.controller.controlled_exit_arrived(target):\n"
-        "                agreeing.add(self.controller.robot.sample_id)\n"
-        "                if len(agreeing) >= self.CONTROLLED_EXIT_SETTLE_SAMPLES:\n"
-        "                    self._report_arrival_offset(target)\n"
-        "                    return\n",
-        "            if self.controller.controlled_exit_arrived(target):\n"
-        "                self._report_arrival_offset(target)\n"
-        "                return\n",
+        "    CONTROLLED_EXIT_SETTLE_SAMPLES = 2\n",
+        "    CONTROLLED_EXIT_SETTLE_SAMPLES = 1\n",
     ), door, config
 
 
 def let_a_failed_exit_vanish(runtime: str, door: str, config: str) -> tuple[str, str, str]:
     """THE SECOND HALF OF THE INCIDENT: raise, and settle nothing."""
     return runtime.replace(
-        "            await self._abandon_controlled_exit(err)\n"
-        "            raise\n",
-        "            raise\n",
+        "                self._record_controlled_exit_failure(err)\n",
+        "                pass\n",
     ), door, config
 
 
 def leave_the_sequence_flag_set(runtime: str, door: str, config: str) -> tuple[str, str, str]:
     """Tidy up the door but keep claiming a clean owns it."""
     return runtime.replace(
-        "            self.controller.task_in_progress = False\n"
-        "            self.controller.last_error = reported\n",
-        "            self.controller.last_error = reported\n",
+        "        self.controller.task_in_progress = False\n"
+        "        self.controller.last_error = reason\n",
+        "        self.controller.last_error = reason\n",
     ), door, config
 
 
 def swallow_the_failure_event(runtime: str, door: str, config: str) -> tuple[str, str, str]:
     """Settle the state but tell nobody."""
-    return runtime.replace("            self.notify(reported)\n", ""), door, config
+    return runtime.replace(
+        "        self._sync_phase_with_door()\n        self.notify(reason)\n",
+        "        self._sync_phase_with_door()\n",
+    ), door, config
 
 
-def reopen_the_door_after_the_exit(runtime: str, door: str, config: str) -> tuple[str, str, str]:
-    """THE SECOND DEFECT: reopen the door the exit just closed.
+def close_on_failed_goto(runtime: str, door: str, config: str) -> tuple[str, str, str]:
+    """Reintroduce the failed GOTO's outside-only close."""
+    return runtime.replace(
+        "                self._record_controlled_exit_failure(err)\n",
+        "                if self.controller.robot_outside():\n"
+        "                    await self.controller.close_door()\n"
+        "                self._record_controlled_exit_failure(err)\n",
+    ), door, config
 
-    v0.9.0's spec (REQ-39) says a robot that is already outside does not need
-    passage. The v0.10.0 rewrite lost that branch, so a successful exit confirmed
-    the door shut and then opened it again before the clean.
+
+def skip_controlled_exit(runtime: str, door: str, config: str) -> tuple[str, str, str]:
+    """Skip the controlled exit completely before starting a clean."""
+    return runtime.replace(
+        "        if name in _CONTROLLED_EXIT_COMMANDS and self._should_controlled_exit(name):\n",
+        "        if False:\n",
+    ), door, config
+
+
+def close_door_immediately_after_controlled_exit(runtime: str, door: str, config: str) -> tuple[str, str, str]:
+    """THE 2026-12-03 REGRESSION: shut the door right after GOTO, before clean starts.
+
+    Closing right after GOTO traps a robot that immediately returns to detach or
+    wash its mop 4 seconds into the clean command.
     """
     return runtime.replace(
-        "        exited = False\n"
-        "        if name in _CONTROLLED_EXIT_COMMANDS and self._should_controlled_exit(name):\n",
-        "        exited = False\n"
-        "        if False:\n",
+        "        self._require_command_epoch(epoch)\n"
+        "        self.controller.phase = 'outside'\n",
+        "        self._require_command_epoch(epoch)\n"
+        "        await self.controller.close_door()\n"
+        "        self.controller.phase = 'closed_outside'\n",
     ), door, config
 
 
@@ -163,20 +177,13 @@ def ignore_the_manual_override(runtime: str, door: str, config: str) -> tuple[st
     )
 
 
-def migrate_without_noticing_the_offset(runtime: str, door: str, config: str) -> tuple[str, str, str]:
-    """Convert a sideways waypoint and stay quiet about the lost component.
-
-    The new model cannot express a lateral offset. Dropping it silently means an
-    operator whose waypoint was mostly sideways gets a different path with no
-    indication that anything changed.
-    """
+def manual_open_while_docked_marks_outside(runtime: str, door: str, config: str) -> tuple[str, str, str]:
+    """5A regression: opening the door while docked with no task reports phase='outside'."""
     return runtime.replace(
-        "        if lateral > CONTROLLED_EXIT_LATERAL_WARN_MM:\n"
-        "            _LOGGER.warning(\n"
-        "                'Garage exit waypoint for %s sits %.0f mm off the exit axis; the '\n"
-        "                'lateral component cannot be represented and is dropped',\n"
-        "                self.coordinator.duid, lateral)\n",
-        "",
+        "            if self.controller.robot_docked() and not self.controller.task_running():\n"
+        "                self.controller.phase = 'idle'\n",
+        "            if False:\n"
+        "                self.controller.phase = 'idle'\n",
     ), door, config
 
 
@@ -258,15 +265,18 @@ MUTATIONS = [
     ("the distance is trusted without proving the robot left the zone",
      trust_the_distance_alone),
     ("a single sample is treated as arrival", forget_the_settle),
+    ("a failed GOTO closes before the robot is confirmed stopped", close_on_failed_goto),
     ("a failed exit raises and settles nothing", let_a_failed_exit_vanish),
     ("a failed exit leaves the sequence flag set", leave_the_sequence_flag_set),
     ("a failed exit fires no garage_issue event", swallow_the_failure_event),
-    ("the door is reopened after a successful exit", reopen_the_door_after_the_exit),
+    ("controlled exit is skipped before starting a clean", skip_controlled_exit),
+    ("THE 2026-12-03 REGRESSION: controlled exit closes the door before starting the clean",
+     close_door_immediately_after_controlled_exit),
     ("THE GEOMETRY TRAP: the exit direction follows the nearest edge",
      head_for_the_nearest_edge),
     ("a manual direction is ignored in favour of auto", ignore_the_manual_override),
-    ("a sideways legacy waypoint migrates without a warning",
-     migrate_without_noticing_the_offset),
+    ("5A: manual door open while docked & idle reports phase='outside'",
+     manual_open_while_docked_marks_outside),
     ("the arrival tolerance goes back to 400mm", keep_the_old_tolerance),
     ("the waypoint is read from coordinates instead of derived",
      build_the_target_from_coordinates),

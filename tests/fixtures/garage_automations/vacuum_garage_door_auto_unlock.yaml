@@ -1,0 +1,55 @@
+# Test fixture with mock entity IDs. Run only in isolated HA.
+id: test_garage_auto_unlock
+alias: Garage auto-unlock replay fixture
+triggers:
+- trigger: state
+  id: closed
+  entity_id: binary_sensor.vacuum_garage_door_close_state
+  from: 'on'
+  to: 'off'
+- trigger: event
+  id: reopen
+  event_type: call_service
+  event_data:
+    domain: cover
+    service: open_cover
+conditions:
+- condition: or
+  conditions:
+  - condition: trigger
+    id: closed
+  - condition: template
+    value_template: |-
+      {% if trigger.id == 'reopen' %}
+        {% set targets = trigger.event.data.service_data.entity_id | default([], true) %}
+        {% set target_ids = [targets] if targets is string else targets %}
+        {{ 'cover.vacuum_garage_door' in target_ids or 'all' in target_ids }}
+      {% else %}
+        false
+      {% endif %}
+actions:
+- condition: trigger
+  id: closed
+- delay:
+    seconds: 10
+- if:
+  - condition: state
+    entity_id: binary_sensor.vacuum_garage_door_close_state
+    state: 'off'
+  - condition: template
+    value_template: |-
+      {{ states.binary_sensor.vacuum_garage_door_close_state.last_changed
+         == trigger.to_state.last_changed }}
+  then:
+  - action: cover.stop_cover
+    target:
+      entity_id: cover.vacuum_garage_door
+  else:
+  - action: script.alert_notify
+    data:
+      level: warning
+      title: 车库门解锁：门未确认关好
+      message: 门磁在触发后又变了（现在 {{ states('binary_sensor.vacuum_garage_door_close_state')
+        }}， cover 位置 {{ state_attr('cover.vacuum_garage_door', 'current_position')
+        }}）， 因此没有发送停止命令。此时无法确认门在关闭位，而门开着松开电机会让重门 自己落下，所以不解锁。请确认门磁是否掉线，或门是否被卡住。
+mode: restart

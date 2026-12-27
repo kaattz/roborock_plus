@@ -169,9 +169,14 @@ def test_reset_and_close_cannot_release_a_held_robot():
     assert rig.events == []
 
 
-def test_explicit_charge_failed_pause_never_moves_the_door():
+@pytest.mark.parametrize('exhaust_reads', [False, True], ids=['normal_deadline', 'read_limit'])
+def test_explicit_charge_failed_pause_never_moves_the_door(exhaust_reads):
     from test_garage_charge_command import build
     runtime, rig = build(state='cleaning')
+    if exhaust_reads:
+        # Exercise a negative status result before the outer timeout can fire.
+        runtime.controller.RETURN_PAUSE_MAX_READS = 1
+
     async def no_effect(name, params=None):
         rig.events.append(f'robot:{name}')
     runtime.coordinator.properties_api.command.send = no_effect
@@ -269,7 +274,7 @@ def test_held_robot_cannot_be_closed_out_by_old_reactive_paths(method):
     c.task_in_progress = True
     c.hold_at_door('position_unverifiable')
     if method == 'close_door':
-        with pytest.raises(GarageControlError):
+        with pytest.raises(GarageControlError, match='return_continue_required'):
             asyncio.run(c.close_door())
     else:
         assert asyncio.run(getattr(c, method)()) is False

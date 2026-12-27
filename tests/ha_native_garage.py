@@ -174,11 +174,33 @@ def test_native_controller_opens_then_closes_around_a_robot_trip():
 
             coordinator = _coordinator(moment)
 
+            from garage_verified import allow_close, publish_frame
+            from custom_components.roborock_plus.v1_map_position import GaragePositionSample
+
+            def publish(state, cleaning, outside, seconds=1):
+                moment['utc'] += seconds
+                stamp = dt.datetime.fromtimestamp(moment['utc'], dt.timezone.utc)
+                coordinator.garage_status_sample = {
+                    'request_started_at': stamp, 'sampled_at': stamp, 'state': state,
+                    'in_cleaning': cleaning, 'in_returning': int(state == 'returning_home'),
+                }
+                y = 50000.0 if outside else 0.0
+                coordinator.resolve_vacuum_position = lambda: NS(x=0.0, y=y, trusted=True)
+                publish_frame(coordinator, GaragePositionSample(
+                    int(moment['utc']), stamp, stamp, str(moment['utc']), coordinator.duid,
+                    0, state, 0, y, 0, 0))
+                coordinator.garage_runtime.observe_status()
+
+            async def read_status():
+                publish(coordinator.garage_status_sample['state'], 1, True)
+                return coordinator.garage_status_sample
+
+            coordinator.async_read_garage_status = coordinator.async_refresh = read_status
             # A real robot reports itself paused when it accepts app_pause, and
             # moving again after app_resume. Without that the controller correctly
             # refuses to move the door, because it cannot confirm the pause.
             async def robot_command(name, params=None):
-                state = {'app_pause': 'paused', 'app_resume': 'cleaning'}.get(name)
+                state = {'app_pause': 'paused', 'app_resume': 'returning_home'}.get(name)
                 if state is not None and coordinator.garage_status_sample is not None:
                     coordinator.garage_status_sample = {
                         **coordinator.garage_status_sample, 'state': state,
@@ -186,6 +208,7 @@ def test_native_controller_opens_then_closes_around_a_robot_trip():
                 return {'ok': True}
 
             coordinator.properties_api = NS(
+                status=NS(current_map=0),
                 map_content=NS(map_data=NS(charger=NS(x=0.0, y=0.0))),
                 command=NS(send=robot_command),
             )
@@ -195,7 +218,21 @@ def test_native_controller_opens_then_closes_around_a_robot_trip():
                                          min_y=-10000, max_y=10000),
                 clock=lambda: moment['now'], utc=lambda: moment['utc'],
             )
+            coordinator.config_entry.options = {'garage_bindings': {coordinator.duid: dict(runtime.binding)}}
             coordinator.garage_runtime = runtime
+            allow_close(runtime.controller)
+            runtime.controller.docked_clearance = lambda: None
+            runtime.controller.passage_clearance = lambda: None
+            runtime.controller.prepare_passage_clearance = None
+            runtime._motion_geometry = lambda: ({}, NS(distance_mm=lambda x, y: abs(y)))
+
+            async def advance_clock(seconds):
+                moment['now'] += seconds
+                moment['utc'] += seconds
+                await asyncio.sleep(0)
+
+            runtime.controller.sleep = advance_clock
+            publish('charging', 0, False)
 
             try:
                 # 1. A clean opens the door and confirms it before releasing.
@@ -204,68 +241,21 @@ def test_native_controller_opens_then_closes_around_a_robot_trip():
                 assert runtime.controller.open_confirmed() is True
                 assert runtime.controller.task_in_progress is True
 
-                # The sequence runs on its own clock, so a test can drive a whole trip
-                # without waiting for the real one. Each read advances it, which keeps
-                # the loop's deadline logic real while removing the wall clock.
-                ticks = {'n': 0}
+                # Drive the monitor created by async_send; never start a second owner.
+                script = iter([
+                    ('cleaning', 1, True, 15), ('returning_home', 1, True, 1),
+                    ('charging', 1, False, 1), ('cleaning', 1, True, 1),
+                    ('charging', 0, False, 1),
+                ])
 
-                def advancing() -> float:
-                    ticks['n'] += 1
-                    return float(ticks['n'])
-
-                runtime.clock = advancing
-                runtime.controller.clock = advancing
-
-                # The sequence sleeps a second between checks; here it must not wait.
-                async def no_wait(_seconds):
-                    await asyncio.sleep(0)
-
-                runtime._sequence_sleep = no_wait
-
-                # 2. A whole trip, driven by the sequence itself: the robot leaves, the
-                #    departure closes the door behind it, it comes home mid-task (door
-                #    reopened), and finally the job ends at the dock (door closed).
-                #
-                #    The sequence is started directly rather than through async_send so
-                #    this test can advance the robot between its checks.
-                script = [
-                    # (state, in_cleaning, docked, outside)
-                    ('cleaning', 1, False, True),     # out working
-                    ('cleaning', 1, False, True),
-                    ('returning_home', 1, False, True),   # heading back to recharge
-                    ('paused', 1, False, True),           # paused so the door can open
-                    ('charging', 1, True, False),         # docked mid-task, recharging
-                    ('cleaning', 1, False, True),         # out again by itself
-                    ('charging', 0, True, False),         # job over, at the dock
-                ]
-                position = {'i': 0}
-
-                def step() -> None:
-                    if position['i'] < len(script):
-                        state, cleaning, docked, outside = script[position['i']]
-                        position['i'] += 1
-                    else:
-                        state, cleaning, docked, outside = 'charging', 0, True, False
-                    coordinator.garage_status_sample = {
-                        'sampled_at': dt.datetime.fromtimestamp(moment['utc'], dt.timezone.utc),
-                        'state': state, 'in_cleaning': cleaning, 'in_returning': 0,
-                    }
-                    coordinator.resolve_vacuum_position = lambda: NS(
-                        x=0.0, y=50000.0 if outside else 0.0, trusted=True)
-
-                # Advance the robot once per sequence check.
                 async def stepping_sleep(_seconds):
-                    step()
+                    publish(*next(script))
                     await asyncio.sleep(0)
 
                 runtime._sequence_sleep = stepping_sleep
-                step()
-
-                await runtime._finish_sequence()
-
-                assert 'open_cover' in door_commands, 'the door opened for the trip'
-                assert 'close_cover' in door_commands, 'the door closed behind the robot'
-                assert door_commands[-1] == 'close_cover', 'and ended with the door shut'
+                publish('cleaning', 1, True)
+                await asyncio.wait_for(runtime._sequence_task, timeout=5)
+                assert door_commands == ['open_cover', 'close_cover', 'open_cover', 'close_cover']
                 assert runtime.controller.task_in_progress is False
             finally:
                 runtime.shutdown()
@@ -280,6 +270,11 @@ def test_native_nothing_latches_after_a_failed_attempt():
     The whole reason for the rewrite: the previous design raised a hold that the
     reset service itself refused to clear.
     """
+    from garage_verified import publish_frame
+
+    from custom_components.roborock_plus.door_sweep import build_parked_door_sweep
+    from custom_components.roborock_plus.v1_map_position import GaragePositionSample
+
     async def exercise():
         runtime_module = importlib.import_module(f"{PACKAGE}.garage_runtime")
         door_module = importlib.import_module(f"{PACKAGE}.garage_door")
@@ -292,15 +287,16 @@ def test_native_nothing_latches_after_a_failed_attempt():
                 hass, coordinator, _binding(),
                 zone_provider=lambda: NS(min_x=-10000, max_x=10000,
                                          min_y=-10000, max_y=10000),
+                utc=lambda: moment["utc"],
             )
             coordinator.garage_runtime = runtime
             try:
                 for _ in range(3):
-                    with pytest.raises(door_module.GarageControlError):
+                    with pytest.raises(door_module.GarageControlError, match="feedback_unavailable"):
                         await runtime.async_send('app_segment_clean', _ok)
                 assert runtime.controller.phase == 'blocked'
 
-                # The evidence comes back: no reset, no service call, nothing.
+                # Restored door feedback alone cannot establish dock clearance.
                 hass.states.async_set("cover.memory_garage", "closed",
                                       {"current_position": 0})
                 hass.states.async_set("binary_sensor.memory_open", "off")
@@ -317,9 +313,31 @@ def test_native_nothing_latches_after_a_failed_attempt():
                     hass.states.async_set("binary_sensor.memory_closed", "off")
 
                 hass.services.async_register("cover", "open_cover", cover_service)
+                runtime.dock_bounds = lambda: (10, 40)
+                parked = {"x": 0, "y": 0}
+                sweep = build_parked_door_sweep(
+                    {"geometry_schema": 2, "door_type": "swing_single", "door_sweep_side": "outside",
+                     "door_hinge_side": "left", "door_width_mm": 600, "door_leaf_width_mm": 600,
+                     "parked_body_to_door_gap_mm": 100, "robot_diameter_mm": 350, "safety_margin_mm": 50},
+                    parked, {"heading_deg": 0, "lateral_offset_mm": 0, "alignment_confirmed": True},
+                )
+                runtime._motion_geometry = lambda: ({"parked_position": parked}, sweep)
+                with pytest.raises(door_module.GarageControlError, match="dock_clearance_unverified"):
+                    await runtime.async_request_open()
+                assert opened == []
+
+                # The matching poll and map now allow a fresh request without a reset.
+                moment["utc"] += 1
+                stamp = dt.datetime.fromtimestamp(moment["utc"], dt.UTC)
+                coordinator.properties_api.status = NS(current_map=0)
+                coordinator.garage_status_sample.update(request_started_at=stamp, sampled_at=stamp)
+                publish_frame(coordinator, GaragePositionSample(
+                    1, stamp, stamp, "recovered", coordinator.duid, 0, "charging", 0, 0, 0, 0))
+                runtime.observe_status()
                 await runtime.async_request_open()
                 assert opened == ['open_cover']
                 assert runtime.controller.last_error is None
+                assert not runtime.controller.task_in_progress
             finally:
                 runtime.shutdown()
                 await hass.async_block_till_done()

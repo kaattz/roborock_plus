@@ -17,6 +17,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     this._imageNaturalSize = null;
     this._contextImageUrl = null;
     this._loadedImageUrl = null;
+    this._overview = null;
     this._writingZone = false;
     this._contextGeneration = 0;
     this._loadingContext = false;
@@ -27,14 +28,20 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     this._placementSource = "initial";
     this._alignmentChecked = false;
     this._selectingDoorDirection = false;
-    this._focusDoorMap = false;
+    this._focusDoorMap = null;
+    this._failedImageUrl = null;
     this._previewRequest = null;
     this._previewing = false;
     this._legacyZoneExpanded = false;
+    this._exitStale = false;
+    this._editingPlacement = false;
   }
 
   set hass(hass) {
     this._hass = hass;
+    // A successful save can refresh HA attributes before the service replies.
+    // Its own completion path reloads, or invalidates on error.
+    if (!this._loadingContext && !this._confirming && !this._exitStale && this._exitChanged()) this._invalidateContext();
     if (!this._loadedSources) {
       this._loadedSources = true;
       this._loadEntitySources();
@@ -288,6 +295,30 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       map_reference_required: "本次读取缺少墙格基准。请重新读取并核对后保存。",
       parked_candidate_required: "请先读取有效的原始停靠机器人坐标。",
       invalid_door_geometry: "门型或尺寸无效，请核对集成设置里的实际测量值。",
+      runtime_unavailable: "车库控制暂不可用，请检查集成设置。",
+      fixed_review_invalid: "无框候选未保存或已失效，请重新标定。",
+      fixed_review_required: "请在标定位置时选择「预览无框候选」，现场核对后保存。",
+      exit_review_busy: "请等任务结束并在集成选项中退出验证或回退旧模式，再重新标定。",
+      exit_review_required: "运行许可需要重新核对，请前往集成选项。",
+      exit_evidence_unavailable: "现场资料不完整，无法核实出柜条件。",
+      exit_external_conflict: "尚未排除外部自动化直调柜门或自动解锁的冲突。",
+      exit_preview_expired: "出柜预览已过期，请重新加载地图并核对。",
+      exit_authorization_expired: "单次授权已过期，请前往集成选项核实。",
+      exit_verification_locked: "监督验证尚未解除，请核实机器人和柜门状态。",
+      exit_reload_required: "集成重载后需要重新核对，暂时无法出柜。",
+      exit_observation_only: "当前只比较无框候选，仍按原模式运行。",
+      missing_safety_configuration: "请先在集成选项中配置柜门和反馈来源。",
+      fixed_reference_invalid: "无法核实基站周围的墙体，请重新标定。",
+      map_reference_generation_changed: "地图版本已变化，请重新加载。",
+      map_reference_walls_changed: "基站周围的墙体与核对时不一致，请重新标定。",
+      baseline_dock_changed: "基站坐标已发生变化，请重新标定。",
+      exit_bounds_unverified: "停靠、行进和停车误差尚未核实。",
+      exit_buffer_insufficient: "缓冲距离不足，无法覆盖定位和停车误差。",
+      exit_corridor_unverified: "出柜通道尚未完成现场核对。",
+      exit_corridor_too_narrow: "出柜通道过窄。",
+      exit_stop_outside_corridor: "停车位置超出已核对的通道。",
+      exit_target_out_of_range: "停车点超出已核对的范围。",
+      exit_route_unverified: "地图未能确认整段出柜路线畅通。",
     })[reason] || reason;
   }
 
@@ -299,10 +330,12 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
   }
 
   _invalidateContext() {
+    this._exitStale = !!this._context?.exit_clearance;
     this._invalidateDoorDraft();
     this._alignmentChecked = false;
     this._selectingDoorDirection = false;
-    this._focusDoorMap = false;
+    this._focusDoorMap = null;
+    this._failedImageUrl = null;
     this._contextGeneration += 1;
     this._physicalChecked = false;
     this._confirmationRequest = null;
@@ -323,7 +356,8 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
   _canConfirmDoorSweep() {
     const sweep = this._context?.door_sweep;
     const imageId = this._imageEntityId || this._context?.image_entity_id;
-    return !!(!this._loadingContext && this._parkedCandidate() &&
+    return !!(!this._loadingContext && !this._exitStale && this._parkedCandidate() &&
+      this._legacyAvailable() &&
       this._hasLoadedSnapshot() &&
       !this._previewing && this._alignmentChecked &&
       sweep.placement?.heading_deg === this._placement.heading_deg &&
@@ -337,19 +371,20 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
   }
 
   _invalidateDoorDraft() {
+    this._editingPlacement = true;
     this._previewRequest = null;
     this._previewing = false;
     this._physicalChecked = false;
     this._confirmationRequest = null;
     this._confirming = false;
     if (this._context?.door_sweep) {
-      Object.assign(this._context.door_sweep, { preview_revision: null, can_confirm: false, geometry: null });
+      Object.assign(this._context.door_sweep, { preview_revision: null, can_confirm: false, geometry: null, strategy: null });
     }
   }
 
   _canPlaceDoor() {
     const sweep = this._context?.door_sweep;
-    return !!(!this._loadingContext && this._parkedCandidate() && sweep?.source_available === true &&
+    return !!(!this._loadingContext && this._legacyAvailable() && this._parkedCandidate() && sweep?.source_available === true &&
       this._hasLoadedSnapshot() &&
       this._context.vacuum_entity_id === this._vacuumEntityId && sweep.image_entity_id === this._imageEntityId &&
       this._contextImageUrl && this._contextImageUrl === this._currentImageUrl() &&
@@ -369,7 +404,8 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     this._render();
   }
 
-  async _previewDoorSweep() {
+  async _previewDoorSweep(fixed = false) {
+    if (fixed && !this._context?.exit_clearance) return;
     if (this._confirming || !this._canPlaceDoor() || !this._alignmentChecked || !Number.isFinite(this._placement.heading_deg) || !Number.isFinite(this._placement.lateral_offset_mm)) return;
     this._invalidateDoorDraft();
     const request = {}, generation = this._contextGeneration, candidateId = this._parkedCandidate().id;
@@ -381,10 +417,12 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     try {
       const result = await this._callService("roborock_plus", "preview_door_sweep", { entity_id: this._vacuumEntityId }, {
         candidate_id: candidateId, ...placement, alignment_confirmed: true,
+        ...(fixed ? { strategy: "parked_20_v1" } : {}),
       });
       if (request !== this._previewRequest || generation !== this._contextGeneration || !this._canPlaceDoor()) return;
       const preview = this._unwrapEntityServiceResponse(result.response)?.door_sweep;
-      if (!preview || preview.parked_candidate?.id !== candidateId) throw new Error("preview_changed");
+      if (!preview || preview.parked_candidate?.id !== candidateId ||
+          (fixed ? preview.strategy !== "parked_20_v1" : !!preview.strategy)) throw new Error("preview_changed");
       this._context.door_sweep = { ...this._context.door_sweep, ...preview };
     } catch (err) {
       if (request === this._previewRequest) this._error = this._doorReason(err?.message || String(err));
@@ -404,45 +442,47 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     return `<polygon data-layer="${layer}" points="${projected.map((p) => `${p.x},${p.y}`).join(" ")}" fill="${fill}" fill-opacity="${opacity}" stroke="${color}" stroke-width="2" pointer-events="none"></polygon>`;
   }
 
-  _doorSweepSvg() {
+  _savedMapReady() {
     const sweep = this._context?.door_sweep;
-    const imageId = this._imageEntityId || this._context?.image_entity_id;
-    const hasSnapshot = !!this._imageSnapshot();
-    const showSavedGeometry = !!(sweep?.confirmed === true && sweep.geometry);
-    if (!sweep || (!hasSnapshot && !showSavedGeometry) || imageId !== sweep.image_entity_id ||
-        this._context.vacuum_entity_id !== this._vacuumEntityId) return "";
+    return !!(sweep?.confirmed === true && sweep.status === "ready" && sweep.geometry?.center &&
+      sweep.image_entity_id === this._imageEntityId && this._context.image_entity_id === this._imageEntityId &&
+      this._context.vacuum_entity_id === this._vacuumEntityId &&
+      this._contextImageUrl && this._loadedImageUrl === this._contextImageUrl &&
+      this._loadedImageUrl === this._currentImageUrl() && this._imageNaturalSize?.width > 0 &&
+      this._imageNaturalSize.height > 0 && !this._loadingContext);
+  }
+
+  _doorSweepSvg(view = this._doorMapView()) {
+    if (!view) return "";
+    const sweep = this._context?.door_sweep;
+    const { zoom, candidate, body, clearance } = view;
     const geometry = sweep.geometry || {};
     const polygons = (geometry.danger_polygons || []).map((p) => this._doorPolygon(p, "door-danger", "#a855f7"));
     polygons.push(...(geometry.footprint_polygons || []).map((p) => this._doorPolygon(p, "door-footprint", "#ff55b9", 0.9, "url(#door-sweep-hatch)")));
     for (const [line, color, arrow] of [[geometry.door_line, "#22d3ee", false], [geometry.direction_line, "#22d3ee", true]]) {
       if (!Array.isArray(line) || line.length !== 2) continue;
       const [a, b] = line.map((p) => this._mapToImage(p));
-      if (a && b) polygons.push(`<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="${color}" stroke-width="3" ${arrow ? 'marker-end="url(#door-arrow)"' : ""} pointer-events="none"></line>`);
+      if (a && b) polygons.push(`<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" data-layer="${arrow ? 'door-direction' : 'door-line'}" stroke="${color}" stroke-width="3" ${arrow ? 'marker-end="url(#door-arrow)"' : ""} pointer-events="none"></line>`);
     }
     const dock = this._mapToImage(sweep.dock_position);
-    if (dock) polygons.push(`<circle data-layer="dock-reference" cx="${dock.x}" cy="${dock.y}" r="5" fill="#22d3ee" pointer-events="none"></circle>`);
-    const candidate = hasSnapshot ? this._parkedCandidate() : null;
+    if (dock) polygons.push(`<circle data-layer="dock-reference" cx="${dock.x}" cy="${dock.y}" r="${5 / zoom}" fill="#22d3ee" pointer-events="none"></circle>`);
+    if (view.target) {
+      const { x, y } = view.target;
+      polygons.push(`<circle data-layer="exit-target" cx="${x}" cy="${y}" r="${9 / zoom}" fill="#ffd76d" stroke="#392708" pointer-events="none"></circle>`);
+    }
     if (candidate) {
-      const circle = (radius) => Array.from({ length: 65 }, (_, i) => ({
-        x: candidate.x + radius * Math.cos(i * Math.PI / 32), y: candidate.y + radius * Math.sin(i * Math.PI / 32),
-      }));
-      if (Number.isFinite(geometry.radius_mm) && geometry.radius_mm > 0) {
-        polygons.push(this._doorPolygon(circle(geometry.radius_mm), "parked-clearance", "#94a3b8", 0.02));
-      }
-      const bodyRadius = (sweep.parameters?.robot_diameter_mm ?? geometry.parameters?.robot_diameter_mm) / 2;
-      if (Number.isFinite(bodyRadius) && bodyRadius > 0) {
-        polygons.push(this._doorPolygon(circle(bodyRadius), "parked-robot", "#f8fafc", 0.1));
-      }
-      if (Number.isFinite(this._placement.heading_deg)) {
+      if (clearance.length) polygons.push(this._doorPolygon(clearance, "parked-clearance", "#94a3b8", 0.02));
+      if (body.length) polygons.push(this._doorPolygon(body, "parked-robot", "#f8fafc", 0.1));
+      if (!geometry.direction_line && Number.isFinite(this._placement.heading_deg)) {
         const angle = this._placement.heading_deg * Math.PI / 180;
-        const length = Math.max(bodyRadius * 2 || 0, 200);
+        const length = Math.max(view.diameter || 0, 200);
         const a = this._mapToImage(candidate), b = this._mapToImage({ x: candidate.x + length * Math.cos(angle), y: candidate.y + length * Math.sin(angle) });
         if (a && b) polygons.push(`<line data-layer="placement-arrow" x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="#22d3ee" stroke-width="3" marker-end="url(#door-arrow)" pointer-events="none"></line>`);
       }
     }
     return `<defs>
       <marker id="door-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6" fill="#22d3ee"></path></marker>
-      <pattern id="door-sweep-hatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <pattern id="door-sweep-hatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45) scale(${1 / zoom})">
         <rect width="10" height="10" fill="#4a1338" fill-opacity="0.45"></rect>
         <path d="M0,0 V10" stroke="#ffd5ef" stroke-width="4"></path>
       </pattern>
@@ -451,25 +491,33 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
 
   _doorMapView() {
     const sweep = this._context?.door_sweep;
-    let anchorPoint = null;
-    if (this._hasLoadedSnapshot()) {
-      anchorPoint = this._parkedCandidate();
-    } else if (sweep?.confirmed === true && sweep.geometry?.center &&
-        this._loadedImageUrl && this._loadedImageUrl === this._currentImageUrl() &&
-        this._imageNaturalSize?.width > 0 && this._imageNaturalSize?.height > 0) {
-      anchorPoint = sweep.geometry.center;
-    }
+    const saved = this._savedMapReady();
+    const candidate = this._hasLoadedSnapshot() ? this._parkedCandidate() : null;
+    const anchorPoint = saved && !this._selectingDoorDirection ? sweep.geometry.center : candidate;
     if (!anchorPoint) return null;
     const anchor = this._mapToImage(anchorPoint);
     const width = this._canvasWidth(), height = this._canvasHeight();
     if (!anchor || anchor.x < 0 || anchor.y < 0 || anchor.x > width || anchor.y > height) return null;
-    if (!this._focusDoorMap) return { transform: "none" };
+    const near = this._focusDoorMap ?? saved;
+    const exit = this._context.exit_clearance;
+    const waypoint = this._usesCabinetBoundary() ? exit.legacy_target : exit?.revision && exit.target;
+    const projectedTarget = !this._editingPlacement && !this._legacyZoneExpanded && !this._selectingDoorDirection &&
+      !this._exitStale && waypoint && this._mapToImage(waypoint);
+    const target = projectedTarget && projectedTarget.x >= 0 && projectedTarget.x <= width &&
+      projectedTarget.y >= 0 && projectedTarget.y <= height ? projectedTarget : null;
 
     // Leave room around the anchor for the returned preview, including its
     // expanded collision boundary. The map and SVG share this one transform.
-    const geometry = this._context.door_sweep.geometry || {};
-    const shapes = [...(geometry.footprint_polygons || []), ...(geometry.danger_polygons || [])];
-    let zoom = 4;
+    const geometry = sweep.geometry || {};
+    const diameter = sweep.parameters?.robot_diameter_mm ?? geometry.parameters?.robot_diameter_mm;
+    const circle = radius => !candidate || !Number.isFinite(radius) || radius <= 0 ? [] :
+      Array.from({ length: 65 }, (_, i) => ({
+        x: candidate.x + radius * Math.cos(i * Math.PI / 32), y: candidate.y + radius * Math.sin(i * Math.PI / 32),
+      }));
+    const body = circle(diameter / 2), clearance = circle(geometry.radius_mm);
+    const shapes = [...(geometry.footprint_polygons || []), ...(geometry.danger_polygons || []),
+      geometry.door_line || [], geometry.direction_line || [], body, clearance, target ? [waypoint] : []];
+    let zoom = geometry.footprint_polygons?.length ? 10 : 4;
     for (const point of shapes.flat()) {
       const projected = this._mapToImage(point);
       if (!projected) continue;
@@ -478,7 +526,50 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     }
     zoom = Math.max(1, zoom);
     const shift = (coordinate, size) => Math.min(0, Math.max(1 - zoom, 0.5 - zoom * coordinate / size)) * 100;
-    return { transform: `translate(${shift(anchor.x, width)}%, ${shift(anchor.y, height)}%) scale(${zoom})` };
+    const x = shift(anchor.x, width), y = shift(anchor.y, height);
+    return {
+      near, zoom: near ? zoom : 1, candidate, body, clearance, diameter, target,
+      transform: near ? `translate(${x}%, ${y}%) scale(${zoom})` : "none",
+      viewport: { left: -x / zoom, top: -y / zoom, size: 100 / zoom },
+    };
+  }
+
+  _mapOverview(view) {
+    if (!view) return "";
+    const { left, top, size } = view.viewport;
+    const scale = Math.min(1, 700 / Math.max(this._canvasWidth(), this._canvasHeight()));
+    return `<button id="zone-overview" aria-label="${view.near ? '查看全屋地图' : '返回基站附近'}">
+      <span class="section-head">基站位置<span>${view.near ? '查看全屋 ↗' : '返回近景 ↗'}</span></span>
+      <span class="overview-image">
+        <canvas id="overview-pixels" width="${Math.round(this._canvasWidth() * scale)}" height="${Math.round(this._canvasHeight() * scale)}"></canvas>
+        <span class="overview-box" style="left:${left}%;top:${top}%;width:${size}%;height:${size}%"></span>
+      </span>
+    </button>`;
+  }
+
+  _mapGuides(view) {
+    if (!view?.near || this._legacyZoneExpanded || this._selectingDoorDirection) return "";
+    const sweep = this._context.door_sweep, geometry = sweep.geometry;
+    if (!geometry) return "";
+    const { left, top, size } = view.viewport;
+    const labels = [];
+    // Labels attach to real projected points. Crowded labels stay in the legend.
+    const add = (points, name, color, side) => {
+      const projected = points.map(p => this._mapToImage(p)).filter(Boolean);
+      const point = projected.sort((a, b) => side === "left" ? a.x - b.x : b.x - a.x)[0];
+      if (!point) return;
+      const x = (point.x / this._canvasWidth() * 100 - left) * 100 / size;
+      const y = (point.y / this._canvasHeight() * 100 - top) * 100 / size;
+      const room = side === "left" ? x : 100 - x;
+      if (room < 27 || room > 90 || y < 6 || y > 94 || labels.some(l => l.side === side && Math.abs(l.y - y) < 10)) return;
+      labels.push({ side, y, html: `<span class="guide ${side}" style="color:${color};top:${y}%;${side}:0;width:${room}%"><span>${name}</span></span>` });
+    };
+    add((geometry.danger_polygons || []).flat(), "机器人中心禁入区", "#d2baff", "left");
+    add((geometry.footprint_polygons || []).flat(), "门扇活动范围", "#ffb1d6", "right");
+    add((geometry.direction_line || []).slice(-1), "出柜方向", "#74eeff", "left");
+    add(view.body, "停靠机身", "#eef3fa", "left");
+    add(view.clearance, "安全余量", "#c4d4e6", "right");
+    return labels.map(l => l.html).join("");
   }
 
   _doorMissingFields() {
@@ -503,19 +594,109 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     return missing;
   }
 
-  _doorLegend() {
+  _icon(name) {
+    const paths = {
+      zones: "M3 8V5Q3 3 5 3H8M16 3H19Q21 3 21 5V8M21 16V19Q21 21 19 21H16M8 21H5Q3 21 3 19V16M6 12a6 6 0 1 0 12 0a6 6 0 1 0-12 0M11 10h2",
+      robot: "M2.5 12a9.5 9.5 0 1 0 19 0a9.5 9.5 0 1 0-19 0M10 9a2 2 0 1 0 4 0a2 2 0 1 0-4 0M10 17h4",
+      map: "m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2ZM9 3v16m6 2V5",
+      reload: "M20.5 10a8.5 8.5 0 1 0-1.8 7.3M20.5 4v6h-6",
+      size: "m3 14 11-11q1-1 2 0l5 5q1 1 0 2L10 21q-1 1-2 0l-5-5q-1-1 0-2Zm3-3 3 3m0-6 2 2m1-5 3 3",
+      target: "M4.5 12a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0-15 0M10 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0M12 1v4m0 14v4M1 12h4m14 0h4",
+      code: "m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16",
+      tune: "M3 7h3m5 0h10M3 17h10m5 0h3M6 7a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M13 17a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0",
+    };
+    return `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="${paths[name]}"/></svg>`;
+  }
+
+  _doorLegend(view = this._doorMapView()) {
     if (!this._context?.door_sweep) return "";
     return `<div class="map-legend" aria-label="地图图例">
-      <span><i style="background:#fff"></i>机身</span><span><i style="background:#94a3b8"></i>安全余量</span>
+      <span><i class="robot-key"></i>机身</span><span><i class="margin-key"></i>安全余量</span>
       <span><i class="direction-key" aria-hidden="true">➜</i>出柜方向</span>
-      <span><i class="sweep-key"></i>门扇活动范围（斜线）</span>
+      <span><i class="sweep-key"></i>门扇活动范围</span>
       <span><i style="background:#a855f7"></i>机器人中心禁入区</span>
+      ${view?.target ? `<span><i class="exit-key"></i>${this._legacyAvailable() && !this._usesCabinetBoundary() ? "候选停车点" : "出柜停车点"}</span>` : ""}
       ${this._legacyZoneExpanded ? '<span><i style="background:#ef4444"></i>原危险区</span>' : ''}</div>`;
   }
 
-  _doorSweepPanel() {
+  _exitChanged() {
+    const exit = this._context?.exit_clearance;
+    const vacuum = this._hass?.states?.[this._vacuumEntityId];
+    const live = vacuum?.attributes?.exit_clearance;
+    if (!exit || !vacuum) return false;
+    return !live || vacuum.state === "unavailable" || live.mode !== exit.mode || live.revision !== exit.revision ||
+      live.review_revision !== exit.review_revision || live.permitted !== exit.permitted ||
+      live.supervision !== exit.supervision || live.auto_close !== exit.auto_close ||
+      live.reason !== exit.reason || live.geometry_valid !== exit.geometry_valid ||
+      live.cabinet_configured !== exit.cabinet_configured ||
+      live.legacy_target?.x !== exit.legacy_target?.x || live.legacy_target?.y !== exit.legacy_target?.y ||
+      live.target?.x !== exit.target?.x || live.target?.y !== exit.target?.y;
+  }
+
+  _legacyAvailable() {
+    const exit = this._context?.exit_clearance;
+    return !exit || (!this._exitStale && exit.mode === "legacy" && exit.supervision === "none");
+  }
+
+  _usesCabinetBoundary() {
+    return this._legacyAvailable() && this._context?.exit_clearance?.cabinet_configured === true;
+  }
+
+  _exitPanel() {
+    const exit = this._context?.exit_clearance;
+    if (!exit || this._loadingContext) return "";
+    if (this._exitStale) return '<div class="setup-notice" role="status">出柜预览已过期，请重新加载地图并核对。</div>';
+    const legacy = this._legacyAvailable();
+    const valid = p => Number.isFinite(p?.x) && Number.isFinite(p?.y);
+    const point = p => valid(p) ? `X ${p.x} · Y ${p.y} mm` : "暂不可用";
+    const target = exit.target, old = exit.legacy_target;
+    const cabinet = this._usesCabinetBoundary();
+    const delta = valid(old) && valid(target) ? ` · 相差 ${Math.round(Math.hypot(old.x-target.x,old.y-target.y))} mm` : "";
+    const supervision = ({
+      armed: "下一次受控出柜已获单次授权，授权后 5 分钟内有效。自动关门已禁用。",
+      locked: "监督验证已锁定，请在集成选项中核实。自动关门已禁用。",
+    })[exit.supervision];
+    const reason = exit.reason ? this._doorReason(exit.reason) : "";
+    const permitted = exit.permitted === true;
+    const version = value => `<span class="exit-version" title="${this._escape(value)}">${this._escape(value || "暂无")}</span>`;
+    return `<details id="exit-clearance">
+      <summary>${this._icon("zones")}出柜停车点<small>${cabinet ? "按防撞范围计算" : legacy ? "红框模式" : "无框模式"} · ${supervision ? "监督验证" : permitted ? "已授权" : "未授权"}</small></summary>
+      ${cabinet ? `<div>出柜停车点 · ${point(old)}</div><div class="helper">沿标定方向越过防撞范围后，再前进设定的出柜距离。停车点仅供核对。</div>` : ""}
+      <div class="helper">无框标定${exit.geometry_valid === true ? "已核对" : "待核对"} · 无框运行许可${permitted ? "有效" : "未取得"}</div>
+      ${exit.mode === "sweep" ? `<div class="helper">${exit.auto_close === true ? "自动关门已单独授权，仍需实时核验。" : "自动关门未授权"}</div>` : ""}
+      ${supervision ? `<p class="setup-notice">${supervision}</p>` : ""}
+      ${reason ? `<p class="setup-notice">${this._escape(reason)}</p>` : ""}
+      ${legacy && !cabinet ? `<div>原停车点 · ${point(old)}</div>` : ""}
+      <div>${legacy ? "无框候选仅供比较" : "无框停车点"} · ${point(target)}</div>
+      <div class="helper">缓冲 ${Number.isFinite(exit.buffer_mm) ? `${exit.buffer_mm} mm` : "待核对"}${legacy ? delta : ""}</div>
+      ${legacy && !cabinet && valid(target) ? '<div class="helper">黄点来自已保存的无框候选，可能与原标定的方向和范围不同。</div>' : ""}
+      <p class="helper">预览版本 ${version(exit.revision)}<br>核对版本 ${version(exit.review_revision)}</p>
+      <a class="settings-link" href="/config/integrations" target="_blank" rel="noopener noreferrer">去集成选项核对和切换模式</a>
+      <p class="helper">打开 Roborock Plus 配置 → 车库控制，勾选「核对出库目标和模式」。请先核对现场通道和外部联动，返回后重新加载地图。</p>
+    </details>`;
+  }
+
+  _legacyTools() {
+    if (!this._legacyAvailable()) return "";
+    const zoneSnapshot = this._loadedZoneSnapshot();
+    return `<details id="legacy-zone-tools" class="legacy-zone-tools" ${this._legacyZoneExpanded ? 'open' : ''}>
+            <summary>${this._icon("tune")}高级设置<small>原危险区</small></summary>
+            <div class="helper">${!zoneSnapshot ?
+              '请选择当前机器人的地图并点击“加载地图”，底图核对后才能编辑原危险区。' :
+              this._usesCabinetBoundary() ? '红框保留给旧实体和外部自动化。出柜和关门按防撞范围判断。' :
+              '在地图上拖动可框选。红框用于出柜和关门判断，橙框是手画草稿。'}</div>
+            <div class="actions">
+              <button id="save-zone" class="btn-primary" ${!this._canEditLegacyZone() ||
+                !(this._draftRect?.width > 0 && this._draftRect?.height > 0) ? 'disabled' : ''}>保存框选</button>
+              <button id="clear-zone" class="btn-danger" ${!this._canEditLegacyZone() ? 'disabled' : ''}>清空</button>
+            </div>
+          </details>`;
+  }
+
+  _doorSweepPanel(view = this._doorMapView()) {
     const sweep = this._context?.door_sweep;
-    if (!sweep) return "";
+    if (!sweep) return `<div class="panel door-setup">${this._exitPanel()}${this._legacyTools()}</div>`;
+    const fixed = sweep.strategy === "parked_20_v1";
     const candidate = this._parkedCandidate();
     const invalidStatus = sweep.configuration_confirmed ? "配置已保存，地图坐标待核实" : "需重新核对";
     const status = ({ unconfigured: "待设置", draft: "待核对", ready: "已保存", invalid: invalidStatus })[sweep.status] || "暂不可用";
@@ -529,6 +710,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     const placementSource = ({ saved_confirmation: "上次已保存方向／偏移", legacy_configuration: "旧配置方向／偏移", manual: "本次选择的方向／偏移", initial: "首次居中建议 0 mm" })[this._placementSource] || "已保存方向／偏移";
     const missing = this._doorMissingFields(), needsSizes = missing.length > 0;
     const canPlace = !needsSizes && this._canPlaceDoor(), canReview = !needsSizes && this._canConfirmDoorSweep();
+    const previewDisabled = !canPlace || !this._alignmentChecked || this._previewing || this._confirming;
     const needsNewReference = sweep.reason === 'door_reference_review_required';
     const issue = sweep.parked_candidate_reason || (!needsNewReference && !['geometry_unconfirmed', 'parked_candidate_required'].includes(sweep.reason) ? sweep.reason : null);
     const issueText = issue && (this._doorReason(issue) === issue ? "暂时无法完成核对，请重新读取；技术详情中可查看原因。" : this._doorReason(issue));
@@ -540,16 +722,27 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     } else if (sweep.map_reference) {
       wallReferenceStatus = sweep.confirmed ? '墙格基准已随确认保存。' : '保存时将记录墙格基准。';
     }
+    const isConfirmedReady = sweep.confirmed === true && sweep.status === 'ready' && !needsSizes;
+    const showingSaved = isConfirmedReady && view && this._savedMapReady();
+    const intro = this._loadingContext ? '正在重新读取地图和防撞范围…' :
+      this._exitStale ? '地图或运行条件已变化。' :
+      !this._legacyAvailable() ? '标定已锁定。请在集成选项中结束监督验证或回到普通模式，再重新标定。' :
+      !isConfirmedReady ? '填写尺寸 → 标出方向 → 核对保存。设置过程不会让机器人或门动作。' :
+      showingSaved ? (this._context.exit_clearance ? '已保存防撞范围。请核对出柜方向和运行许可。' : '当前防撞设置已生效。请核对出柜方向和门扇活动范围。') :
+      canPlace && !sweep.geometry ? '请核对新方向和偏移，再预览防撞范围。' :
+      '当前地图无法显示已保存的范围，请核对地图实体并重新加载。';
     const recalibrationBody = `
       <section class="setup-step"><h3>② 在地图上标出柜门方向</h3>
-        ${needsSizes ? '<div class="helper">先完成第 1 步，再在右侧地图核对位置和方向。</div>' : ''}
+        ${needsSizes ? '<div class="helper">先完成第 1 步，再在地图核对位置和方向。</div>' : ''}
         <div class="step-content" ${needsSizes ? 'hidden' : ''}>
-          ${issueText ? `<div class="setup-notice" role="status">${this._escape(issueText)}</div>` : ''}
+
           <div class="helper">${this._loadingContext ? '正在读取停靠位置…' : canPlace ? '已读到停靠位置。先核对圆圈与实物是否一致，再朝柜门外点一下。' : '请让机器人停靠基站，再重新读取位置和地图。'}</div>
           <button id="select-door-direction" ${!canPlace || this._confirming ? 'disabled' : ''}>${this._selectingDoorDirection ? '取消选点' : Number.isFinite(this._placement.heading_deg) ? '重新选择出柜方向' : '选择出柜方向'}</button>
           <details id="door-offset-details"><summary>柜门不居中？调整左右位置</summary><label>面对门外，门中心向右为正、向左为负（mm）<input id="door-lateral-offset" type="number" value="${this._escape(this._placement.lateral_offset_mm)}" ${this._confirming ? 'disabled' : ''}></label><div class="helper">0 表示柜门与机器人居中；请按实物核对。</div></details>
           <label class="review-check"><input id="alignment-checked" type="checkbox" ${this._alignmentChecked ? 'checked' : ''} ${!canPlace || !Number.isFinite(this._placement.heading_deg) || this._confirming ? 'disabled' : ''}>箭头朝向柜门外，柜门左右位置也已核对。</label>
-          <button id="preview-door-sweep" ${!canPlace || !this._alignmentChecked || this._previewing || this._confirming ? 'disabled' : ''}>${this._previewing ? '正在生成预览…' : '预览防撞范围'}</button>
+          <button id="preview-door-sweep" ${previewDisabled ? 'disabled' : ''}>${this._context.exit_clearance ? '预览原防撞范围' : '预览防撞范围'}</button>
+          ${this._context.exit_clearance ? `<button id="preview-fixed-sweep" ${previewDisabled ? 'disabled' : ''}>预览无框候选</button>
+            <div class="helper">无框候选独立保存，不会替换当前设置或授予运行许可。</div>` : ''}
         </div>
       </section>
       <section class="setup-step"><h3>③ 核对并保存</h3>
@@ -558,20 +751,23 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
           <div class="helper">${model} · ${side}${hinge ? ` · ${hinge}` : ''}<br>${dimensions}<br>${values}</div>
           <div class="setup-notice">位置可能滞后。白色圆圈的中心或大小与实物不符时，不要确认。</div>
           <label class="review-check"><input id="physical-checked" type="checkbox" ${this._physicalChecked ? 'checked' : ''} ${!canReview || this._confirming ? 'disabled' : ''}>我已现场核对尺寸、余量和方向；${doorCondition}；机身可按圆形计算，白色圆圈的中心和大小与停靠机身一致。</label>
-          <button id="confirm-door-sweep" class="btn-primary" ${!canReview || !this._physicalChecked || this._confirming ? 'disabled' : ''}>保存防撞设置</button>
+          <button id="confirm-door-sweep" class="btn-primary" ${!canReview || !this._physicalChecked || this._confirming ? 'disabled' : ''}>${fixed ? '保存无框候选' : '保存防撞设置'}</button>
         </div>
-      </section>
-      <div class="actions"><button id="reload-parked-position" ${this._loadingContext || this._confirming ? 'disabled' : ''}>重新读取</button></div>`;
-    const isConfirmedReady = sweep.confirmed === true && !needsSizes;
-    return `<div class="panel door-setup"><strong>柜门防撞设置 · ${status}</strong>
-      <div class="helper">${isConfirmedReady ? '当前防撞设置已生效，地图已叠加显示保存的防撞范围，无需重新标定。' : '填写尺寸 → 标出方向 → 核对保存。设置过程不会让机器人或门动作。'}</div>
+      </section>`;
+    const reload = `<div class="actions"><button id="reload-parked-position" ${this._loadingContext || this._confirming ? 'disabled' : ''}>重新读取</button></div>`;
+    const showWarning = issueText || needsNewReference;
+    return `<div class="panel door-setup">
+      <div class="section-head"><strong>柜门防撞设置</strong><span class="state ${showingSaved ? 'ready' : ''}">${showingSaved ? '✓ ' : ''}${status}</span></div>
+      <div class="helper intro">${intro}</div>
       ${needsNewReference ? `<div class="setup-notice" role="status">${this._doorReason(sweep.reason)}</div>` : ''}
+      ${issueText ? `<div class="setup-notice" role="status">${this._escape(issueText)}</div>` : ''}
+      ${showWarning ? reload : ''}
       <details id="door-size-details" class="setup-step" ${needsSizes ? 'open' : ''}>
-        <summary>① 填写门和机器人尺寸${needsSizes ? '' : ' · 已填写'}</summary>
+        <summary>${this._icon("size")}${isConfirmedReady ? '门和机器人尺寸' : '① 填写门和机器人尺寸'}${needsSizes ? '' : '<small>已填写</small>'}</summary>
         ${needsSizes ? `<div class="setup-notice"><strong>先补齐安装尺寸</strong><p>请填写或修正：${missing.join('、')}。</p></div>` : ''}
         <div class="helper">${model} · ${side}${hinge ? ` · ${hinge}` : ''}<br>${dimensions}<br>${values}</div>
         <a class="settings-link" href="/config/integrations" target="_blank" rel="noopener noreferrer">${needsSizes ? '去填写尺寸' : '修改尺寸'}</a>
-        <div class="helper">打开 Roborock Plus 的配置 → 车库控制。设置后回来点击「重新读取」。</div>
+        <div class="helper">打开 Roborock Plus 的配置 → 车库控制。设置后返回，点击顶部刷新按钮重新加载地图。</div>
         <details id="door-measurement-help" class="measurement-help"><summary>怎么选择门型、测量间隙？</summary>
           <div class="door-types"><span>↶ 单扇平开</span><span>↶ ↷ 双扇平开</span><span>↑ 上翻门</span></div>
           <div class="measurement-diagram" role="img" aria-label="俯视示意：从停靠机器人靠门侧的外缘，测到关闭柜门的内侧面">
@@ -581,10 +777,12 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
           <p class="helper">平开门开角须不超过 90°；上翻门须为固定顶铰链。机身须能按圆形计算。100 mm 是首次建议值，不是安全保证；安全余量需现场核对。</p>
         </details>
       </details>
-      ${isConfirmedReady
-        ? `<details id="door-recalibrate-details" class="setup-step"><summary>重新标定防撞位置（可选）</summary>${recalibrationBody}</details>`
-        : recalibrationBody}
-      <details id="door-technical-details" class="technical-details"><summary>技术详情</summary>
+      ${!this._legacyAvailable() ? (showWarning ? '' : reload) : isConfirmedReady
+        ? `<details id="door-recalibrate-details" class="setup-step"><summary>${this._icon("target")}重新标定位置</summary>${recalibrationBody}${showWarning ? '' : reload}</details>`
+        : recalibrationBody + (showWarning ? '' : reload)}
+      ${this._exitPanel()}
+      ${this._legacyTools()}
+      <details id="door-technical-details" class="technical-details"><summary>${this._icon("code")}技术详情</summary>
         <div class="helper" id="parked-position">${candidate ? `原始停靠坐标（mm）：X ${this._escape(candidate.x)}，Y ${this._escape(candidate.y)}` : '尚未取得有效的原始停靠位置。'}</div>
         ${wallReferenceStatus ? `<p class="helper">${wallReferenceStatus}</p>` : ''}
         <p class="helper">要求原始机器人坐标对应实际圆心；不会用基站点替代。位置有效期为 5 分钟。重新读取后须重新核对。</p>
@@ -603,6 +801,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     }
     const sweep = this._context.door_sweep;
     const candidate = this._parkedCandidate();
+    const fixed = sweep.strategy === "parked_20_v1";
     const vacuumId = this._vacuumEntityId;
     const imageId = this._imageEntityId;
     const generation = this._contextGeneration;
@@ -615,19 +814,28 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         entity_id: vacuumId, preview_revision: sweep.preview_revision,
         image_entity_id: sweep.image_entity_id, candidate_id: candidate.id,
         physical_checked: true,
+        ...(fixed ? { strategy: "parked_20_v1" } : {}),
       });
       if (request !== this._confirmationRequest || generation !== this._contextGeneration) return;
       this._physicalChecked = false;
       await this._loadContext();
       if (vacuumId === this._vacuumEntityId && imageId === this._imageEntityId && generation + 1 === this._contextGeneration) {
-        this._notice = "几何配置已确认；未操作门或机器人。";
+        this._notice = fixed ? "已单独保存无框候选，请到集成选项核对。未切换模式。" : "几何配置已确认；未操作门或机器人。";
         this._render();
       }
     } catch (err) {
       if (request !== this._confirmationRequest || generation !== this._contextGeneration) return;
       this._physicalChecked = false;
-      if (this._context?.door_sweep) this._context.door_sweep.parked_candidate = null;
-      this._error = this._doorReason(err?.message || String(err));
+      if (this._exitChanged()) {
+        this._invalidateContext();
+        this._error = this._doorReason(err?.message || String(err));
+        this._render();
+      } else if (fixed && err?.message === "position_unverifiable") {
+        this._error = "尚未取得独立的停靠地图，请等待下一帧后再次核对。";
+      } else {
+        if (this._context?.door_sweep) this._context.door_sweep.parked_candidate = null;
+        this._error = this._doorReason(err?.message || String(err));
+      }
     } finally {
       if (request === this._confirmationRequest) {
         this._confirmationRequest = null;
@@ -656,6 +864,9 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       );
       if (generation !== this._contextGeneration || vacuumId !== this._vacuumEntityId || imageId !== this._imageEntityId) return;
       this._context = this._unwrapEntityServiceResponse(result.response);
+      this._editingPlacement = false;
+      this._exitStale = this._exitChanged();
+      if (!this._legacyAvailable()) this._legacyZoneExpanded = false;
       const sweep = this._context?.door_sweep;
       const suggestion = sweep?.placement || sweep?.placement_suggestion;
       this._placement = {
@@ -682,7 +893,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         : `已加载上下文，但没有找到地图图像。请手动选择 image 实体。候选实体：${
             (this._context?.image_entity_ids || []).join(", ") || "无"
           }`;
-      this._notice = this._currentImageUrl() ? "地图已加载。" : "";
+      this._notice = "";
       this._contextImageUrl = this._currentImageUrl();
     } catch (err) {
       if (generation !== this._contextGeneration) return;
@@ -754,6 +965,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
   }
 
   _setLegacyZoneMode(open) {
+    if (!this._legacyAvailable()) open = false;
     if (open === this._legacyZoneExpanded) return;
     const previousUrl = this._currentImageUrl();
     this._legacyZoneExpanded = open;
@@ -770,7 +982,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
   }
 
   _canEditLegacyZone() {
-    return this._legacyZoneExpanded && !!this._loadedZoneSnapshot() && !this._writingZone &&
+    return this._legacyAvailable() && this._legacyZoneExpanded && !!this._loadedZoneSnapshot() && !this._writingZone &&
       !this._loadingContext && !this._confirming;
   }
 
@@ -830,6 +1042,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     const img = event.currentTarget;
     if (generation !== this._contextGeneration || img !== this.shadowRoot.getElementById("map-image")) return;
     if (img.getAttribute("src") !== this._currentImageUrl() || !img.naturalWidth || !img.naturalHeight) return;
+    this._failedImageUrl = null;
     const firstLoad = this._loadedImageUrl !== this._currentImageUrl();
     this._loadedImageUrl = this._currentImageUrl();
     const nextSize = {
@@ -844,12 +1057,18 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       this._imageNaturalSize = nextSize;
       this._render();
     }
+    // The first load creates the overview in _render. Paint that canvas immediately.
+    const canvas = this.shadowRoot.getElementById("overview-pixels");
+    if (canvas && canvas !== this._overview?.canvas) {
+      canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+      this._overview = { canvas, generation, imageUrl: this._loadedImageUrl };
+    }
   }
 
   _render() {
     // HA state pushes and image loads rebuild the DOM. Read its current state
     // synchronously so even a click whose toggle event is pending is preserved.
-    const disclosureState = ["door-size-details", "door-measurement-help", "door-recalibrate-details", "door-offset-details", "door-technical-details"]
+    const disclosureState = ["door-size-details", "door-measurement-help", "door-recalibrate-details", "door-offset-details", "door-technical-details", "exit-clearance"]
       .map((id) => [id, this.shadowRoot.getElementById(id)?.open])
       .filter(([, open]) => typeof open === "boolean");
     const previousLegacyTools = this.shadowRoot.getElementById("legacy-zone-tools");
@@ -863,7 +1082,10 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     const currentPos = this._context?.image_entity_id === this._imageEntityId && !this._parkedCandidate() && this._context?.current_position
       ? this._mapToImage(this._context.current_position)
       : null;
+    const failed = imageUrl && this._failedImageUrl === imageUrl;
     const statusChips = [
+      failed ? '<span role="alert" class="chip chip-danger">地图加载失败，请重新加载。</span>' : "",
+      this._loadingContext ? '<span role="status" class="chip">正在读取地图…</span>' : "",
       this._notice
         ? `<span class="chip chip-success">${this._escape(this._notice)}</span>`
         : "",
@@ -881,11 +1103,11 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       .join("");
 
     const doorMap = this._doorMapView();
-    let mapHint = "底图颜色区分房间。";
+    let mapHint = "";
     if (this._selectingDoorDirection) {
       mapHint = "从白圈中心沿垂直于关闭柜门的方向，点击柜门外的一点。这里只标出方向。";
     } else if (this._context?.door_sweep?.geometry?.footprint_polygons?.length) {
-      mapHint = "核对基站旁的青色箭头和斜线范围。";
+      if (!this._savedMapReady()) mapHint = "请核对青色出柜箭头和门扇斜线范围。";
     } else if (this._placementSource === 'manual' && Number.isFinite(this._placement.heading_deg)) {
       mapHint = "方向已标出。核对青色箭头后，再预览防撞范围。";
     }
@@ -894,232 +1116,185 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       <style>
         :host {
           display: block;
-          container-type: inline-size;
-          padding: 12px;
-          color: #e7edf6;
+          container: zones / inline-size;
+          min-height: 100%;
+          color-scheme: dark;
+          color: #eef3f9;
+          background: #101319;
+          font: 15px/1.5 var(--primary-font-family, "Segoe UI", "Microsoft YaHei", sans-serif);
+          --surface: #1a1f27;
+          --line: #303843;
+          --muted: #a6b3c3;
+          --accent: #90d5ff;
         }
-        .wrap {
-          display: grid;
-          gap: 12px;
-        }
-        .workspace {
-          display: grid;
-          grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
-          gap: 12px;
-          align-items: start;
-        }
-        .configuration, .panel, .field {
-          min-width: 0;
-        }
+        *, *::before, *::after { box-sizing: border-box; }
         [hidden] { display: none !important; }
-        .door-setup { gap: 16px; }
-        .setup-step { border-top: 1px solid rgba(148, 163, 184, 0.2); padding-top: 14px; }
-        .setup-step h3, .setup-step summary { font-size: 15px; margin: 0 0 10px; font-weight: 600; }
-        summary { cursor: pointer; }
-        .step-content { display: grid; gap: 12px; }
-        .setup-notice { padding: 10px 12px; border-left: 3px solid #f59e0b; background: rgba(245, 158, 11, 0.08); font-size: 13px; line-height: 1.5; }
+        :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        .wrap { --pad: clamp(16px, 2cqw, 30px); --ratio: ${this._canvasWidth() / this._canvasHeight()}; }
+        .icon { width: 19px; height: 19px; flex: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+        button, input, select, .settings-link {
+          border: 1px solid #394454;
+          border-radius: 9px;
+          background: #202731;
+          color: inherit;
+          font: inherit;
+          font-size: 14px;
+          min-width: 0;
+          min-height: 40px;
+          padding: 7px 13px;
+        }
+        button, .settings-link, .brand, summary, .section-head, .actions, .status-row, .map-controls, .map-legend, .map-legend span {
+          display: flex; align-items: center; gap: 9px;
+        }
+        button, .settings-link { cursor: pointer; justify-content: center; text-decoration: none; font-weight: 500; }
+        button:hover:not(:disabled), .settings-link:hover, select:hover { background-color: #2a3846; border-color: #50627a; }
+        button:disabled { cursor: default; opacity: .48; }
+        .btn-primary, .settings-link, #load-context { background: #223a4d; color: #a4ddff; border-color: #355771; }
+        .btn-danger { color: #ffabb3; }
+        .topbar { background: #161a21; border-bottom: 1px solid var(--line); padding: 18px var(--pad); }
+        .toolbar {
+          display: grid; align-items: center; gap: 12px;
+          grid-template-columns: minmax(max-content,1fr) minmax(0,230px) minmax(0,324px) auto;
+        }
+        .brand { font-size: 21px; letter-spacing: -.45px; font-weight: 600; gap: 12px; white-space: nowrap; }
+        .brand .icon { width: 31px; height: 31px; color: #74ccff; }
+        .field { min-width: 0; position: relative; }
+        .field .icon { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
+        select { width: 100%; padding-left: 39px; cursor: pointer; text-overflow: ellipsis; }
+        .actions, .status-row { flex-wrap: wrap; margin: 12px 0; }
+        .status-row { margin-bottom: 0; }
+        .chip { padding: 4px 10px; border-radius: 7px; background: #232d39; font-size: 13px; color: #c6d9ea; overflow-wrap: anywhere; }
+        .chip-success { color: #84e9bf; background: #18362f; }
+        .chip-danger { color: #ffb7c1; background: #462731; }
+        .workspace {
+          display: grid; grid-template-columns: clamp(310px, 25cqw, 370px) minmax(0, 1fr);
+          margin: auto; max-width: 1780px; padding: var(--pad); gap: 20px; align-items: start;
+        }
+        .configuration { min-width: 0; display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); }
+        .panel, .editor-card, #zone-overview {
+          border-radius: 16px; border: 1px solid var(--line); background: var(--surface); min-width: 0;
+        }
+        .panel { padding: 20px 21px 6px; overflow-wrap: anywhere; }
+        .section-head { font-size: 18px; justify-content: space-between; flex-wrap: wrap; }
+        .section-head strong { font-weight: 600; }
+        .state { color: #ffd394; background: #423422; font-size: 13px; padding: 3px 10px; border-radius: 15px; }
+        .state.ready { color: #64e0b0; background: #18362f; }
+        .helper { font-size: 14px; line-height: 1.7; color: var(--muted); }
+        .intro { margin: 12px 0 18px; }
+        .door-setup > details, section.setup-step { border-top: 1px solid var(--line); }
+        summary { color: #e4ebf4; font-size: 15px; font-weight: 500; cursor: pointer; min-height: 62px; list-style: none; gap: 12px; }
+        summary::-webkit-details-marker { display: none; }
+        summary:hover, details[open] > summary { color: var(--accent); }
+        summary::after { content: ""; flex: none; width: 8px; height: 8px; margin: 0 4px 0 auto; border-right: 1.5px solid #9daec1; border-bottom: 1.5px solid #9daec1; transform: rotate(-45deg); }
+        details[open] > summary::after { transform: rotate(45deg); }
+        summary .icon, summary small { color: var(--muted); }
+        #door-size-details small { margin-left: auto; }
+        #door-size-details > summary:has(small)::after { margin-left: 0; }
+        #door-recalibrate-details .setup-step { border-top: 0; }
+        section.setup-step { padding: 14px 0; }
+        .setup-step h3 { font-size: 15px; margin: 0 0 12px; }
+        .step-content { display: grid; gap: 12px; font-size: 14px; }
+        .step-content summary, .measurement-help summary { min-height: 42px; font-size: 14px; }
+        .step-content input[type="number"] { width: 100%; margin: 8px 0; }
+        .setup-notice { padding: 10px 12px; border-left: 3px solid #f59e0b; background: #f59e0b12; font-size: 13px; line-height: 1.65; margin-bottom: 12px; }
         .setup-notice p { margin: 5px 0 0; }
-        .settings-link { display: inline-block; padding: 10px 14px; margin: 12px 0; border-radius: 10px; background: #2563eb; color: #fff; text-decoration: none; font-weight: 600; }
-        .measurement-help { margin-top: 12px; }
+        .settings-link { margin: 12px 0; }
         .door-types { display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0; font-size: 13px; }
-        .measurement-diagram { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 14px 4px; background: rgba(15, 23, 42, 0.4); font-size: 12px; }
+        .measurement-diagram { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 14px 4px; background: #10161e; font-size: 12px; }
         .measure-robot { border: 2px solid #fff; border-radius: 50%; width: 52px; height: 52px; display: grid; place-items: center; flex-shrink: 0; }
         .measure-gap { color: #22d3ee; }
         .measure-door { border-left: 4px solid #f59e0b; padding: 20px 0 20px 8px; }
-        .review-check { display: flex; align-items: start; gap: 8px; font-size: 14px; line-height: 1.5; }
-        .review-check input { height: 18px; width: 18px; padding: 0; margin: 2px 0 0; flex-shrink: 0; }
-        .technical-details { font-size: 13px; color: #93a0ad; }
-        .technical-details[open] summary { margin-bottom: 10px; }
-        .map-legend { display: flex; flex-wrap: wrap; align-self: stretch; gap: 8px 14px; color: #cdd6e1; font-size: 12px; margin-bottom: 10px; }
-        .map-legend span { display: inline-flex; align-items: center; gap: 5px; }
-        .map-legend i { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
-        .map-legend .direction-key { color: #22d3ee; width: auto; height: auto; font-style: normal; }
-        .map-legend .sweep-key { border: 1px solid #ff55b9; background: repeating-linear-gradient(135deg, #4a1338 0 3px, #ffd5ef 3px 5px); }
-        .map-controls { display: flex; align-self: stretch; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
-        .map-controls[data-selecting] .helper { color: #a5f3fc; }
-        .legacy-zone-tools > .helper { margin: 8px 0; }
-        [data-layer="door-footprint"] { stroke-width: 3px; vector-effect: non-scaling-stroke; }
-        [data-layer="placement-arrow"] { filter: drop-shadow(0 0 1px #111827); }
-        .panel {
-          display: grid;
-          gap: 10px;
-          padding: 12px;
-          border: 1px solid rgba(148, 163, 184, 0.18);
-          border-radius: 14px;
-          background:
-            linear-gradient(180deg, rgba(39, 47, 58, 0.92), rgba(27, 33, 42, 0.96));
-          box-shadow: 0 12px 30px rgba(0, 0, 0, 0.14);
-        }
-        .toolbar {
-          display: grid;
-          grid-template-columns: minmax(260px, 380px) minmax(260px, 380px) auto;
-          gap: 10px 12px;
-          align-items: end;
-        }
-        .field {
-          display: grid;
-          gap: 6px;
-        }
-        .field label {
-          font-size: 12px;
-          line-height: 1;
-          color: #9aa6b2;
-          letter-spacing: 0.02em;
-          text-transform: uppercase;
-        }
-        select, input {
-          height: 38px;
-          padding: 0 12px;
-          color: #eef3f8;
-          background: rgba(17, 24, 32, 0.72);
-          border: 1px solid rgba(148, 163, 184, 0.22);
-          border-radius: 10px;
-          outline: none;
-          box-sizing: border-box;
-        }
-        select {
-          appearance: none;
-          -webkit-appearance: none;
-          -moz-appearance: none;
-          padding-right: 42px;
-          background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5L6 6.5L11 1.5' fill='none' stroke='%23b6c2cf' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-          background-repeat: no-repeat;
-          background-position: right 14px center;
-          background-size: 12px 8px;
-        }
-        select:focus, input:focus {
-          border-color: rgba(96, 165, 250, 0.8);
-          box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.16);
-        }
-        .actions {
-          display: flex;
-          gap: 8px;
-          flex-wrap: wrap;
-          align-items: stretch;
-        }
-        button {
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          height: 38px;
-          padding: 0 14px;
-          border: 1px solid rgba(148, 163, 184, 0.22);
-          border-radius: 10px;
-          background: rgba(17, 24, 32, 0.74);
-          color: #eef3f8;
-          font-weight: 600;
-          line-height: 1;
-          box-sizing: border-box;
-          white-space: nowrap;
-          cursor: pointer;
-        }
-        button:hover {
-          border-color: rgba(148, 163, 184, 0.35);
-          background: rgba(30, 41, 59, 0.9);
-        }
-        .btn-primary {
-          background: linear-gradient(180deg, #2b7fff, #1764d8);
-          border-color: rgba(96, 165, 250, 0.7);
-        }
-        .btn-primary:hover {
-          background: linear-gradient(180deg, #3a8cff, #1f6fe8);
-        }
-        .btn-danger {
-          color: #fca5a5;
-        }
-        .helper {
-          color: #93a0ad;
-          font-size: 13px;
-          line-height: 1.4;
-        }
-        .status-row {
-          display: flex;
-          gap: 8px;
-          flex-wrap: wrap;
-        }
-        .chip {
-          display: inline-flex;
-          align-items: center;
-          min-height: 28px;
-          padding: 0 10px;
-          border-radius: 999px;
-          border: 1px solid rgba(148, 163, 184, 0.18);
-          background: rgba(17, 24, 32, 0.62);
-          color: #cdd6e1;
-          font-size: 13px;
-          line-height: 1;
-          white-space: nowrap;
-        }
-        .chip-success {
-          color: #7ee787;
-          border-color: rgba(34, 197, 94, 0.28);
-          background: rgba(20, 83, 45, 0.22);
-        }
-        .chip-danger {
-          color: #fda4af;
-          border-color: rgba(244, 63, 94, 0.26);
-          background: rgba(127, 29, 29, 0.26);
-          white-space: normal;
-        }
-        .chip-info {
-          color: #9ed0ff;
-          border-color: rgba(59, 130, 246, 0.26);
-          background: rgba(30, 64, 175, 0.18);
-          white-space: normal;
-        }
-        .editor-card {
-          position: sticky;
-          top: 12px;
-          display: flex;
-          flex-direction: column;
-          align-items: center;
-          justify-content: center;
-          min-width: 0;
-          padding: 10px;
-          border: 1px solid rgba(148, 163, 184, 0.18);
-          border-radius: 14px;
-          background: rgba(15, 23, 42, 0.42);
-        }
-        .editor {
-          position: relative;
-          display: inline-block;
-          width: min(100%, calc((100dvh - 160px) * ${this._canvasWidth() / this._canvasHeight()}));
-          overflow: hidden;
-          border-radius: 10px;
-          border: 1px solid rgba(148, 163, 184, 0.12);
-          background: #1f2630;
-        }
+        .review-check { display: flex; align-items: start; gap: 8px; font-size: 14px; line-height: 1.6; }
+        .review-check input { min-height: 0; height: 18px; width: 18px; padding: 0; margin: 2px 0 0; flex-shrink: 0; accent-color: var(--accent); }
+        #zone-overview { padding: 0; overflow: hidden; display: block; background: #202630; }
+        #zone-overview:hover { border-color: #57728e; }
+        #zone-overview .section-head { font-size: 16px; padding: 15px 20px; background: var(--surface); border-bottom: 1px solid var(--line); }
+        #zone-overview .section-head span { font-size: 13px; color: var(--accent); }
+        .overview-image { display: block; position: relative; width: min(94%, calc(clamp(150px, 100dvh - 622px, 320px) * var(--ratio))); margin: 10px auto; }
+        .overview-image canvas { display: block; width: 100%; }
+        .overview-box { position: absolute; border: 2px solid #69e8ff; border-radius: 5px; background: #15558030; box-shadow: 0 0 0 2px #122731; }
+        .editor-card { position: sticky; top: 12px; overflow: hidden; }
+        .map-title { padding: 15px 21px; }
+        .map-controls { gap: 3px; padding: 4px; border-radius: 10px; background: #10151c; }
+        .map-controls button { min-height: 34px; border: 1px solid transparent; border-radius: 7px; padding: 6px 14px; color: var(--muted); background: transparent; }
+        .map-controls [aria-pressed="true"] { color: #a4dfff; background: #253e54; border-color: #345773; opacity: 1; }
+        #door-map-hint { padding: 0 20px 12px; color: #a5e6fa; }
+        .map-stage { display: grid; place-items: center; border-block: 1px solid var(--line); background: #202630; }
+        .editor { position: relative; width: min(100%, calc(max(300px, 100dvh - 290px) * var(--ratio))); overflow: hidden; container-type: inline-size; }
         .map-content { position: relative; transform-origin: top left; }
-        img {
-          display: block;
-          width: 100%;
-          max-width: 100%;
-          height: auto;
+        #map-image { display: block; width: 100%; height: auto; }
+        #editor-svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+        .editor[data-map-editing] #editor-svg { cursor: crosshair; touch-action: none; }
+        /* vector-effect accounts for the SVG viewBox, but not the outer CSS zoom. */
+        #editor-svg :is(polygon, line, circle, rect) {
+          vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke-width: calc(2px / var(--zoom));
         }
-        svg {
-          position: absolute;
-          inset: 0;
-          width: 100%;
-          height: 100%;
-        }
-        .editor[data-map-editing] svg { cursor: crosshair; touch-action: none; }
-        @container (max-width: 1100px) {
-          .toolbar {
-            grid-template-columns: 1fr;
+        #editor-svg :is([data-layer="door-footprint"], line) { stroke-width: calc(3px / var(--zoom)); }
+        [data-layer="parked-clearance"] { stroke-dasharray: calc(6px / var(--zoom)) calc(5px / var(--zoom)); stroke: #c0d0e2; }
+        [data-layer="placement-arrow"], [data-layer="door-direction"] { filter: drop-shadow(0 0 1px #111827); }
+        .guide { display: none; pointer-events: none; position: absolute; transform: translateY(-50%); align-items: center; font-size: 13px; white-space: nowrap; }
+        .guide span { padding: 4px 7px; background: #10151deb; border-radius: 6px; }
+        .guide::after { content: ""; height: 1.5px; flex: 1; background: currentColor; box-shadow: 0 1px 2px #17202d; }
+        .guide.right { flex-direction: row-reverse; }
+        .map-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px clamp(15px, 2cqw, 32px); color: #c6d0dd; font-size: 14px; padding: 19px 12px; }
+        .map-legend span { gap: 7px; }
+        .map-legend i { width: 14px; height: 14px; border-radius: 3px; flex: none; }
+        .map-legend .robot-key, .map-legend .margin-key { border-radius: 50%; border: 2px solid white; }
+        .map-legend .margin-key { border: 1.5px dashed #bdd0df; background: #94a3b824; }
+        .map-legend .exit-key { border-radius: 50%; background: #ffd76d; border: 1px solid #392708; }
+        #exit-clearance { font-size: 14px; font-variant-numeric: tabular-nums; }
+        .exit-version { display: inline-block; vertical-align: bottom; max-width: 18ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+        .map-legend .direction-key { color: #22d3ee; width: auto; height: auto; font-size: 17px; font-style: normal; }
+        .map-legend .sweep-key { border: 1px solid #ff78bd; background: repeating-linear-gradient(135deg, #68294e 0 3px, #ffaad9 3px 5px); }
+        .editor-card > .helper:only-child { padding: 24px; }
+        @container (min-width: 540px) { .guide { display: flex; } }
+        @container zones (width > 900px) {
+          /* Let a tall, expanded form scroll past the sticky map. */
+          .workspace:has(#zone-overview):not(:has(.door-setup > details[open])) {
+            align-items: stretch;
+            .configuration { grid-template-rows: auto 1fr; }
+            #zone-overview { display: flex; flex-direction: column; align-items: stretch; justify-content: start; padding-bottom: 10px; }
+            .overview-image { margin-block: auto; }
+            .editor-card { display: flex; flex-direction: column; }
+            .map-stage { flex: 1 0 auto; }
           }
         }
-        @container (max-width: 900px) {
-          .workspace { grid-template-columns: minmax(0, 1fr); }
-          .editor-card { position: static; }
-          .editor { width: 100%; }
+        @container zones (max-width: 900px) {
+          .brand { grid-column: 1/-1; }
+          .toolbar { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto; gap: 9px; }
+          .workspace { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+          .editor-card { position: static; grid-row: 1; }
+          #zone-overview, .guide { display: none; }
+          .editor { width: min(100%, calc(56dvh * var(--ratio))); }
+          summary { min-height: 52px; }
+        }
+        @container zones (max-width: 640px) {
+          .wrap { --pad: 12px; }
+          .topbar { padding: 13px var(--pad); }
+          .brand { font-size: 18px; gap: 9px; }
+          .brand .icon { width: 25px; height: 25px; }
+          .toolbar { grid-template-columns: minmax(0, 1fr) 43px; }
+          #load-context { grid-area: 2 / 2 / 4 / 3; height: 100%; padding: 0; }
+          #load-context span, .map-controls .icon { display: none; }
+          .panel, .editor-card { border-radius: 13px; }
+          .panel { padding: 14px 15px 4px; }
+          .map-title { padding: 10px 12px; }
+          .section-head { font-size: 16px; }
+          .map-controls button { font-size: 12px; padding: 5px 8px; }
+          .map-legend { padding: 12px 8px; gap: 8px 15px; font-size: 12px; }
+          .map-legend i { width: 12px; height: 12px; }
+          .helper, select { font-size: 13px; }
+          select { min-height: 35px; }
+          .intro { margin: 8px 0 12px; }
         }
       </style>
       <div class="wrap">
-        <div class="panel">
+        <div class="topbar">
           <div class="toolbar">
+            <strong class="brand">${this._icon("zones")}Roborock Plus Zones</strong>
             <div class="field">
-              <label>Vacuum</label>
-              <select id="vacuum-select">
+              ${this._icon("robot")}
+              <select id="vacuum-select" aria-label="机器人">
               <option value="">请选择</option>
               ${this._vacuumEntities
                 .map(
@@ -1132,8 +1307,8 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
               </select>
             </div>
             <div class="field">
-              <label>Image</label>
-              <select id="image-select">
+              ${this._icon("map")}
+              <select id="image-select" aria-label="地图实体">
               <option value="">请选择</option>
               ${this._sortedImageEntitiesForVacuum(this._vacuumEntityId)
                 .map(
@@ -1145,36 +1320,28 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
                 .join("")}
               </select>
             </div>
-            <div class="actions">
-              <button id="load-context">加载地图</button>
-            </div>
+            <button id="load-context" aria-label="加载地图" title="加载地图">${this._icon("reload")}<span>${imageUrl ? '重新加载' : '加载地图'}</span></button>
           </div>
-          <details id="legacy-zone-tools" class="legacy-zone-tools" ${this._legacyZoneExpanded ? 'open' : ''}>
-            <summary>高级设置 · 原危险区</summary>
-            <div class="helper">${!zoneSnapshot ?
-              '请选择当前机器人的地图并点击“加载地图”，底图核对后才能编辑原危险区。' :
-              '在地图上拖动可框选。红框用于出柜和关门判断，橙框是手画草稿。'}</div>
-            <div class="actions">
-              <button id="save-zone" class="btn-primary" ${!this._canEditLegacyZone() ||
-                !(this._draftRect?.width > 0 && this._draftRect?.height > 0) ? 'disabled' : ''}>保存框选</button>
-              <button id="clear-zone" class="btn-danger" ${!this._canEditLegacyZone() ? 'disabled' : ''}>清空</button>
-            </div>
-          </details>
           ${statusChips ? `<div class="status-row">${statusChips}</div>` : ""}
         </div>
         <div class="workspace">
-        <div class="configuration">${this._doorSweepPanel()}</div>
+        <div class="configuration">${this._doorSweepPanel(doorMap)}${this._mapOverview(doorMap)}</div>
         ${
           imageUrl
             ? `<div class="editor-card">
-                ${this._doorLegend()}
-                ${doorMap ? `<div class="map-controls" id="door-map-controls" ${this._selectingDoorDirection ? 'data-selecting' : ''}>
-                  <div id="door-map-hint" class="helper" role="status">${mapHint}</div>
-                  <button id="toggle-door-map-focus">${this._focusDoorMap ? '查看全屋' : '放大基站附近'}</button>
-                </div>` : ""}
+                <div class="section-head map-title">
+                  <strong>${this._legacyZoneExpanded ? "原危险区" : "防撞范围"}</strong>
+                  ${doorMap ? `<div class="map-controls" id="door-map-controls" role="group" aria-label="地图视图" data-view="${doorMap.near ? 'near' : 'whole'}">
+                    ${[true, false].map(near => `<button aria-pressed="${near === doorMap.near}" ${near === doorMap.near ? 'disabled' : 'id="toggle-door-map-focus"'}>
+                      ${this._icon(near ? 'target' : 'map')}${near ? '基站附近' : '全屋地图'}
+                    </button>`).join("")}
+                  </div>` : ""}
+                </div>
+                ${doorMap && mapHint ? `<div id="door-map-hint" class="helper" role="status">${mapHint}</div>` : ""}
+                <div class="map-stage">
                 <div class="editor" ${this._selectingDoorDirection || this._canEditLegacyZone() ? 'data-map-editing' : ''}>
-                  <div class="map-content" style="transform: ${doorMap?.transform || 'none'}">
-                  <img id="map-image" src="${imageUrl}">
+                  <div class="map-content" style="--zoom: ${doorMap?.zoom || 1}; transform: ${doorMap?.transform || 'none'}">
+                  <img id="map-image" alt="机器人地图" draggable="false" src="${this._escape(imageUrl)}">
                   <svg id="editor-svg" viewBox="0 0 ${this._canvasWidth()} ${this._canvasHeight()}">
                   ${
                     savedRect
@@ -1186,7 +1353,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
                         ], "saved-zone", "#ef4444", 0.16, "#ef4444", zoneSnapshot)
                       : ""
                   }
-                  ${this._doorSweepSvg()}
+                  ${this._doorSweepSvg(doorMap)}
                   ${
                     this._legacyZoneExpanded && zoneSnapshot && this._draftRect
                       ? `<rect x="${this._draftRect.x}" y="${this._draftRect.y}" width="${this._draftRect.width}" height="${this._draftRect.height}" fill="rgba(255,165,0,0.15)" stroke="#ff9900" stroke-width="2"></rect>`
@@ -1194,18 +1361,31 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
                   }
                   ${
                     currentPos
-                      ? `<circle cx="${currentPos.x}" cy="${currentPos.y}" r="8" fill="#ffffff" stroke="#111111" stroke-width="2"></circle>`
+                      ? `<circle cx="${currentPos.x}" cy="${currentPos.y}" r="${8 / (doorMap?.zoom || 1)}" fill="#ffffff" stroke="#111111" stroke-width="2"></circle>`
                       : ""
                   }
                   </svg>
                   </div>
+                  ${this._mapGuides(doorMap)}
                 </div>
+                </div>
+                ${this._doorLegend(doorMap)}
               </div>`
-            : `<div class="editor-card"><div class="helper">请选择 vacuum 和 image 实体后再加载地图。</div></div>`
+            : `<div class="editor-card"><div class="helper">${this._loadingContext ? "正在读取地图…" : "请选择机器人和地图实体，再加载地图。"}</div></div>`
         }
         </div>
       </div>
     `;
+
+    // Keep painted pixels across HA pushes instead of waiting for another img load.
+    const slot = this.shadowRoot.getElementById("overview-pixels");
+    const cached = this._overview;
+    if (slot && cached && cached.generation === this._contextGeneration &&
+        cached.imageUrl === imageUrl && cached.canvas.width === slot.width && cached.canvas.height === slot.height) {
+      slot.replaceWith(cached.canvas);
+    } else {
+      this._overview = null;
+    }
 
     for (const [id, open] of disclosureState) {
       const details = this.shadowRoot.getElementById(id);
@@ -1277,10 +1457,12 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         this.shadowRoot.getElementById("door-map-controls")?.scrollIntoView({ block: "nearest" });
       }
     });
-    this.shadowRoot.getElementById("toggle-door-map-focus")?.addEventListener("click", () => {
-      this._focusDoorMap = !this._focusDoorMap;
+    const switchView = () => {
+      this._focusDoorMap = !doorMap.near;
       this._render();
-    });
+    };
+    this.shadowRoot.getElementById("toggle-door-map-focus")?.addEventListener("click", switchView);
+    this.shadowRoot.getElementById("zone-overview")?.addEventListener("click", switchView);
     this.shadowRoot.getElementById("door-lateral-offset")?.addEventListener("change", (ev) => {
       if (this._confirming) return;
       this._invalidateDoorDraft();
@@ -1296,6 +1478,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       this._render();
     });
     this.shadowRoot.getElementById("preview-door-sweep")?.addEventListener("click", () => this._previewDoorSweep());
+    this.shadowRoot.getElementById("preview-fixed-sweep")?.addEventListener("click", () => this._previewDoorSweep(true));
     this.shadowRoot.getElementById("physical-checked")?.addEventListener("change", (ev) => {
       this._physicalChecked = this._canConfirmDoorSweep() && ev.target.checked;
       this._render();
@@ -1312,12 +1495,10 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         this._draftRect = null;
         this._dragStart = null;
         this._physicalChecked = false;
-        for (const id of ["save-zone", "clear-zone"]) {
-          const edit = this.shadowRoot.getElementById(id);
-          if (edit) edit.disabled = true;
+        if (this._failedImageUrl !== imageUrl) {
+          this._failedImageUrl = imageUrl;
+          this._render();
         }
-        const button = this.shadowRoot.getElementById("confirm-door-sweep");
-        if (button) button.disabled = true;
       });
     }
     const svg = this.shadowRoot.getElementById("editor-svg");
@@ -1327,7 +1508,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       svg.addEventListener("pointerup", (ev) => this._onPointerUp(ev));
       svg.addEventListener("pointerleave", (ev) => this._onPointerUp(ev));
     }
-    if (activeId === "physical-checked") {
+    if (["physical-checked", "toggle-door-map-focus", "zone-overview", "load-context"].includes(activeId)) {
       this.shadowRoot.getElementById(activeId)?.focus({ preventScroll: true });
     }
   }

@@ -21,6 +21,14 @@ def defaults(page):
     return {marker.key: marker.default for marker in page["data_schema"]}
 
 
+def test_calibrated_exit_uses_the_reviewed_heading_and_expanded_edge():
+    handler, page = timing_page(door_type="swing_single", geometry_schema=2,
+                                controlled_exit_enabled=True, controlled_exit_distance_mm=100)
+    assert "controlled_exit_direction" not in defaults(page)
+    assert defaults(page)["controlled_exit_distance_mm"] == 100
+    assert "防撞范围" in handler._exit_distance_placeholder()
+
+
 def test_new_mixed_source_form_suggests_only_auxiliary_parameters():
     handler, page = timing_page()
     values = defaults(page)

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from propcache.api import cached_property
 from roborock import B01Props, RoborockStateCode
@@ -58,6 +59,10 @@ from .models import DeviceState, get_device_info
 from .server_url import is_official_cloud_url
 from .v1_diagnostics import install_v1_raw_message_diagnostics
 from .v1_map_position import (
+    DockPositionConflict,
+    GaragePositionSample,
+    assess_garage_frame,
+    get_map_position_max_age,
     is_v1_map_position_fresh,
     resolve_map_position_intervals,
     should_refresh_v1_map_position,
@@ -168,6 +173,17 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
     _discovery_epoch = 0
     _active_discoveries = 0
     _map_selection: _MapSelection | None = None
+    _position_epoch = 0
+    _position_context: tuple | None = None
+    _position_sample: GaragePositionSample | None = None
+    _position_raw: bytes | None = None
+    _position_requested_at: datetime | None = None
+    _position_result = "none"
+    _close_map_timer: asyncio.TimerHandle | None = None
+    _dock_top_up: dict[str, Any] | None = None
+    _dock_reference: tuple[GaragePositionSample, bytes] | None = None
+    _dock_conflict: tuple[DockPositionConflict, bytes] | None = None
+    _exit_map_due = False
 
     def __init__(
         self,
@@ -242,6 +258,20 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         if state is None:
             state = str(getattr(status.state, 'name', status.state))
         map_flag = getattr(status, 'current_map', None)
+        context = (state, map_flag, getattr(status, "in_cleaning", None),
+                   getattr(status, "in_returning", None))
+        previous = getattr(self, "_position_context", None)
+        if context != previous:
+            charging = ("charging", "charging_complete")
+            if (previous is None or previous[0] not in charging or state not in charging
+                    or previous[1:] != context[1:]):
+                self._dock_reference = None
+                self._dock_conflict = None
+            self._position_context = context
+            self._position_epoch = getattr(self, "_position_epoch", 0) + 1
+            if getattr(self, "_position_sample", None) is not None:
+                self._log_close_map_loss("context_changed")
+            self._position_sample = self._position_raw = None
         if (runtime := getattr(self, 'garage_runtime', None)) is not None:
             runtime.observe_live_status(state, map_flag, from_push=from_push)
         if (candidates := getattr(self, 'door_sweep_candidates', None)) is not None:
@@ -325,6 +355,10 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         # Discovery can temporarily load other floors without the status trait
         # observing them. Invalidate display reads spanning that interval.
         self._discovery_epoch += 1
+        self._dock_reference = None
+        self._dock_conflict = None
+        self._log_close_map_loss("discovery")
+        self._position_sample = self._position_raw = None
         self._active_discoveries += 1
         try:
             await self.properties_api.home.discover_home()
@@ -360,6 +394,8 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         """Suppress display reads until the map-load command's floor is known."""
         async with self._home_map_lock:
             self._map_selection = selection = _MapSelection(map_flag)
+            if (runtime := getattr(self, 'garage_runtime', None)) is not None:
+                runtime.observe_map_selection()
             self._change_live_map_floor(None)
             try:
                 yield
@@ -399,6 +435,10 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
 
     def _change_live_map_floor(self, map_flag: int | None) -> None:
         """Retire even in-flight display reads, including on a switch back."""
+        self._dock_reference = None
+        self._dock_conflict = None
+        self._log_close_map_loss("floor_changed")
+        self._position_sample = self._position_raw = None
         self._live_read_floor = map_flag
         self._live_published_sequence = self._live_read_sequence
         if self.live_map_frame is not None:
@@ -458,10 +498,10 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
                     learn_more_url="https://www.home-assistant.io/integrations/roborock/#the-integration-tells-me-it-cannot-reach-my-vacuum-and-is-using-the-cloud-api-and-that-this-is-not-supported-or-i-am-having-any-networking-issues",
                 )
 
-    async def _update_device_prop(self) -> None:
-        """Update device properties."""
+    async def _update_device_prop(self) -> bool:
+        """Always read status and report whether all remaining traits were refreshed."""
         await self._update_status()
-        await _refresh_traits(
+        return await _refresh_traits(
             [
                 trait
                 for trait in (
@@ -477,13 +517,62 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
                     self.properties_api.valley_electricity_timer,
                 )
                 if trait is not None
-            ]
+            ],
+            self,
         )
-        _LOGGER.debug("Updated device properties")
 
     async def async_read_garage_status(self) -> dict[str, Any]:
         """Request and publish one validated status sample for a door interlock."""
         return await self._update_status(for_garage=True)
+
+    def dock_status_read_due(self) -> Callable[[], Awaitable[None]] | None:
+        """Top up a delayed local status poll without waiting behind another read."""
+        garage = getattr(getattr(self, "garage_runtime", None), "controller", None)
+        lock = getattr(self, "_v1_status_read_lock", None)
+        if (not garage or not garage.collecting_close_position or self.is_official_cloud
+                or not self._device.is_local_connected or (lock and lock.locked())
+                or getattr(self, "_shutdown_requested", False)):
+            return None
+        start = (self.garage_status_sample or {}).get("request_started_at")
+        if start is None or dt_util.utcnow() - start >= self._local_status_poll_interval:
+            return self._top_up_dock_status
+        return None
+
+    async def _top_up_dock_status(self) -> None:
+        """A regular refresh may have won the slot since the task was queued."""
+        if self.dock_status_read_due() is not None:
+            self._dock_top_up = await self.async_read_garage_status()
+
+    def _dock_already_sampled(self) -> bool:
+        sample = self._dock_top_up
+        if sample is None or sample is not self.garage_status_sample:
+            return False
+        garage = getattr(getattr(self, "garage_runtime", None), "controller", None)
+        now = dt_util.utcnow()
+        return (garage is not None and garage.collecting_close_position
+                and sample.get("state") in ("charging", "charging_complete")
+                and self._position_identity(now) is not None
+                and now - sample["request_started_at"] < self._local_status_poll_interval)
+
+    async def async_send_garage_resume(self) -> Any:
+        """Use only the first available SDK route for this consumed permission."""
+        return await self._async_send_garage_once("app_resume")
+
+    async def async_send_garage_rc_start(self) -> Any:
+        """Return the unmodified reply to a single guarded remote-mode request."""
+        return await self._async_send_garage_once("app_rc_start")
+
+    async def _async_send_garage_once(self, command: Literal["app_resume", "app_rc_start"]) -> Any:
+        """Keep a failed request from being replayed over another transport."""
+        from roborock.devices.rpc.v1_channel import RpcChannel
+
+        # python-roborock 7.12 retries even a device refusal on the next route.
+        # A separate channel leaves the shared command and status paths intact.
+        rpc = self.properties_api.command._rpc_channel
+        if not isinstance(rpc, RpcChannel):
+            raise RoborockException(f"No single-dispatch {command.removeprefix('app_')} transport")
+        once = RpcChannel(lambda: rpc._rpc_strategies_cb()[:1], _LOGGER)
+        return await once.send_command(command)
 
     @cached_property
     def display_status(self) -> V1DisplayStatus:
@@ -494,8 +583,21 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         """Update only the status trait used by vacuum/status/running entities."""
         status = self.properties_api.status
         try:
-            request_started_at = await async_read_status(self, status, now=dt_util.utcnow, for_garage=for_garage)
-        except RoborockException as err:
+            request_started_at = await async_read_status(
+                self, status, now=dt_util.utcnow, for_garage=for_garage,
+                already_sampled=self._dock_already_sampled,
+            )
+            if request_started_at is None:
+                return self.garage_status_sample
+        except (Exception, asyncio.CancelledError) as err:
+            runtime = getattr(self, "garage_runtime", None)
+            if (failed := getattr(runtime, "observe_status_failure", None)) is not None:
+                failed()
+            if not isinstance(err, RoborockException):
+                raise
+            garage = getattr(runtime, "controller", None)
+            if getattr(garage, "collecting_close_position", False) is True:
+                _LOGGER.warning("Garage close status RPC failed (%s)", type(err).__name__)
             raise UpdateFailed(translation_domain=DOMAIN, translation_key="update_data_fail") from err
         self.garage_status_sample = {
             "request_started_at": request_started_at,
@@ -504,7 +606,7 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
             "in_cleaning": status.in_cleaning,
             "in_returning": status.in_returning,
         }
-        if for_garage:
+        if for_garage or getattr(status, "current_map", None) is not None:
             self.garage_status_sample["map_flag"] = status.current_map
         if (runtime := getattr(self, 'garage_runtime', None)) is not None:
             runtime.observe_status()
@@ -515,6 +617,35 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         _LOGGER.debug("Updated device status")
         return self.garage_status_sample
 
+    def _observing_departure(self) -> bool:
+        """Protect the entire clearance window, including its first missing frame."""
+        garage = getattr(getattr(self, "garage_runtime", None), "controller", None)
+        if getattr(garage, "task_in_progress", False) is not True or self.is_official_cloud:
+            return False
+        from .garage_door import ACTIVE_CLEANING_STATES
+
+        status = self.properties_api.status
+        return (
+            getattr(status.state, "name", status.state) in ACTIVE_CLEANING_STATES
+            and status.in_returning == 0
+            and not garage.held_at_door
+            and (not garage.return_in_progress or garage.return_completed)
+            and garage.binding.get("task_door_mode") == "after_exit"
+            and garage.automatic_close() and garage.open_confirmed()
+        )
+
+    def _defer_garage_refresh(self) -> bool:
+        """Keep nonessential work due until observation or the close finishes."""
+        runtime = getattr(self, "garage_runtime", None)
+        garage = getattr(runtime, "controller", None)
+        return (
+            getattr(garage, "collecting_close_position", False) is True
+            or self._observing_departure()
+            or (getattr(garage, "task_in_progress", False) is True
+                and not self.is_official_cloud and not garage.held_at_door
+                and getattr(runtime, "_dock_wait_started", None) is not None)
+        )
+
     async def _async_update_data(self) -> DeviceState | None:
         """Update data via library."""
         await self._verify_api()
@@ -522,8 +653,9 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         try:
             # Update device props and standard api information
             if self._should_refresh_full_data(update_time):
-                await self._update_device_prop()
-                self._last_full_update_success_time = update_time
+                if await self._update_device_prop():
+                    self._last_full_update_success_time = update_time
+                    _LOGGER.debug("Updated device properties")
             else:
                 await self._update_status()
         except UpdateFailed:
@@ -534,17 +666,28 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
                 return self.data
             raise
 
-        # If the vacuum is currently cleaning and it has been IMAGE_CACHE_INTERVAL
-        # since the last map update, you can update the map.
+        # Discovery on charging -> manual -> idle can outlast the next status
+        # deadline. Coalesce those changes, including the refresh inside send().
         new_status = self.properties_api.status
-        if (
-            new_status.in_cleaning
-            and (dt_util.utcnow() - self._last_home_update_attempt)
-            > IMAGE_CACHE_INTERVAL
-        ) or self.last_update_state != new_status.state_name:
-            await self._async_update_map_if_due()
+        changed = self.last_update_state != new_status.state_name
+        priority = getattr(getattr(self, "garage_runtime", None), "short_exit_status_only", False) is True
+        if priority:
+            if changed:
+                self._exit_map_due = True
+        else:
+            pending = getattr(self, "_exit_map_due", False)
+            periodic = (new_status.in_cleaning
+                        and dt_util.utcnow() - self._last_home_update_attempt > IMAGE_CACHE_INTERVAL)
+            due = changed or ((pending or periodic) and not self._defer_garage_refresh())
+            if due and (not pending or (not self._home_map_lock.locked() and self._map_selection is None)):
+                await self._async_update_map_if_due()
+                self._exit_map_due = False
 
-        self._schedule_map_position_update(new_status)
+        # Keep real cleaning and return position samples on their usual schedule.
+        if (not priority or new_status.in_cleaning or new_status.in_returning
+                or getattr(new_status.state, "name", new_status.state) not in (
+                    "charging", "charging_complete", "manual_mode", "idle")):
+            self._schedule_map_position_update(new_status)
 
         if self._device.is_local_connected:
             self.update_interval = self._local_status_poll_interval
@@ -597,21 +740,62 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         The read runs as a background task so a slow (or timing out) map RPC
         cannot delay the fast status poll that the same automations rely on.
         """
+        # A bounded door observation borrows the active cadence of this same
+        # scheduler. Never create a competing RPC or bypass the server limit.
+        if self._map_position_task is not None and not self._map_position_task.done():
+            return
+        runtime = getattr(self, "garage_runtime", None)
+        garage = getattr(runtime, "controller", None)
+        timed = self._needs_close_map_timer(garage)
+        if not timed:
+            self._cancel_close_map_timer()
+        # A status gap while opening can retire the dock frame before task ownership.
+        # A previous charging window can still have a cached reference.
+        urgent = (timed or getattr(runtime, "needs_exit_dock_map", False) is True
+                  or getattr(runtime, "needs_final_dock_map", False) is True)
+        collecting = urgent or getattr(garage, "collecting_close_position", False) is True
+        # Keep the normal active cadence until the final dock check has a map.
+        if (getattr(garage, "task_in_progress", False) is True
+                and getattr(getattr(garage, "robot", None), "docked", False) is True
+                and self._dock_reference is None):
+            collecting = True
+        active = collecting or is_v1_task_active(
+            state=status.state, in_cleaning=status.in_cleaning, in_returning=status.in_returning,
+        )
+        recheck = not active and getattr(runtime, "needs_idle_dock_map", False) is True
+        if urgent or recheck:
+            if self._active_discoveries or self._home_map_lock.locked() or self._map_selection is not None:
+                return
+            active = True
+        now = dt_util.utcnow()
+        # Only the extra idle poll has a ten-second minimum. A real departure
+        # must still be able to take the next normal active slot.
+        if (recheck and self._last_map_position_attempt is not None
+                and now - self._last_map_position_attempt < timedelta(seconds=10)):
+            return
         if not should_refresh_v1_map_position(
-            now=dt_util.utcnow(),
+            now=now,
             last_attempt=self._last_map_position_attempt,
-            task_active=is_v1_task_active(
-                state=status.state,
-                in_cleaning=status.in_cleaning,
-                in_returning=status.in_returning,
-            ),
+            task_active=active,
             is_official_cloud=self.is_official_cloud,
             options=self.config_entry.options,
         ):
-            return
-        if self._map_position_task is not None and not self._map_position_task.done():
+            # A slightly early status poll can otherwise cost a whole interval.
+            # Use the same task slot and never start a map request early.
+            if (self._close_map_timer is None and not self.is_official_cloud
+                    and self._last_map_position_attempt is not None
+                    and timed):
+                interval, _ = resolve_map_position_intervals(
+                    self.config_entry.options, is_official_cloud=False)
+                due = self._last_map_position_attempt + interval
+                if timedelta() < due - now < interval / 2:
+                    self._map_position_task = self.config_entry.async_create_background_task(
+                        self.hass, self._await_close_position(due, garage),
+                        name=f"{DOMAIN}_map_position_{self.duid_slug}",
+                    )
             return
 
+        self._cancel_close_map_timer()
         self._last_map_position_attempt = dt_util.utcnow()
         self._map_position_task = self.config_entry.async_create_background_task(
             self.hass,
@@ -619,20 +803,277 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
             name=f"{DOMAIN}_map_position_{self.duid_slug}",
         )
 
+    def _cancel_close_map_timer(self) -> None:
+        if self._close_map_timer is not None:
+            self._close_map_timer.cancel()
+            self._close_map_timer = None
+
+    async def async_shutdown(self) -> None:
+        """Retire the deadline before HA unloads the coordinator's tasks."""
+        self._cancel_close_map_timer()
+        await super().async_shutdown()
+
+    def _needs_close_map_timer(self, garage: Any) -> bool:
+        return (
+            getattr(getattr(garage, "robot", None), "docked", False) is not True
+            and (getattr(garage, "collecting_close_position", False) is True
+                 or self._observing_departure())
+        )
+
+    def _schedule_next_close_map(self, requested: datetime) -> None:
+        """Wake the existing map slot at its next deadline, independent of status jitter."""
+        garage = getattr(getattr(self, "garage_runtime", None), "controller", None)
+        if (getattr(self, "_last_map_position_attempt", None) is None
+                or not self._needs_close_map_timer(garage)
+                or self.is_official_cloud or getattr(self, "_shutdown_requested", False)
+                or getattr(self.hass, "is_stopping", False) is True):
+            return
+        interval, _ = resolve_map_position_intervals(self.config_entry.options, is_official_cloud=False)
+        due = requested + interval
+
+        def wake() -> None:
+            self._close_map_timer = None
+            if self._close_map_due(due, garage):
+                self._schedule_map_position_update(self.properties_api.status)
+
+        self._cancel_close_map_timer()
+        self._close_map_timer = asyncio.get_running_loop().call_later(
+            max(0.0, (due - dt_util.utcnow()).total_seconds()), wake)
+
+    def _close_map_due(self, due: datetime, garage: Any) -> bool:
+        """Recheck ownership and rate limits after waiting for the next slot."""
+        now = dt_util.utcnow()
+        return not (getattr(getattr(self, "garage_runtime", None), "controller", None) is not garage
+                or not self._needs_close_map_timer(garage) or now < due
+                or self.is_official_cloud or getattr(self, "_shutdown_requested", False)
+                or getattr(self.hass, "is_stopping", False) is True
+                or self._active_discoveries or self._home_map_lock.locked() or self._map_selection is not None
+                or not should_refresh_v1_map_position(
+                    now=now, last_attempt=self._last_map_position_attempt, task_active=True,
+                    is_official_cloud=self.is_official_cloud, options=self.config_entry.options))
+
+    async def _await_close_position(self, due: datetime, garage: Any) -> None:
+        """Cover the first close deadline when the last read preceded closing."""
+        await asyncio.sleep(max(0.0, (due - dt_util.utcnow()).total_seconds()))
+        if not self._close_map_due(due, garage):
+            return
+        self._last_map_position_attempt = dt_util.utcnow()
+        await self._async_update_map_position()
+
     async def _async_update_map_position(self) -> None:
         """Read the map content so the vacuum position is current."""
         read = self._begin_live_map_read()
+        trait = self.properties_api.map_content
+        previous = getattr(trait, "raw_api_response", None)
+        requested = dt_util.utcnow()
+        context = self._position_identity(requested)
+        observer = getattr(getattr(self, 'garage_runtime', None), '_exit_shadow', None)
+        self._position_requested_at = requested
         try:
-            trait = self.properties_api.map_content
             await trait.refresh()
         except (RoborockException, ValueError) as err:
+            self._position_result = "rpc_failed"
+            if read is not None and read.sequence == self._live_read_sequence:
+                self._dock_conflict = None
             # A failed sample leaves the previous position in place; the age
             # check in `is_map_position_fresh` stops trusting it in time.
             _LOGGER.debug("Failed to refresh map position: %s", err)
+            self._observe_exit_map(observer, None)
         else:
             completed = self.last_map_position_update = dt_util.utcnow()
+            if self._position_requested_at == requested:
+                self._position_requested_at = None
+            self._position_result = "superseded"
             self._observe_stuck_detection()
+            if (read is not None and read.sequence == self._live_read_sequence
+                    and read.sequence > self._live_published_sequence
+                    and read.discovery_epoch == self._discovery_epoch):
+                self._record_position(read, requested, completed, context, previous)
+                frame = self._position_sample
+                if frame is None or frame.request_id == read.sequence:
+                    self._observe_exit_map(observer, frame)
             self._publish_live_map(read, trait, completed)
+        finally:
+            if self._position_requested_at == requested:
+                self._position_requested_at = None
+        self._schedule_next_close_map(requested)
+
+    def _log_close_map_loss(self, reason: str) -> None:
+        """Explain revocation without logging map coordinates or RPC payloads."""
+        garage = getattr(getattr(self, "garage_runtime", None), "controller", None)
+        if self._position_sample is None or (
+                getattr(garage, "collecting_close_position", False) is not True and not self._observing_departure()):
+            return
+        now = dt_util.utcnow()
+        requested = self._position_requested_at
+        status = (self.garage_status_sample or {}).get("request_started_at")
+        age = (now - status).total_seconds() if isinstance(status, datetime) and status.utcoffset() is not None else None
+        if reason == "context_changed" and age is not None and age > self._position_max_age().total_seconds():
+            reason = "status_expired"
+        _LOGGER.warning(
+            "Garage close map revoked: reason=%s age=%.3fs last=%s in_flight=%s rpc_age=%s status_age=%s",
+            reason, (now - self._position_sample.requested_at).total_seconds(), self._position_result,
+            requested is not None, round((now - requested).total_seconds(), 3) if requested else None,
+            round(age, 3) if age is not None else None)
+
+    def _observe_exit_map(self, observer: Any, sample: GaragePositionSample | None) -> None:
+        """Only forward the result of an existing map poll to a running comparison."""
+        runtime = getattr(self, 'garage_runtime', None)
+        if observer is not None and getattr(runtime, '_exit_shadow', None) is observer:
+            try:
+                runtime._shadow('map', frame=sample)
+            except Exception:
+                _LOGGER.warning('Exit map observation failed', exc_info=True)
+
+    def _position_max_age(self) -> timedelta:
+        active, _ = resolve_map_position_intervals(
+            self.config_entry.options, is_official_cloud=self.is_official_cloud,
+        )
+        return get_map_position_max_age(
+            is_official_cloud=self.is_official_cloud, active_interval=active,
+        )
+
+    def _position_identity(self, now: datetime) -> tuple | None:
+        """Match one timed status observation with the current device and floor."""
+        sample = getattr(self, "garage_status_sample", None)
+        if (not isinstance(sample, dict) or getattr(self, "config_entry", None) is None
+                or self._map_selection is not None or self._active_discoveries):
+            return None
+        status = self.properties_api.status
+        raw_state = getattr(status, "state", None)
+        state = getattr(raw_state, "name", raw_state)
+        floor = getattr(status, "current_map", None)
+        flags = (getattr(status, "in_cleaning", None), getattr(status, "in_returning", None))
+        context = (state, floor, *flags)
+        if (not isinstance(state, str) or state in ("", "unknown", "unavailable")
+                or type(floor) is not int or floor < 0 or type(sample.get("map_flag")) is not int
+                or any(not isinstance(flag, int) for flag in flags)  # SDK task flags include IntEnum
+                or not getattr(getattr(self, "_device", None), "duid", None)
+                or not isinstance(self.duid, str) or self.duid != self._device.duid
+                or (self._position_context is not None and context != self._position_context)
+                or context != (sample.get("state"), sample.get("map_flag"),
+                               sample.get("in_cleaning"), sample.get("in_returning"))):
+            return None
+        start, end = sample.get("request_started_at"), sample.get("sampled_at")
+        if (not isinstance(start, datetime) or not isinstance(end, datetime)
+                or start.utcoffset() is None or end.utcoffset() is None
+                or not start <= end <= now or now - start > self._position_max_age()):
+            return None
+        return self.duid, floor, state, self._position_epoch
+
+    @cached_property
+    def _recent_position_frames(self) -> deque[str]:
+        """Suppress short replay cycles without retaining a history of maps."""
+        return deque(maxlen=64)
+
+    def _record_position(
+        self, read: _LiveMapRead, started: datetime, completed: datetime,
+        context: tuple | None, previous: bytes | None,
+    ) -> None:
+        trait = self.properties_api.map_content
+        raw = getattr(trait, "raw_api_response", None)
+        self._dock_reference = None
+        self._dock_conflict = None
+        if (context is None or context != self._position_identity(completed)
+                or not started <= completed <= started + self._position_max_age()):
+            slow = context is not None and completed - started > self._position_max_age()
+            self._position_result = "slow_response" if slow else "context_changed"
+            self._log_close_map_loss(self._position_result)
+            self._position_sample = self._position_raw = None
+            return
+        old = self._position_sample
+        charging = context[2] in ("charging", "charging_complete")
+        sample = assess_garage_frame(
+            raw, trait.map_data, request_id=read.sequence, requested_at=started,
+            completed_at=completed, duid=self.duid, map_flag=read.map_flag, state=context[2],
+            previous=None if old or charging else previous,
+        )
+        if isinstance(sample, DockPositionConflict):
+            self._dock_conflict = sample, raw
+            self._position_result = "dock_position_conflict"
+            self._log_close_map_loss(self._position_result)
+            self._position_sample = self._position_raw = None
+            return
+        if charging and sample is not None:
+            # An unchanged map can corroborate a stationary dock. It must
+            # never be counted as another independent movement sample.
+            self._dock_reference = sample, raw
+            if old is None and isinstance(previous, bytes) and (
+                memoryview(previous)[int.from_bytes(previous[2:4], "little"):]
+                == memoryview(raw)[int.from_bytes(raw[2:4], "little"):]
+            ):
+                return
+        if sample and old and old.content_id == sample.content_id:
+            self._position_result = "duplicate"
+            self._position_raw = raw  # same content, preserve the original time
+            return
+        if not sample or sample.content_id in self._recent_position_frames:
+            self._position_result = "invalid_frame" if not sample else "replay"
+            self._log_close_map_loss(self._position_result)
+            self._position_sample = self._position_raw = None
+            return
+        self._position_result = "accepted"
+        self._recent_position_frames.append(sample.content_id)
+        self._position_sample = sample
+        self._position_raw = raw
+
+    def _current_dock_image(
+        self, sample: GaragePositionSample | DockPositionConflict, raw: bytes, now: datetime,
+    ) -> bool:
+        _, idle = resolve_map_position_intervals(
+            self.config_entry.options, is_official_cloud=self.is_official_cloud)
+        return (self.properties_api.map_content.raw_api_response == raw
+                and sample.completed_at <= now <= sample.requested_at + 2 * idle)
+
+    def _same_dock(self, sample: GaragePositionSample | DockPositionConflict, now: datetime) -> bool:
+        identity = self._position_identity(now)
+        return (identity is not None and identity[:2] == (sample.duid, sample.map_flag)
+                and identity[2] in ("charging", "charging_complete"))
+
+    @property
+    def garage_dock_conflict_at(self) -> datetime | None:
+        """UTC request start for a verified conflict, never a position sample."""
+        if self._dock_conflict is None:
+            return None
+        sample, raw = self._dock_conflict
+        now = dt_util.utcnow()
+        if not self._same_dock(sample, now) or not self._current_dock_image(sample, raw, now):
+            self._dock_conflict = None
+            return None
+        return sample.requested_at
+
+    @property
+    def garage_dock_reference(self) -> GaragePositionSample | None:
+        """Map identity from this uninterrupted charging session only."""
+        if self._dock_reference is None:
+            return None
+        sample, raw = self._dock_reference
+        now = dt_util.utcnow()
+        if not self._same_dock(sample, now):
+            return None
+        if not self._current_dock_image(sample, raw, now):
+            self._dock_reference = None
+            return None
+        return sample
+
+    @property
+    def garage_position_sample(self) -> GaragePositionSample | None:
+        """Bound observation age even at idle. Physical clearance requires a separate budget."""
+        sample = self._position_sample
+        if sample is None:
+            return None
+        now = dt_util.utcnow()
+        identity = self._position_identity(now)
+        if (identity is None or identity[:3] != (sample.duid, sample.map_flag, sample.state)
+                or not sample.completed_at <= now <= sample.requested_at + self._position_max_age()
+                or self.properties_api.map_content.raw_api_response != self._position_raw):
+            reason = ("expired" if now > sample.requested_at + self._position_max_age()
+                      else "raw_changed" if self.properties_api.map_content.raw_api_response != self._position_raw
+                      else "context_changed")
+            self._log_close_map_loss(reason)
+            self._position_sample = self._position_raw = None
+            return None
+        return sample
 
     def _observe_stuck_detection(self) -> None:
         """Feed the freshly sampled position to the stuck detector.
@@ -755,6 +1196,17 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         merely because the background cadence had not come round yet.
         """
         self.last_map_position_update = dt_util.utcnow()
+        # An unrelated on-demand read can replace the same mutable SDK trait.
+        # It has no background request identity and cannot extend a permit.
+        self._position_epoch += 1
+        raw = getattr(self.properties_api.map_content, "raw_api_response", None)
+        if self._dock_reference and raw != self._dock_reference[1]:
+            self._dock_reference = None
+        if self._dock_conflict and raw != self._dock_conflict[1]:
+            self._dock_conflict = None
+        if raw != self._position_raw:
+            self._log_close_map_loss("external_read")
+            self._position_sample = self._position_raw = None
 
     def resolve_vacuum_position(self) -> ResolvedPosition:
         """Return the position a door decision may be based on.
@@ -840,7 +1292,7 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         return self._device
 
 
-async def _refresh_traits(traits: list[Any]) -> None:
+async def _refresh_traits(traits: list[Any], coordinator: RoborockDataUpdateCoordinator) -> bool:
     """Refresh a list of traits serially.
 
     We refresh traits serially to avoid overloading the cloud servers or device
@@ -848,6 +1300,13 @@ async def _refresh_traits(traits: list[Any]) -> None:
     update process and raise UpdateFailed.
     """
     for trait in traits:
+        if getattr(getattr(coordinator, "garage_runtime", None), "short_exit_status_only", False) is True:
+            return False
+        # Closing can start during the previous RPC. Leave the batch due so the
+        # first poll after closing can finish it without delaying status samples.
+        if (coordinator._defer_garage_refresh()
+                and coordinator._device.is_local_connected and not coordinator.is_official_cloud):
+            return False
         try:
             await trait.refresh()
         except RoborockException as ex:
@@ -858,6 +1317,7 @@ async def _refresh_traits(traits: list[Any]) -> None:
                 translation_domain=DOMAIN,
                 translation_key="update_data_fail",
             ) from ex
+    return True
 
 
 _V = TypeVar("_V", bound=RoborockDyadDataProtocol | RoborockZeoProtocol)

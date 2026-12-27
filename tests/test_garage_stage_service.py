@@ -41,9 +41,9 @@ class Rig:
     def __init__(self, *, opened=False):
         self.opened = opened
         self.cover_calls = []
-        self.task_active = True
-        self.docked = False
-        self.state = 'cleaning'
+        self.task_active = False
+        self.docked = True
+        self.state = 'charging'
         self.clock = Clock()
         self.refreshes = 0
         self.on_refresh = None
@@ -58,7 +58,13 @@ class Rig:
 
     def robot(self):
         return NS(state=self.state, docked=self.docked, outside_danger_zone=True,
+                  sample_id=self.refreshes, sample_started_utc=1000,
                   position_trusted=True, fresh=True, task_active=self.task_active)
+
+    async def start(self):
+        self.task_active, self.docked, self.state = True, False, 'cleaning'
+        self.refreshes = 0
+        return {'ok': True}
 
     async def move(self, direction):
         self.cover_calls.append(direction)
@@ -87,6 +93,7 @@ class Rig:
         runtime.controller.robot_observation = self.robot
         runtime.controller.door_observation = self.door
         runtime.controller.move_door = self.move
+        runtime.controller.docked_clearance = lambda: None
         runtime.controller.clock = self.clock
 
         original_refresh = runtime.controller.refresh
@@ -136,14 +143,14 @@ def test_a_stage_waits_while_the_robot_is_still_working():
     runtime = rig.build()
 
     def finish_after_three(seen):
-        if seen == 3:
+        if rig.task_active and seen == 3:
             rig.task_active, rig.docked, rig.state = False, True, 'charging'
 
     rig.on_refresh = finish_after_three
 
     result = run(runtime.async_start_stage(
         {'command': 'app_segment_clean', 'params': [{'segments': [3]}]},
-        _ok,
+        rig.start,
     ))
     assert result['result'] == 'succeeded'
     assert rig.refreshes >= 3, 'it must not report success before the robot finishes'
@@ -210,7 +217,7 @@ def test_a_stage_that_never_finishes_times_out_and_fails():
         run(runtime.async_start_stage(
             {'command': 'app_segment_clean', 'params': [{'segments': [3]}],
              'timeout_minutes': 0.001},
-            _ok,
+            rig.start,
         ))
     assert err.value.reason == 'stage_timeout'
     assert runtime.stage_result == 'failed'
@@ -263,14 +270,18 @@ def test_a_finished_task_away_from_the_dock_does_not_end_the_stage():
     """
     rig = Rig(opened=True)
     runtime = rig.build()
-    rig.task_active = False                          # the job is over
-    rig.docked, rig.state = False, 'returning_home'  # but it is not home yet
+    async def returning():
+        rig.task_active = False                          # the job is over
+        rig.docked, rig.state = False, 'returning_home'  # but it is not home yet
+        return {'ok': True}
 
     seen = {'n': 0}
     original_refresh = runtime.controller.refresh
 
     def arrive_after_three():
         original_refresh()
+        if rig.state != 'returning_home':
+            return
         seen['n'] += 1
         if seen['n'] >= 3:
             rig.docked, rig.state = True, 'charging'
@@ -280,7 +291,7 @@ def test_a_finished_task_away_from_the_dock_does_not_end_the_stage():
     result = run(runtime.async_start_stage(
         {'command': 'app_segment_clean', 'params': [{'segments': [3]}],
          'timeout_minutes': 10},
-        _ok,
+        returning,
     ))
     assert result['result'] == 'succeeded'
     assert seen['n'] >= 3, 'it must wait for the robot to dock'

@@ -21,6 +21,7 @@ import pytest
 import garage_pkg_loader  # noqa: F401 - builds the package namespace
 from _garage_pkg.garage_door import GarageControlError
 from _garage_pkg.garage_runtime import GarageRuntime
+from garage_verified import allow_close
 
 
 class Rig:
@@ -70,7 +71,7 @@ class Rig:
             'operation_timeout_seconds': 5,
         }
         runtime = GarageRuntime(
-            NS(states=NS(get=lambda _: None), services=NS(), bus=NS(), data={}),
+            NS(states=NS(get=lambda _: None), services=NS(), bus=NS(async_fire=lambda *_: None), data={}),
             NS(duid='robot', duid_slug='robot', config_entry=NS(options={}, entry_id='e'),
                last_update_success=True, update_interval=None, data=None,
                properties_api=NS(command=NS(send=_ok))),
@@ -80,6 +81,8 @@ class Rig:
         runtime.controller.robot_observation = self.robot
         runtime.controller.door_observation = self.door
         runtime.controller.move_door = self.move
+        runtime.controller.docked_clearance = lambda: None
+        allow_close(runtime.controller)
         runtime.controller.clock = self.clock
         runtime._sequence_sleep = _no_wait
         runtime.controller.refresh()
@@ -179,13 +182,14 @@ def test_an_explicit_close_is_refused_while_the_robot_is_in_the_doorway():
     assert rig.cover_calls == [], 'the door must not move'
 
 
-def test_an_explicit_close_is_allowed_when_the_robot_is_outside():
+def test_an_explicit_close_refuses_active_cleaning_even_outside():
     rig = Rig(opened=True, state='cleaning', docked=False, outside=True, task_active=True)
     runtime = rig.build()
 
-    run(runtime.async_request_close())
+    with pytest.raises(GarageControlError, match='position_unverifiable'):
+        run(runtime.async_request_close())
 
-    assert rig.cover_calls == ['close']
+    assert rig.cover_calls == []
 
 
 def test_an_explicit_close_is_allowed_when_the_robot_is_docked():
@@ -197,16 +201,12 @@ def test_an_explicit_close_is_allowed_when_the_robot_is_docked():
     assert rig.cover_calls == ['close']
 
 
-def test_an_explicit_close_proceeds_when_the_position_is_unknown():
-    """Unknown position is not a refusal.
-
-    Refusing on missing data would turn a sensor fault into a door nobody can close,
-    which is the class of fault this integration was rewritten to remove.
-    """
+def test_an_explicit_close_refuses_unknown_position():
     rig = Rig(opened=True, state='cleaning', docked=False, outside=False,
               task_active=True, trusted=False)
     runtime = rig.build()
 
-    run(runtime.async_request_close())
+    with pytest.raises(GarageControlError, match='position_unverifiable'):
+        run(runtime.async_request_close())
 
-    assert rig.cover_calls == ['close']
+    assert rig.cover_calls == []

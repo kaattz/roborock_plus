@@ -146,6 +146,7 @@ def test_a_held_return_is_announced_and_does_not_spam(monkeypatch) -> None:
     from _garage_pkg.garage_runtime import EVENT_GARAGE_ISSUE
 
     runtime, coordinator, door, services = build()
+    runtime.entry.options = {'garage_bindings': {coordinator.duid: dict(runtime.binding)}}
 
     fired: list[tuple[str, dict]] = []
     runtime.hass.bus.async_fire = lambda event, data: fired.append((event, data))

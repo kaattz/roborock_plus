@@ -199,7 +199,8 @@ def test_embedded_reference_logs_alignment_metrics(caplog, wall_frames):
 ], ids=["dock", "global", "quadrant"])
 def test_wall_hold_logs_the_actual_measurements(caplog, wall_frames, alter_walls, charger, reason, metrics):
     walls, old, confirmation = wall_frames
-    confirmed = {**confirmation, "return_wall_reference": shadow.build_reference(old, confirmation)}
+    confirmed = {**confirmation, "passage_reference_version": 2,
+                 "return_wall_reference": shadow.build_reference(old, confirmation)}
     observed = sample(alter_walls(walls), charger=charger)
     caplog.set_level("INFO", logger=shadow.__name__)
 
@@ -269,16 +270,12 @@ def test_runtime_passes_the_active_reply_to_wall_check(monkeypatch, manual, stri
 
     async def check(*args):
         jobs.append(args)
-        return None
+        return args[0](*args[1:])
 
     monkeypatch.setattr(rig.runtime.hass, "async_add_executor_job", check)
     if manual:
         request = rig.runtime.async_send("app_charge", lambda: rig.robot.send("app_charge"))
-        if strict_mismatch:
-            with pytest.raises(GarageControlError, match="map_reference_walls_changed"):
-                asyncio.run(request)
-        else:
-            asyncio.run(request)
+        asyncio.run(request)
     else:
         asyncio.run(rig.runtime._handle_return())
     assert len(rig.calls) == len(jobs) == 1
@@ -287,10 +284,49 @@ def test_runtime_passes_the_active_reply_to_wall_check(monkeypatch, manual, stri
     assert submitted[1] == ("manual" if manual else "automatic")
     assert submitted[3] is rig.response_bytes
     assert submitted[4] == ("map_reference_walls_changed" if strict_mismatch else "matched")
-    expected = ["robot:app_pause"]
-    if not strict_mismatch:
-        expected += ["open_cover", "robot:app_charge" if manual else "robot:app_resume"]
+    expected = ["robot:app_pause", "open_cover", "robot:app_charge" if manual else "robot:app_resume"]
     assert rig.robot.events == expected
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_wall_difference_never_substitutes_for_open_feedback(monkeypatch, manual):
+    rig = setup(monkeypatch)
+    rig.response_bytes = response_frame((2000, 0), walls=set())
+
+    async def unconfirmed_open(direction):
+        rig.robot.events.append(direction)
+        raise GarageControlError("open_not_confirmed")
+
+    rig.runtime.controller.move_door = unconfirmed_open
+    if manual:
+        with pytest.raises(GarageControlError, match="open_not_confirmed"):
+            asyncio.run(rig.runtime.async_send("app_charge", lambda: rig.robot.send("app_charge")))
+    else:
+        asyncio.run(rig.runtime._handle_return())
+    assert rig.robot.events == ["robot:app_pause", "open"]
+    assert rig.runtime.controller.held_at_door
+
+
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("drift", [200, 201])
+def test_v3_without_extended_reference_checks_dock_even_when_walls_change(monkeypatch, manual, drift):
+    rig = setup(monkeypatch)
+    rig.response_bytes = response_frame((2000, 0), charger=(drift, 0), walls=set())
+    assert "return_wall_reference" not in rig.record
+    if manual:
+        action = rig.runtime.async_send("app_charge", lambda: rig.robot.send("app_charge"))
+        if drift > 200:
+            with pytest.raises(GarageControlError, match="position_unverifiable"):
+                asyncio.run(action)
+        else:
+            asyncio.run(action)
+    else:
+        asyncio.run(rig.runtime._handle_return())
+    if drift > 200:
+        assert rig.robot.events == ["robot:app_pause"]
+        assert rig.runtime.controller.last_error == "position_unverifiable"
+    else:
+        assert rig.robot.events == ["robot:app_pause", "open_cover", "robot:app_charge" if manual else "robot:app_resume"]
 
 
 @pytest.mark.parametrize("manual", [False, True])
@@ -308,16 +344,22 @@ def test_runtime_passes_the_active_reply_to_wall_check(monkeypatch, manual, stri
     ("no_path_past_350", "approach+30", None, None),
     ("path_gap_too_large", "approach+30", "gap_450", "position_unverifiable"),
     ("malformed_path", "approach+30", "malformed", "position_unverifiable"),
-    ("quadrant_deformed", "away_far", "away", "map_reference_walls_changed"),
-    ("dock_drift_too_large", "away_far", "away", "map_reference_walls_changed"),
+    ("quadrant_deformed", "away_far", "away", None),
+    ("dock_drift_too_large", "away_far", "away", "position_unverifiable"),
     ("closed_door_local_walls", "away_far", "away", None),
-    ("global_wall_mismatch", "away_far", "away", "map_reference_walls_changed"),
-    ("shifted_outer_exact_door", "away_far", "away", "map_reference_walls_changed"),
-    ("tampered_reference", "away_far", "away", "map_reference_walls_changed"),
-    ("wrong_confirmation", "away_far", "away", "map_reference_walls_changed"),
-    ("missing_reference_on_edit", "away_far", "away", "map_reference_walls_changed"),
+    ("global_wall_mismatch", "away_far", "away", None),
+    ("shifted_outer_exact_door", "away_far", "away", None),
+    ("tampered_reference", "away_far", "away", "geometry_confirmation_changed"),
+    ("wrong_confirmation", "away_far", "away", "geometry_confirmation_changed"),
+    ("missing_reference_on_edit", "away_far", "away", None),
+    ("no_walls", "away_far", "away", None),
+    ("no_walls", "base+100", "approach", "robot_in_door_sweep"),
+    ("no_walls", "away_far", "gap_450", "position_unverifiable"),
+    ("no_walls_drift", "away_far", "away", "position_unverifiable"),
+    ("no_walls_no_dock", "away_far", "away", "position_unverifiable"),
 ])
-def test_boundary_uses_reviewed_walls_and_path_on_both_return_entries(monkeypatch, manual, case, point, path, reason):
+def test_boundary_uses_reviewed_walls_and_path_on_both_return_entries(monkeypatch, caplog, manual, case, point, path, reason):
+    caplog.set_level("INFO", logger=shadow.__name__)
     parked = (0, 0)
     base_walls = anchors()
     door_walls = set(WALLS)
@@ -347,7 +389,10 @@ def test_boundary_uses_reviewed_walls_and_path_on_both_return_entries(monkeypatc
         rig.record["return_wall_reference"] = reference
 
     charger = parked
-    if case == "quadrant_deformed":
+    if case.startswith("no_walls"):
+        observed = set()
+        charger = (201 if case == "no_walls_drift" else 200, 0)
+    elif case == "quadrant_deformed":
         observed = _deformed_quadrant(base_walls)
     elif case == "closed_door_local_walls":
         observed = _closed_door_walls(base_walls)
@@ -375,7 +420,7 @@ def test_boundary_uses_reviewed_walls_and_path_on_both_return_entries(monkeypatc
 
     blocks = [
         image_block(observed, left=-160, top=-160, width=321, height=321),
-        position_block(1, charger),
+        *([] if case == "no_walls_no_dock" else [position_block(1, charger)]),
         position_block(8, (rx, ry)),
     ]
     if path_pts is not None:
@@ -396,14 +441,19 @@ def test_boundary_uses_reviewed_walls_and_path_on_both_return_entries(monkeypatc
 
     if manual:
         action = rig.runtime.async_send("app_charge", lambda: rig.robot.send("app_charge"))
-        if reason is not None:
-            with pytest.raises(GarageControlError, match=reason):
-                asyncio.run(action)
-        else:
+        manual_error = None
+        try:
             asyncio.run(action)
+        except GarageControlError as err:
+            manual_error = err.reason
+        assert manual_error == reason
     else:
         asyncio.run(rig.runtime._handle_return())
     assert len(rig.calls) == 1
+    if case in ("quadrant_deformed", "global_wall_mismatch", "shifted_outer_exact_door", "no_walls"):
+        assert "result=diagnostic" in caplog.text and "min_q_iou=" in caplog.text
+        if case == "quadrant_deformed":
+            assert "quadrant_wall_mismatch" in caplog.text
     if reason is not None:
         assert rig.runtime.controller.last_error == reason
         assert rig.robot.events == ["robot:app_pause"]

@@ -14,7 +14,7 @@ import copy
 import logging
 import math
 import time
-from types import SimpleNamespace
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -25,7 +25,7 @@ from .door_sweep_context import (
     require_matching_map_reference,
     saved_map_added_at,
 )
-from .door_sweep_map_reference import build_wall_reference, read_departure_positions
+from .door_sweep_map_reference import build_fixed_wall_reference, read_departure_positions
 from .garage_config import validate_binding, validate_door_placement
 from .v1_position_trust import DEFAULT_DOCK_TOLERANCE
 from .v1_status_polling import async_read_status
@@ -170,17 +170,16 @@ async def async_prepare_candidate(entity: Any, context: dict, generation: int) -
             if math.hypot(x - dock['x'], y - dock['y']) > DEFAULT_DOCK_TOLERANCE:
                 raise ValueError('parked_candidate_too_far')
             image = getattr(data, 'image', None)
-            zone = None if context.get('safe_zone') is None else SimpleNamespace(**context['safe_zone'])
             preview_inputs = dict(
                 binding=binding, duid=entity.coordinator.duid, map_flag=flag,
                 map_data=data, image_entity_id=preview['image_entity_id'],
                 calibration=data.calibration(), image_meta=None if image is None else image.as_dict(),
-                source_verified=True, zone=zone,
+                source_verified=True, zone=None,
             )
             candidate = {'id': uuid4().hex, 'x': float(x), 'y': float(y), 'source': 'robot_position'}
             image_data_url = _image_data_url(getattr(parsed, 'image_content', None))
             try:
-                walls = build_wall_reference(response, candidate, zone)
+                walls = build_fixed_wall_reference(response, candidate)
             except ValueError as err:
                 preview['map_reference_reason'] = str(err)
             else:
@@ -190,6 +189,8 @@ async def async_prepare_candidate(entity: Any, context: dict, generation: int) -
             candidates.pending = {
                 'candidate': candidate,
                 'created': candidates.clock(),
+                'captured_at': datetime.now(UTC),
+                'map_added_at': map_added_at,
                 'binding_identity': physical_binding_identity(binding),
                 'binding': binding,
                 'duid': entity.coordinator.duid,
@@ -213,7 +214,8 @@ async def async_prepare_candidate(entity: Any, context: dict, generation: int) -
         preview['parked_candidate_reason'] = 'position_unverifiable'
 
 
-def validate_candidate(entity: Any, candidate_id: str, context: dict) -> dict:
+def validate_candidate_identity(entity: Any, candidate_id: str, context: dict) -> dict:
+    """Check the common lease before applying either wall-reference policy."""
     candidates = get_candidates(entity.coordinator)
     status = entity._status_trait
     state, flag = str(getattr(status.state, 'name', status.state)), status.current_map
@@ -229,14 +231,19 @@ def validate_candidate(entity: Any, candidate_id: str, context: dict) -> dict:
             or record['image_entity_id'] != preview.get('image_entity_id')):
         candidates.begin()
         raise ValueError('parked_candidate_changed')
+    return record
+
+
+def validate_candidate(entity: Any, candidate_id: str, context: dict) -> dict:
+    record = validate_candidate_identity(entity, candidate_id, context)
     reference = record['preview_inputs'].get('map_reference')
     if reference is not None:
         api = entity.coordinator.properties_api
         try:
             require_matching_map_reference(reference, getattr(api.map_content, 'raw_api_response', None),
-                                           flag, saved_map_added_at(api, flag))
+                                           record['map_flag'], saved_map_added_at(api, record['map_flag']))
         except ValueError as err:
-            candidates.begin()
+            get_candidates(entity.coordinator).begin()
             raise ValueError('parked_candidate_changed') from err
     return record
 

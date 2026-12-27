@@ -16,6 +16,7 @@ from .door_sweep_map_reference import (
     _mask_digest,
     _read_frame,
     _wall_mask,
+    read_dock_reference,
     validate_wall_reference,
 )
 
@@ -221,8 +222,8 @@ def build_reference(raw: bytes, confirmation: dict) -> dict:
     }
 
 
-def verify_return_walls(raw: bytes, reference: dict, confirmation: dict) -> WallCheck:
-    """Verify global and quadrant wall alignment and measure the door IoU for diagnostics."""
+def validate_return_baseline(reference: dict, confirmation: dict):
+    """Validate saved wall data and its binding without needing a live frame."""
     if not isinstance(reference, Mapping) or type(reference.get("format")) is not int or reference["format"] != _FORMAT:
         raise ValueError("reference_invalid")
     if (reference.get("revision") != confirmation.get("revision")
@@ -254,6 +255,16 @@ def verify_return_walls(raw: bytes, reference: dict, confirmation: dict) -> Wall
     valid_indices = [idx for idx, q in enumerate(base_quadrants) if len(q) >= _MIN_QUADRANT_WALLS]
     if len(valid_indices) < _MIN_VALID_QUADRANTS:
         raise ValueError("insufficient_anchors")
+    return base_walls, base_quadrants, valid_indices
+
+
+def verify_return_walls(raw: bytes, reference: dict, confirmation: dict) -> WallCheck:
+    """Verify global and quadrant wall alignment and measure the door IoU for diagnostics."""
+    base_walls, base_quadrants, valid_indices = validate_return_baseline(reference, confirmation)
+    bounds = reference["bounds"]
+    cx, cy = reference["center"]
+    door_bounds = confirmation["map_reference"]["walls"]["bounds"]
+    conf_dock = _finite_xy(confirmation["reviewed_dock"], "reviewed_dock")
 
     image, positions = _read_frame(raw, position_types=(_CHARGER_TYPE,))
     if not _contains(_image_bounds(image), bounds):
@@ -333,15 +344,37 @@ def return_passage_uncertainty(
     raw: bytes,
     strict_result: str,
 ) -> float | None:
-    """Verify an embedded wall reference when present; legacy confirmations stay exact-only."""
-    if "return_wall_reference" not in confirmation:
-        _LOGGER.info("Return wall check: entry=%s strict=%s result=legacy_reference", entry, strict_result)
-        return None
+    """Keep dock and path guards independent of live wall similarity on v3 returns."""
+    v3 = confirmation.get("passage_reference_version") == 3
     try:
+        if "return_wall_reference" not in confirmation:
+            if not v3:
+                _LOGGER.info("Return wall check: entry=%s strict=%s result=legacy_reference", entry, strict_result)
+                return None
+            dock = _finite_xy(confirmation["reviewed_dock"], "reviewed_dock")
+            x, y = read_dock_reference(raw)
+            drift = hypot(x - dock[0], y - dock[1])
+            if drift > MAX_DOCK_DRIFT_MM:
+                raise _WallCheckFailure("dock_drift_too_large", f"dock_drift_mm={drift:.1f}")
+            _LOGGER.info("Return wall check: entry=%s strict=%s result=diagnostic dock_drift_mm=%.1f",
+                         entry, strict_result, drift)
+            return None
         check = verify_return_walls(raw, confirmation["return_wall_reference"], confirmation)
     except (ValueError, KeyError, TypeError, AttributeError) as err:
         suffix = f" {err.metrics}" if isinstance(err, _WallCheckFailure) else ""
+        # verify_return_walls checks baseline integrity, frame coverage and dock drift
+        # before scoring the walls. Only these two measured differences are advisory.
+        if v3 and isinstance(err, _WallCheckFailure) and str(err) in (
+            "wall_alignment_mismatch", "quadrant_wall_mismatch",
+        ):
+            _LOGGER.info("Return wall check: entry=%s strict=%s result=diagnostic reason=%s%s",
+                         entry, strict_result, err, suffix)
+            return BASE_EXTRA_UNCERTAINTY_MM
         _LOGGER.info("Return wall check: entry=%s strict=%s result=held reason=%s%s", entry, strict_result, err, suffix)
+        if v3:
+            if isinstance(err, _WallCheckFailure) or str(err).startswith("map_reference_") or str(err) == "anchor_coverage":
+                raise ValueError("position_unverifiable") from err
+            raise ValueError("geometry_confirmation_changed") from err
         raise ValueError("map_reference_walls_changed") from err
     _LOGGER.info(
         "Return wall check: entry=%s strict=%s result=aligned door_iou=%.3f global_iou=%.3f "

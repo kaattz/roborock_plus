@@ -17,6 +17,8 @@ from _garage_pkg.garage_door import (
     DEPARTURE_CLOSE_SETTLE_SECONDS,
 )
 from _garage_pkg.garage_runtime import GarageRuntime
+from _garage_pkg.v1_map_position import GaragePositionSample
+from garage_verified import allow_close, publish_frame
 
 COVER = 'cover.garage'
 ZONE = NS(min_x=24997.0, max_x=26069.0, min_y=27123.0, max_y=28764.0)
@@ -102,7 +104,10 @@ class DepartureRig:
             name = getattr(command, 'value', str(command))
             rig.events.append(f'robot:{name}')
             if name == 'app_pause':
+                rig.before_pause = rig.state
                 rig.state = 'paused'
+            elif name == 'app_resume':
+                rig.state = rig.before_pause
             return {'ok': True}
 
         class Coordinator:
@@ -122,7 +127,11 @@ class DepartureRig:
                 )
 
             async def async_refresh(self):
-                rig.publish_sample()
+                rig.publish_sample(dt_seconds=0.01)
+
+            async def async_read_garage_status(self):
+                await self.async_refresh()
+                return self.garage_status_sample
 
             def resolve_vacuum_position(self):
                 return NS(x=rig.x, y=rig.y, trusted=rig.trusted)
@@ -146,6 +155,10 @@ class DepartureRig:
             utc=lambda: rig.now,
         )
         self.runtime.controller.task_in_progress = True
+        allow_close(self.runtime.controller, moving=lambda: rig.closing and not rig.stopped,
+                    held=lambda: rig.stopped, verified=lambda: rig.supports_stop)
+        # A straight test footprint whose edge coincides with the old zone edge.
+        self.runtime._motion_geometry = lambda: ({}, NS(distance_mm=lambda x, y: max(0, ZONE.min_y - y)))
 
         async def fake_sleep(delay):
             rig.mono += delay
@@ -163,7 +176,7 @@ class DepartureRig:
 
     def publish_sample(self, *, dt_seconds: float = 0.0, new_map: bool = True) -> None:
         self.mono += dt_seconds
-        self.now += dt_seconds
+        self.now = round(self.now + dt_seconds, 6)
         self.sample_seq += 1
         stamp = dt.datetime.fromtimestamp(self.now, dt.timezone.utc)
         self.coordinator.properties_api.status.current_map = self.map_flag
@@ -177,7 +190,9 @@ class DepartureRig:
         }
         if new_map:
             self.map_updated_at = self.now
-            self.coordinator.last_map_position_update = stamp
+            publish_frame(self.coordinator, GaragePositionSample(
+                self.sample_seq, stamp, stamp, str(self.sample_seq), 'robot', self.map_flag,
+                self.state, self.x, self.y, 25696.0, 28439.0))
 
     async def tick(self) -> bool:
         return await self.runtime._sequence_step(False)
@@ -213,7 +228,9 @@ def test_hold_open_mode_never_closes_after_departure():
 
     async def run():
         await rig.tick()
-        rig.publish_sample(dt_seconds=30.0, new_map=True)
+        rig.publish_sample(dt_seconds=15.0, new_map=True)
+        await rig.tick()
+        rig.publish_sample(dt_seconds=15.0, new_map=True)
         await rig.tick()
 
     asyncio.run(run())
@@ -226,6 +243,8 @@ def test_hold_open_mode_never_closes_after_departure():
 ])
 def test_non_cleaning_states_never_close_and_reset_settle_timer(state):
     rig = DepartureRig()
+    expected = (['robot:app_pause', 'cover:open_cover', 'robot:app_resume']
+                if state in {'going_to_wash_the_mop', 'returning_home', 'docking'} else [])
 
     async def run():
         # Start accumulating while cleaning far away.
@@ -237,7 +256,7 @@ def test_non_cleaning_states_never_close_and_reset_settle_timer(state):
         rig.state = state
         rig.publish_sample(dt_seconds=6.0, new_map=True)
         await rig.tick()
-        assert rig.events == []
+        assert rig.events == expected
 
         # Returning to cleaning must wait a fresh 15 s.
         rig.state = 'cleaning'
@@ -245,10 +264,10 @@ def test_non_cleaning_states_never_close_and_reset_settle_timer(state):
         await rig.tick()
         rig.publish_sample(dt_seconds=10.0, new_map=True)
         await rig.tick()
-        assert rig.events == []
+        assert rig.events == expected
 
     asyncio.run(run())
-    assert rig.events == []
+    assert rig.events == expected
 
 
 def test_distance_below_1500mm_never_closes_and_resets_timer():
@@ -263,7 +282,7 @@ def test_distance_below_1500mm_never_closes_and_resets_timer():
         assert rig.events == []
 
         # Move to exactly 1500 mm: must wait a fresh 15 s from now.
-        rig.y = ZONE.min_y - DEPARTURE_CLOSE_MIN_DISTANCE_MM
+        rig.y = ZONE.min_y - DEPARTURE_CLOSE_MIN_DISTANCE_MM - 1  # 1 mm uncertainty
         rig.publish_sample(dt_seconds=1.0, new_map=True)
         await rig.tick()
         rig.publish_sample(dt_seconds=14.0, new_map=True)
@@ -335,7 +354,7 @@ def test_unconfirmed_close_holds_and_notifies_without_retrying():
         await rig.tick()
 
     asyncio.run(run())
-    assert rig.events == ['cover:close_cover']
+    assert rig.events == ['cover:close_cover', 'cover:stop_cover', 'robot:app_pause']
     assert rig.runtime.controller.held_at_door is True
     assert rig.runtime.controller.last_error == 'close_not_confirmed'
     assert len(rig.issues) == 1
@@ -352,8 +371,15 @@ def test_confirmed_door_sweep_distance_is_used_and_wrong_floor_refuses_close(mon
         def distance_mm(self, x, y):
             return self.dist
 
-    confirmation = {'map_reference': {'map_flag': 0}}
-    fake_store = NS(get_loaded=lambda duid: confirmation)
+    del rig.runtime._motion_geometry
+    confirmation = {'map_reference': {'map_flag': 0}, 'reviewed_dock': {'x': 25696, 'y': 28439}}
+    fake_store = NS(for_motion=lambda duid: confirmation)
+    rig.runtime._passage_bindings = lambda: ()
+    rig.coordinator.properties_api.map_content.raw_api_response = b'test'
+    def check_floor(conf, raw):
+        if conf['map_reference']['map_flag'] != rig.map_flag:
+            raise ValueError('wrong floor')
+    rig.runtime._require_passage_map_reference = check_floor
     from _garage_pkg import door_sweep_store
     monkeypatch.setattr(door_sweep_store, 'get_door_sweep_store', lambda hass: fake_store)
 
@@ -377,17 +403,36 @@ def test_confirmed_door_sweep_distance_is_used_and_wrong_floor_refuses_close(mon
     assert rig.runtime.departure_distance_mm() == pytest.approx(1600.0)
 
 
+@pytest.mark.parametrize('phase', ['held_at_door', 'blocked'])
 @pytest.mark.parametrize(('reason', 'message'), [
     ('robot_in_danger_zone', '红框'),
+    ('robot_in_the_way', '门口'),
+    ('robot_in_door_sweep', '门扇活动范围'),
     ('close_not_confirmed', '未确认全闭'),
-    ('close_aborted_robot_approaching', '急停柜门'),
+    ('close_aborted_robot_approaching', '靠近门口'),
+    ('close_protection_unverified', '制动'),
+    ('position_unverifiable', '位置'),
+    ('position_timeout', '超时'),
+    ('dock_clearance_unverified', '停靠'),
+    ('close_aborted_position_lost', '失去'),
+    ('close_stop_unverified', '无法确认柜门已停稳'),
+    ('clean_command_not_started', '未确认清扫启动'),
+    ('garage_task_active', '已有任务'),
+    ('clean_command_failed', '清扫指令执行失败'),
+    ('sequence_timeout', '流程超时'),
+    ('open_not_confirmed', '未确认全开'),
+    ('return_context_lost', '通行条件'),
+    ('pause_not_confirmed', '未确认暂停'),
+    ('unrecognized_error', '现场核对'),
 ])
-def test_departure_alert_describes_why_cleaning_stays_paused(reason, message):
+def test_garage_alert_does_not_claim_unconfirmed_device_actions(phase, reason, message):
     automation = load_garage_automation('roborock_garage_issue_notify.yaml')
     template = Template(automation['actions'][0]['then'][0]['data']['message'])
-    text = template.render(trigger=NS(event=NS(data={'reason': reason, 'phase': 'held_at_door'})))
+    text = template.render(trigger=NS(event=NS(data={'reason': reason, 'phase': phase})))
     assert message in text
-    assert '返航已暂停' not in text
+    assert reason in text and phase in text
+    for unverified in ('返航已暂停', '保持暂停', '已急停', '已暂停扫地机', '点一次「回基站」'):
+        assert unverified not in text
 
 
 @pytest.mark.parametrize(('reason', 'action_hint'), [
@@ -402,3 +447,4 @@ def test_return_reference_alert_explains_the_blocker_without_retry(reason, actio
     message = template.render(trigger=NS(event=NS(data={'reason': reason, 'phase': 'held_at_door'})))
     assert action_hint in message
     assert '点一次「回基站」' not in message
+    assert '机器人保持暂停' not in message

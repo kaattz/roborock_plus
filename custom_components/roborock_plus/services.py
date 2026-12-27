@@ -74,6 +74,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
         entity_domain=VACUUM_DOMAIN,
         schema=cv.make_entity_service_schema({
             vol.Required('preview_revision'): str,
+            vol.Optional('strategy'): vol.In(['parked_20_v1']),
             vol.Required('image_entity_id'): cv.entity_id,
             vol.Required('candidate_id'): str,
             vol.Optional('image_snapshot_id'): str,
@@ -90,6 +91,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
             vol.Required('candidate_id'): str,
             vol.Optional('image_snapshot_id'): str,
             vol.Required('heading_deg'): vol.Any(int, float),
+            vol.Optional('strategy'): vol.In(['parked_20_v1']),
             vol.Required('lateral_offset_mm'): vol.Any(int, float),
             vol.Required('alignment_confirmed'): _alignment_check,
         }),

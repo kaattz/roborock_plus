@@ -21,8 +21,10 @@ from types import SimpleNamespace as NS
 import pytest
 
 import garage_pkg_loader  # noqa: F401 - builds the package namespace
+from garage_verified import allow_close, publish_frame
 from _garage_pkg.garage_door import GarageControlError
 from _garage_pkg.garage_runtime import GarageRuntime
+from _garage_pkg.v1_map_position import GaragePositionSample
 
 
 class FakeStates:
@@ -113,13 +115,20 @@ class FakeCoordinator:
         # The zone is +/-10000; the robot must actually be outside it for
         # outside_danger_zone to be computed as true.
         self._position = NS(x=0.0, y=50000.0 if outside else 0.0)
+        stamp = dt.datetime.fromtimestamp(now, dt.timezone.utc)
         self.garage_status_sample = {
-            'request_started_at': dt.datetime.fromtimestamp(now, dt.timezone.utc),
-            'sampled_at': dt.datetime.fromtimestamp(now, dt.timezone.utc),
+            'request_started_at': stamp,
+            'sampled_at': stamp,
             'state': state, 'in_cleaning': 1 if state == 'cleaning' else 0,
             'in_returning': 1 if state == 'returning_home' else 0,
         }
-        self.last_map_position_update = dt.datetime.fromtimestamp(now, dt.timezone.utc)
+        if trusted:
+            publish_frame(self, GaragePositionSample(
+                int(now), stamp, stamp, str(now), self.duid, 0, state,
+                self._position.x, self._position.y, 0, 0,
+            ))
+        else:
+            self.garage_position_sample = None
 
 
 @pytest.fixture(autouse=True)
@@ -173,7 +182,7 @@ def build_runtime(*, opened=False, permission=True):
 
     def clock() -> float:
         ticks['n'] += 1
-        return float(ticks['n'])
+        return float(ticks['n']) * 0.05
 
     runtime = GarageRuntime(
         hass, coordinator, binding, store=None,
@@ -181,6 +190,8 @@ def build_runtime(*, opened=False, permission=True):
         clock=clock, utc=lambda: coordinator.now,
     )
     runtime.controller.clock = clock
+    runtime.controller.docked_clearance = lambda: None
+    allow_close(runtime.controller)
     # Test-only trustworthy position source; production V1 remains unverified.
     runtime.controller.passage_clearance = lambda: None
     runtime.controller.prepare_passage_clearance = None
@@ -254,6 +265,9 @@ def test_the_door_stays_open_while_the_robot_is_still_inside():
 def test_the_door_closes_once_the_robot_is_confirmed_outside():
     runtime, coordinator, services, _ = build_runtime(opened=True)
     runtime.controller.task_in_progress = True
+    # Independently verified straight door edge in this replay. A rectangle
+    # alone no longer provides the distance used to authorize closing.
+    runtime._motion_geometry = lambda: ({}, NS(distance_mm=lambda x, y: abs(y)))
     coordinator.properties_api.status = NS(current_map=0)
     coordinator.sample('cleaning', docked=False, outside=True)
 
@@ -281,8 +295,10 @@ def test_an_untrusted_position_does_not_close_the_door():
 
 # --- returning ---------------------------------------------------------------
 
-def test_a_return_pauses_then_opens_then_resumes():
-    runtime, coordinator, services, _ = build_runtime(opened=False)
+@pytest.mark.parametrize('opened', [False, True])
+def test_a_return_pauses_then_opens_then_resumes(opened):
+    runtime, coordinator, services, _ = build_runtime(opened=opened)
+    runtime.entry.options = {'garage_bindings': {coordinator.duid: dict(runtime.binding)}}
     coordinator.sample('returning_home', docked=False, outside=True)
     coordinator.properties_api.status = NS(current_map=0)
 
@@ -304,17 +320,19 @@ async def _noop():
     return None
 
 
-def test_a_return_with_an_open_door_needs_no_pause():
+def test_open_door_cannot_bypass_failed_return_pause():
     runtime, coordinator, services, _ = build_runtime(opened=True)
     coordinator.sample('returning_home', docked=False, outside=True)
     called = []
 
-    async def fake(name, params=None):
+    async def fake(name, params=None, **kwargs):
         called.append(name)
 
     runtime.async_control_command = fake
     asyncio.run(runtime._handle_return())
-    assert called == []
+    assert called == ['app_pause']
+    assert runtime.controller.held_at_door
+    assert not services.calls
 
 
 # --- final close -------------------------------------------------------------

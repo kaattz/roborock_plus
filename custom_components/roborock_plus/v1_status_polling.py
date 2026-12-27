@@ -13,8 +13,8 @@ MIN_V1_LOCAL_STATUS_POLL_INTERVAL = 1
 MAX_V1_LOCAL_STATUS_POLL_INTERVAL = 60
 
 
-async def _refresh_garage_status(status: Any) -> None:
-    """Require one explicit state and floor before adopting this RPC response."""
+async def _refresh_garage_status(status: Any, *, short_exit: bool = False) -> None:
+    """Validate raw status before the SDK can coerce a bad map field to floor 0."""
     from roborock import RoborockStateCode
     from roborock.devices.traits.v1.common import merge_trait_values
     from roborock.exceptions import RoborockException
@@ -24,11 +24,12 @@ async def _refresh_garage_status(status: Any) -> None:
     if not isinstance(record, dict) or type(record.get("state")) is not int:
         raise RoborockException("GET_STATUS did not return an explicit state and map")
     map_status = record.get("map_status", record.get("mapStatus"))
-    if (type(map_status) is not int or map_status < 0
-            or ("map_status" in record and "mapStatus" in record)):
+    missing = short_exit and map_status is None
+    if (("map_status" in record and "mapStatus" in record)
+            or (not missing and (type(map_status) is not int or map_status < 0))):
         raise RoborockException("GET_STATUS did not return one valid map status")
     decoded = status.converter.convert(record)
-    if decoded.state in (None, RoborockStateCode.unknown) or decoded.current_map is None:
+    if decoded.state in (None, RoborockStateCode.unknown) or (decoded.current_map is None and not short_exit):
         raise RoborockException("GET_STATUS returned an unknown state or map")
     if (decoded.state in (RoborockStateCode.charging, RoborockStateCode.charging_complete)
             and (decoded.in_cleaning is None or decoded.in_returning is None)):
@@ -39,7 +40,8 @@ async def _refresh_garage_status(status: Any) -> None:
 async def async_read_status(
     coordinator: Any, status: Any, *, now: Callable[[], datetime] = lambda: datetime.now(UTC),
     for_garage: bool = False,
-) -> datetime:
+    already_sampled: Callable[[], bool] | None = None,
+) -> datetime | None:
     """Read status, reconciling a query overtaken by this return's first pause."""
     from roborock.exceptions import RoborockException
 
@@ -47,13 +49,20 @@ async def async_read_status(
     if lock is None:
         coordinator._v1_status_read_lock = lock = asyncio.Lock()
     async with lock:
-        controller = getattr(getattr(coordinator, 'garage_runtime', None), 'controller', None)
+        # A scheduled poll can arrive while a dock check owns this lock.
+        # Only a routine poll may consume that result. Never retime its sample.
+        if not for_garage and already_sampled is not None and already_sampled():
+            return None
+        runtime = getattr(coordinator, 'garage_runtime', None)
+        controller = getattr(runtime, 'controller', None)
         for _ in range(2):
             pause = getattr(controller, 'return_pause_observation', None)
             floor = getattr(status, 'current_map', None)
             started = now()
             if for_garage:
                 await _refresh_garage_status(status)
+            elif getattr(runtime, 'observing_short_exit', False) is True:
+                await _refresh_garage_status(status, short_exit=True)
             else:
                 await status.refresh()
             # A response spanning the first paused observation cannot establish

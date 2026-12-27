@@ -14,8 +14,11 @@ reachable on the LAN, so the cadence is derived from the configured base URL.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from hashlib import sha256
 from typing import Any
 
 CONF_V1_MAP_POSITION_POLL_INTERVAL = "v1_map_position_poll_interval"
@@ -67,6 +70,82 @@ MAP_POSITION_IDLE_FLOOR = timedelta(seconds=60)
 # this from the sampling interval, so a fast self-hosted cadence could serve a
 # position several samples out of date while still calling it fresh.
 MAP_POSITION_MAX_AGE_INTERVALS = 2
+
+
+@dataclass(frozen=True, slots=True)
+class GaragePositionSample:
+    """Immutable observation of one map RPC, never a device capture timestamp."""
+
+    request_id: int
+    requested_at: datetime
+    completed_at: datetime
+    content_id: str
+    duid: str
+    map_flag: int
+    state: str
+    x: float
+    y: float
+    charger_x: float
+    charger_y: float
+
+
+@dataclass(frozen=True, slots=True)
+class DockPositionConflict:
+    """Diagnostic identity only. A disputed position cannot authorize motion."""
+
+    requested_at: datetime
+    completed_at: datetime
+    duid: str
+    map_flag: int
+
+
+def garage_position_from_frame(
+    raw: bytes, parsed: Any, *, request_id: int, requested_at: datetime,
+    completed_at: datetime, duid: str, map_flag: int, state: str, previous: bytes | None,
+) -> GaragePositionSample | None:
+    """Expose only usable coordinates to movement checks."""
+    result = assess_garage_frame(
+        raw, parsed, request_id=request_id, requested_at=requested_at, completed_at=completed_at,
+        duid=duid, map_flag=map_flag, state=state, previous=previous,
+    )
+    return result if isinstance(result, GaragePositionSample) else None
+
+
+def assess_garage_frame(
+    raw: bytes, parsed: Any, *, request_id: int, requested_at: datetime,
+    completed_at: datetime, duid: str, map_flag: int, state: str, previous: bytes | None,
+) -> GaragePositionSample | DockPositionConflict | None:
+    """Require one native frame and the SDK to agree on both original positions."""
+    from .door_sweep_map_reference import read_departure_positions
+    from .v1_position_trust import DEFAULT_DOCK_TOLERANCE, is_docked_state
+
+    try:
+        (x, y), (cx, cy) = read_departure_positions(raw)
+    except ValueError:
+        return None
+    position = getattr(parsed, "vacuum_position", None)
+    charger = getattr(parsed, "charger", None)
+    values = (getattr(position, "x", None), getattr(position, "y", None),
+              getattr(charger, "x", None), getattr(charger, "y", None))
+    if not all(type(v) in (float, int) for v in values) or values != (x, y, cx, cy):
+        return None
+    if is_docked_state(state) and math.hypot(x - cx, y - cy) > DEFAULT_DOCK_TOLERANCE:
+        # A stale map coordinate may be replaced for display only.
+        if state in ("charging", "charging_complete"):
+            return DockPositionConflict(requested_at, completed_at, duid, map_flag)
+        return None
+    # The validated V1 header includes an index and sequence. A change to
+    # those alone cannot establish a second independent map observation.
+    header_size = int.from_bytes(raw[2:4], "little")
+    payload = memoryview(raw)[header_size:]
+    if isinstance(previous, bytes) and payload == memoryview(previous)[header_size:]:
+        # The trait may already contain a frame from a display or service read.
+        return None
+    content_id = sha256(payload).hexdigest()
+    return GaragePositionSample(
+        request_id, requested_at, completed_at, content_id, duid, map_flag,
+        state, x, y, cx, cy,
+    )
 
 
 def get_map_position_intervals(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from functools import cached_property, lru_cache
 import math
 from typing import Any
 
@@ -94,30 +95,42 @@ class Sweep:
     _right: tuple[float, float]
     _parts: tuple[_Rectangle | _QuarterDisc, ...]
     radius_mm: float
+    parked_position: tuple[float, float] | None = None
 
     def _world(self, u: float, v: float) -> dict[str, float]:
         return {"x": self._center[0] + u * self._right[0] + v * self._forward[0],
                 "y": self._center[1] + u * self._right[1] + v * self._forward[1]}
 
-    @property
+    @cached_property
     def outside_clearance_mm(self) -> float:
         """Forward extent from the door plane, including body radius and safety margin."""
         return max(part.support(0, 1) for part in self._parts) + self.radius_mm
 
-    def distance_mm(self, x: float, y: float) -> float:
-        """Shortest distance in mm from (x, y) to the unexpanded door footprint."""
+    @property
+    def forward(self) -> tuple[float, float]:
+        """Reviewed unit vector pointing from the cabinet into the room."""
+        return self._forward
+
+    def local_mm(self, x: float, y: float) -> tuple[float, float]:
+        """Signed lateral and outward coordinates relative to the door centre."""
         dx = _finite(x, "position_x") - self._center[0]
         dy = _finite(y, "position_y") - self._center[1]
         u = dx * self._right[0] + dy * self._right[1]
         v = dx * self._forward[0] + dy * self._forward[1]
+        return u, v
+
+    def distance_mm(self, x: float, y: float) -> float:
+        """Shortest distance in mm from (x, y) to the unexpanded door footprint."""
+        u, v = self.local_mm(x, y)
         return min(part.distance(u, v) for part in self._parts)
+
+    def past_exit(self, x: float, y: float) -> bool:
+        """A point behind or beside the door can miss the sweep without exiting."""
+        return self.local_mm(x, y)[1] > self.outside_clearance_mm + EPSILON_MM
 
     def hits(self, x: float, y: float, *, uncertainty_mm: float = 0) -> bool:
         """True for overlap or contact; invalid positions never become safe."""
-        dx = _finite(x, "position_x") - self._center[0]
-        dy = _finite(y, "position_y") - self._center[1]
-        u = dx * self._right[0] + dy * self._right[1]
-        v = dx * self._forward[0] + dy * self._forward[1]
+        u, v = self.local_mm(x, y)
         extra = _finite(uncertainty_mm, "uncertainty_mm")
         if extra < 0:
             raise DoorSweepError("invalid_door_geometry", "uncertainty_mm")
@@ -233,17 +246,26 @@ def build_parked_door_sweep(binding: Mapping[str, Any], parked_position: Any,
     else:
         raise DoorSweepError('invalid_parked_position')
     anchor = tuple(_finite(value, 'parked_position') for value in anchor)
+    if type(y_down) is not bool:
+        raise DoorSweepError("invalid_door_geometry", "map_handedness")
+    physical = tuple((key, value) for key, value in parameters.items()
+                     if key not in ('door_heading_deg', 'door_lateral_offset_mm', 'dock_to_door_mm'))
+    return _parked_sweep(physical, anchor, reviewed['heading_deg'], reviewed['lateral_offset_mm'], y_down)
+
+
+@lru_cache(maxsize=32)
+def _parked_sweep(physical: tuple, anchor: tuple[float, float], heading: float,
+                  lateral: float, y_down: bool) -> Sweep:
+    """Share only validated static geometry. Map checks and permissions stay live."""
+    parameters = dict(physical)
     # Reuse only the analytic door shapes and native coordinate basis. These
     # derived legacy-shaped inputs never become persisted user measurements.
     geometry = {key: value for key, value in parameters.items()
                 if key not in ('geometry_schema', 'parked_body_to_door_gap_mm')}
     geometry.update(
-        door_heading_deg=reviewed['heading_deg'],
-        door_lateral_offset_mm=reviewed['lateral_offset_mm'],
+        door_heading_deg=heading,
+        door_lateral_offset_mm=lateral,
         dock_to_door_mm=parameters['parked_body_to_door_gap_mm'] + parameters['robot_diameter_mm'] / 2,
     )
     sweep = build_door_sweep(geometry, anchor, y_down=y_down)
-    # Do not expose obsolete charger measurements as schema-2 parameters.
-    physical = {key: value for key, value in parameters.items()
-                if key not in ('door_heading_deg', 'door_lateral_offset_mm', 'dock_to_door_mm')}
-    return replace(sweep, _parameters=physical)
+    return replace(sweep, _parameters=parameters, parked_position=anchor)

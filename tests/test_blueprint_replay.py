@@ -47,6 +47,8 @@ STARTED = "已开始清扫"
 FINISHED = "已完成"
 BROKEN = "清扫异常结束"
 NEVER_RAN = "未执行"
+STATUS = "sensor.memory_activity"
+OPTIONS = {"options": ["charging", "manual_mode", "segment_cleaning"]}
 
 
 def _inputs(retry_window: int = 30) -> dict:
@@ -133,6 +135,7 @@ async def _replay_with_states(scenario: str, retry_window: int | None) -> list[d
 
         def start_idle() -> None:
             set_state("vacuum.memory_robot", "docked")
+            set_state(STATUS, "charging", OPTIONS)
             set_state("binary_sensor.memory_task_active", "off")
             set_state(
                 "select.memory_intensity",
@@ -150,6 +153,7 @@ async def _replay_with_states(scenario: str, retry_window: int | None) -> list[d
                 return
             set_state("binary_sensor.memory_task_active", "on")
             set_state("vacuum.memory_robot", "cleaning")
+            set_state(STATUS, "segment_cleaning", OPTIONS)
 
             async def ending() -> None:
                 await asyncio.sleep(0.2)
@@ -193,7 +197,7 @@ async def _replay_with_states(scenario: str, retry_window: int | None) -> list[d
         await asyncio.wait_for(
             script.async_run(
                 {
-                    "device_entities_list": [],
+                    "device_entities_list": [STATUS],
                     "task_active_entity": "binary_sensor.memory_task_active",
                     "mop_intensity_entity": "select.memory_intensity",
                     "mop_route_entity": "",
@@ -252,6 +256,7 @@ async def _replay_twice() -> tuple[list[dict], list[dict]]:
 
             hass.states.async_set("vacuum.memory_robot", "docked")
             hass.states.async_set("binary_sensor.memory_task_active", "off")
+            hass.states.async_set(STATUS, "charging", OPTIONS)
             hass.states.async_set(
                 "select.memory_intensity",
                 "medium",
@@ -268,9 +273,11 @@ async def _replay_twice() -> tuple[list[dict], list[dict]]:
                 async def run_clean() -> None:
                     hass.states.async_set("binary_sensor.memory_task_active", "on")
                     hass.states.async_set("vacuum.memory_robot", "cleaning")
+                    hass.states.async_set(STATUS, "segment_cleaning", OPTIONS)
                     await asyncio.sleep(0.5)
                     hass.states.async_set("vacuum.memory_robot", "docked")
                     hass.states.async_set("binary_sensor.memory_task_active", "off")
+                    hass.states.async_set(STATUS, "charging", OPTIONS)
 
                 hass.async_create_task(run_clean())
 
@@ -298,7 +305,7 @@ async def _replay_twice() -> tuple[list[dict], list[dict]]:
                 log_exceptions=False,
             )
             run_vars = {
-                "device_entities_list": [],
+                "device_entities_list": [STATUS],
                 "task_active_entity": "binary_sensor.memory_task_active",
                 "mop_intensity_entity": "select.memory_intensity",
                 "mop_route_entity": "",

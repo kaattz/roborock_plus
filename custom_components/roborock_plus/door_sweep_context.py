@@ -306,6 +306,37 @@ def build_confirmed_passage_sweep(*, binding: Mapping[str, Any], confirmation: M
     return sweep
 
 
+def upgrade_v2_confirmation(*, confirmation: dict, duid: str, binding: Mapping[str, Any],
+                            map_flag: int, image_entity_id: str | None, zone: Any) -> dict:
+    """Re-sign only the original reviewed geometry after checking the entire v2 identity."""
+    from .door_sweep_map_reference import _CELL_MM
+    from .garage_config import DoorSweepError
+    from .return_wall_shadow import validate_return_baseline
+
+    if confirmation.get('passage_reference_version') != 2 or zone is None:
+        raise DoorSweepError('door_reference_review_required')
+    identity = dict(binding=binding, duid=duid, map_flag=map_flag)
+    sweep = build_confirmed_passage_sweep(
+        **identity, confirmation=confirmation, image_entity_id=image_entity_id, zone=zone)
+    record = {k: v for k, v in confirmation.items()
+              if k not in ('source_revision', 'image_snapshot_id', 'coordinate_revision')}
+    record['passage_reference_version'] = PASSAGE_REFERENCE_VERSION
+    record['revision'] = physical_revision(
+        duid=duid, cover_entity_id=binding['cover_entity_id'], map_flag=map_flag,
+        parked_position=record['parked_position'], reviewed_dock=record['reviewed_dock'],
+        placement=record['placement'], parameters=sweep.parameters, map_reference=record['map_reference'])
+    if 'return_wall_reference' in record:
+        reference = record['return_wall_reference']
+        validate_return_baseline(reference, confirmation)
+        # The legacy signature covers P, but not the quadrant origin derived from P.
+        if reference['center'] != [round(value / _CELL_MM) for value in sweep.parked_position]:
+            raise DoorSweepError('geometry_confirmation_changed')
+        record['return_wall_reference'] = {**reference, 'revision': record['revision']}
+    if build_confirmed_passage_sweep(**identity, confirmation=record) != sweep:
+        raise DoorSweepError('geometry_confirmation_changed')
+    return record
+
+
 def build_preview(*, binding: Mapping[str, Any], duid: str, map_flag: Any,
                   map_data: Any, image_entity_id: str | None, calibration: Any,
                   image_meta: Any = None, source_verified: bool = True, zone: Any = None,

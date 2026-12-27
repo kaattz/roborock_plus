@@ -21,6 +21,7 @@ import pytest
 
 import garage_pkg_loader  # noqa: F401 - builds the package namespace
 from _garage_pkg.garage_door import GarageControlError, GarageController
+from garage_verified import allow_close, replay_departure
 
 
 class Rig:
@@ -67,6 +68,7 @@ class Rig:
         return NS(
             state=self.state, docked=self.docked, outside_danger_zone=self.outside,
             position_trusted=self.trusted, fresh=self.fresh,
+            task_active=True if self.state == 'cleaning' else None,
             sample_id=self.sample_id, sample_started_utc=self.sample_id,
         )
 
@@ -85,7 +87,7 @@ class Rig:
         async def instant(_delay):
             return None
 
-        return GarageController(
+        controller = GarageController(
             binding={
                 'open_source': self.open_source,
                 'close_source': self.close_source,
@@ -108,6 +110,9 @@ class Rig:
             sleep=instant,
             departure_distance_mm=lambda: self.departure_distance,
         )
+        controller.docked_clearance = lambda: None
+        allow_close(controller)
+        return controller
 
 
 # --- proactive opening -------------------------------------------------------
@@ -182,6 +187,7 @@ def test_there_is_no_reset_entry_at_all():
 def test_closing_happens_only_after_the_robot_is_confirmed_outside():
     rig = Rig(opened=True)
     controller = rig.build()
+    replay_departure(controller, lambda: rig.now)
     rig.state = 'cleaning'
     rig.outside = False
     assert asyncio.run(controller.update_after_departure()) is False
@@ -192,6 +198,7 @@ def test_outside_alone_cannot_close_without_distance_and_settle():
     rig = Rig(opened=True)
     rig.departure_distance = None
     controller = rig.build()
+    replay_departure(controller, lambda: rig.now)
     rig.state = 'cleaning'
     rig.outside = True
     rig.docked = False
@@ -206,6 +213,7 @@ def test_outside_alone_cannot_close_without_distance_and_settle():
 def test_an_untrusted_position_does_not_authorise_closing():
     rig = Rig(opened=True)
     controller = rig.build()
+    replay_departure(controller, lambda: rig.now)
     rig.state = 'cleaning'
     rig.outside = True
     rig.docked = False
@@ -223,6 +231,7 @@ def test_a_docked_robot_never_counts_as_outside_even_if_the_flag_says_so():
     """
     rig = Rig(opened=True)
     controller = rig.build()
+    replay_departure(controller, lambda: rig.now)
     rig.state = 'cleaning'
     rig.outside = True      # flag says outside
     rig.docked = True       # but the robot is on its dock
@@ -241,6 +250,7 @@ def test_the_family_permission_blocks_closing():
     rig = Rig(opened=True)
     rig.permit_close = False
     controller = rig.build()
+    replay_departure(controller, lambda: rig.now)
     rig.state = 'cleaning'
     rig.outside = True
     rig.docked = False
@@ -305,7 +315,7 @@ def test_resuming_without_an_observed_pause_is_refused():
         'must not resume: the robot may still be moving and the door never opened')
 
 
-def test_an_already_open_door_needs_no_pause_on_return():
+def test_an_already_open_door_still_requires_pause_open_and_resume():
     rig = Rig(opened=True)
     controller = rig.build()
     rig.state, rig.docked = 'returning_home', False
@@ -313,12 +323,16 @@ def test_an_already_open_door_needs_no_pause_on_return():
 
     async def pause():
         order.append('pause')
+        rig.observe('paused')
 
     async def resume():
+        assert rig.calls == ['open']
         order.append('resume')
+        rig.observe('returning_home')
 
     asyncio.run(controller.update_returning(pause=pause, resume=resume))
-    assert order == []
+    assert order == ['pause', 'resume']
+    assert rig.calls == ['open']
 
 
 # --- final close -------------------------------------------------------------

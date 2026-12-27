@@ -59,9 +59,11 @@ def test_garage_services_register_on_vacuum_without_force_schema():
     scope["async_setup_services"](object())
     registered = {args[2]: kwargs for args, kwargs in calls}
     assert set(registered['confirm_door_sweep']['schema']) == {
-        'preview_revision', 'image_entity_id', 'candidate_id', 'physical_checked', 'draft_id', 'image_snapshot_id'}
+        'preview_revision', 'image_entity_id', 'candidate_id', 'physical_checked', 'draft_id', 'image_snapshot_id', 'strategy'}
     assert set(registered['preview_door_sweep']['schema']) == {
-        'candidate_id', 'heading_deg', 'lateral_offset_mm', 'alignment_confirmed', 'image_snapshot_id'}
+        'candidate_id', 'heading_deg', 'lateral_offset_mm', 'alignment_confirmed', 'image_snapshot_id', 'strategy'}
+    for name in ('preview_door_sweep', 'confirm_door_sweep'):
+        assert registered[name]['schema']['strategy'] == ['parked_20_v1']
     assert registered['preview_door_sweep']['supports_response'] == 'only'
     assert registered['preview_door_sweep']['func'] == 'async_preview_door_sweep'
     for name in ("request_garage_close", "request_garage_open", "reset_garage_control"):

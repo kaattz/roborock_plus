@@ -50,7 +50,7 @@ def read_the_missing_attribute_again(runtime: str, door: str, config: str) -> tu
     satisfied, and the loop can only time out -- exactly what happened.
     """
     return runtime.replace(
-        "            if self.controller.controlled_exit_arrived(target):\n",
+        "            if after_dispatch and self.controller.controlled_exit_arrived(target):\n",
         "            position = getattr(self.controller.robot, 'position', None)\n"
         "            x = getattr(position, 'x', None)\n"
         "            y = getattr(position, 'y', None)\n"
@@ -94,8 +94,8 @@ def let_a_failed_exit_vanish(runtime: str, door: str, config: str) -> tuple[str,
     ), door, config
 
 
-def leave_the_sequence_flag_set(runtime: str, door: str, config: str) -> tuple[str, str, str]:
-    """Tidy up the door but keep claiming a clean owns it."""
+def sync_while_still_owned(runtime: str, door: str, config: str) -> tuple[str, str, str]:
+    """Keep the inner failure handler from syncing the phase before publishing."""
     return runtime.replace(
         "        self.controller.task_in_progress = False\n"
         "        self.controller.last_error = reason\n",
@@ -103,11 +103,21 @@ def leave_the_sequence_flag_set(runtime: str, door: str, config: str) -> tuple[s
     ), door, config
 
 
+def leave_the_sequence_flag_set(runtime: str, door: str, config: str) -> tuple[str, str, str]:
+    """Break the outer dispatch rollback, even if inner GOTO cleanup succeeded."""
+    return runtime.replace(
+        "            controller.task_in_progress = previous_owner\n"
+        "            raise\n",
+        "            controller.task_in_progress = True\n"
+        "            raise\n",
+    ), door, config
+
+
 def swallow_the_failure_event(runtime: str, door: str, config: str) -> tuple[str, str, str]:
     """Settle the state but tell nobody."""
     return runtime.replace(
-        "        self._sync_phase_with_door()\n        self.notify(reason)\n",
-        "        self._sync_phase_with_door()\n",
+        "            self._dock_issue = reason\n        self.notify(reason)\n",
+        "            self._dock_issue = reason\n",
     ), door, config
 
 
@@ -124,8 +134,8 @@ def close_on_failed_goto(runtime: str, door: str, config: str) -> tuple[str, str
 def skip_controlled_exit(runtime: str, door: str, config: str) -> tuple[str, str, str]:
     """Skip the controlled exit completely before starting a clean."""
     return runtime.replace(
-        "        if name in _CONTROLLED_EXIT_COMMANDS and self._should_controlled_exit(name):\n",
-        "        if False:\n",
+        "            elif name in _CONTROLLED_EXIT_COMMANDS and self._should_controlled_exit(name):\n",
+        "            elif False:\n",
     ), door, config
 
 
@@ -201,7 +211,6 @@ def build_the_target_from_coordinates(runtime: str, door: str, config: str) -> t
     this would die with a KeyError rather than drive somewhere wrong.
     """
     return runtime.replace(
-        "        distance = self._controlled_exit_distance()\n"
         "        geometry = self._exit_geometry()\n"
         "        if distance is None or geometry is None:\n"
         "            raise GarageControlError('exit_target_unavailable')\n",
@@ -210,7 +219,6 @@ def build_the_target_from_coordinates(runtime: str, door: str, config: str) -> t
         "                'direction': 'north',\n"
         "                'distance_mm': 0,\n"
         "                'timeout': float(self.binding['controlled_exit_timeout_seconds'])}\n"
-        "        distance = self._controlled_exit_distance()\n"
         "        geometry = self._exit_geometry()\n"
         "        if distance is None or geometry is None:\n"
         "            raise GarageControlError('exit_target_unavailable')\n",
@@ -267,6 +275,7 @@ MUTATIONS = [
     ("a single sample is treated as arrival", forget_the_settle),
     ("a failed GOTO closes before the robot is confirmed stopped", close_on_failed_goto),
     ("a failed exit raises and settles nothing", let_a_failed_exit_vanish),
+    ("a failed exit publishes while the sequence still owns the phase", sync_while_still_owned),
     ("a failed exit leaves the sequence flag set", leave_the_sequence_flag_set),
     ("a failed exit fires no garage_issue event", swallow_the_failure_event),
     ("controlled exit is skipped before starting a clean", skip_controlled_exit),
@@ -289,7 +298,7 @@ MUTATIONS = [
 
 def _run_tests(workspace: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, "-m", "pytest", *TESTS, "-q", "-p", "no:cacheprovider"],
+        [sys.executable, "-B", "-m", "pytest", *TESTS, "-q", "-p", "no:cacheprovider"],
         cwd=workspace, capture_output=True, text=True, timeout=TIMEOUT_SECONDS,
     )
 
@@ -357,9 +366,13 @@ def main() -> int:
                 print(f"CAUGHT        {name}  (timed out)", flush=True)
                 caught += 1
                 continue
-            if result.returncode != 0:
+            if result.returncode == 1 and "FAILED " in result.stdout:
                 print(f"CAUGHT        {name}", flush=True)
                 caught += 1
+            elif result.returncode != 0:
+                print(f"SETUP FAILED  {name}  (pytest exit {result.returncode})")
+                print(result.stdout + result.stderr, flush=True)
+                escaped.append(name)
             else:
                 print(f"ESCAPED       {name}", flush=True)
                 escaped.append(name)

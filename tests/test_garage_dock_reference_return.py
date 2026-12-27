@@ -37,7 +37,7 @@ def reviewed_garage(monkeypatch, *, saved_at=123):
     ("clear", None), ("inside", "robot_in_door_sweep"), ("near", None),
     ("cached_near", None), ("reply_near", None),
     ("opening_near", None),
-    ("large_drift", None), ("duplicate_dock", None),
+    ("large_drift", None), ("duplicate_dock", "position_unverifiable"),
     ("converter_dock_mismatch", None),
 ])
 def test_reconfirmed_return_uses_fixed_door_despite_marker_drift(monkeypatch, manual, current_save, scenario, reason):

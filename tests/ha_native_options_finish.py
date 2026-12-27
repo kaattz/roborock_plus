@@ -171,3 +171,73 @@ def test_real_options_manager_finishes_with_one_existing_listener_reload(route):
             remove_listener()
 
     asyncio.run(exercise())
+
+
+def test_native_exit_authorization_is_written_once_in_the_locked_callback():
+    """Use the native schema and flow manager with an in-memory garage and reload."""
+    from test_options_ui import _valid_garage
+
+    async def exercise():
+        integration = importlib.import_module(PACKAGE)
+        flow_module = importlib.import_module(f"{PACKAGE}.config_flow")
+        with TemporaryDirectory() as directory:
+            hass = HomeAssistant(directory)
+            hass.config_entries = ConfigEntries(hass, {})
+            binding = dict(_valid_garage(), controlled_exit_enabled=True,
+                           controlled_exit_distance_mm=630, controlled_exit_timeout_seconds=120)
+            previous = {"garage_control_version": 1, "garage_bindings": {"robot": binding}}
+            entry = ConfigEntry(
+                version=1, minor_version=1, domain="roborock_plus", title="Memory robot",
+                source=SOURCE_USER, data={}, options=previous, unique_id="memory-account",
+                discovery_keys=MappingProxyType({}), subentries_data=(),
+            )
+            events = []
+
+            async def change(action, revision, save):
+                assert action == "arm" and revision == "xyz"
+                save(dict(binding, exit_verification_pending=True))
+                assert entry.options["garage_bindings"]["robot"]["exit_verification_pending"]
+                events.append("saved")
+
+            old = SimpleNamespace(
+                exit_clearance=lambda: {
+                    "mode": "legacy", "supervision": "none", "geometry_valid": True,
+                    "permitted": False, "revision": "xyz", "target": {"x": 12, "y": 42},
+                },
+                async_exit_options=change, shutdown=lambda: events.append("shutdown"),
+                notify=events.append,
+            )
+            coordinator = SimpleNamespace(
+                duid="robot", device=SimpleNamespace(name="Robot"), garage_runtime=old,
+            )
+            entry.runtime_data = SimpleNamespace(v1=[coordinator])
+            hass.config_entries._entries[entry.entry_id] = entry
+            hass.data["roborock_plus_options_snapshot"] = {entry.entry_id: deepcopy(previous)}
+
+            async def reload(entry_id):
+                assert entry_id == entry.entry_id
+                events.append("reload")
+                coordinator.garage_runtime = SimpleNamespace(finish_exit_reload=events.append)
+                return True
+
+            hass.config_entries.async_reload = reload
+            remove_listener = entry.add_update_listener(integration._async_options_updated)
+            flow = flow_module.RoborockOptionsFlowHandler(entry)
+            flow.hass = hass
+            flow.handler = entry.entry_id
+            flow.flow_id = "isolated-exit-options"
+            flow.context = {}
+            select = await flow.async_step_garage_select()
+            review = await flow.async_step_garage_select(
+                select["data_schema"]({"duid": "robot", "review_exit": True})
+            )
+            result = await flow.async_step_garage_exit(
+                review["data_schema"]({"action": "arm", "physical_checked": True})
+            )
+            assert result["type"] is FlowResultType.CREATE_ENTRY and result["data"] is None
+            await hass.config_entries.options.async_finish_flow(flow, result)
+            await hass.async_block_till_done()
+            assert events == ["saved", "shutdown", "reload", old]
+            remove_listener()
+
+    asyncio.run(exercise())

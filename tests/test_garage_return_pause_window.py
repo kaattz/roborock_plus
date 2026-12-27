@@ -30,6 +30,7 @@ def test_pause_deadline_starts_at_dispatch(monkeypatch, manual, ack_delay, first
     c = runtime.controller
     origin = robot.now
     c.clock = lambda: robot.now - origin
+    c.sleep = robot.advance
     c.PAUSE_CONFIRM_POLL_SECONDS = 0  # each scripted status query advances the clock
     send = runtime.coordinator.properties_api.command.send
     read_status = runtime.coordinator.async_read_garage_status
@@ -114,7 +115,8 @@ def test_first_device_push_wakes_next_query_and_does_not_authorize(monkeypatch, 
     runtime, robot = rig.runtime, rig.robot
     c = runtime.controller
     c.PAUSE_CONFIRM_POLL_SECONDS = 30
-    c.clock = lambda: asyncio.get_running_loop().time()
+    c.clock = lambda: robot.now
+    c.sleep = robot.advance
     status, _ = wire_live_status(rig)
     first = asyncio.Event()
     finish_first = asyncio.Event()
@@ -170,6 +172,7 @@ def test_pause_push_compared_with_accepted_status_request_start(monkeypatch, req
     runtime, robot = rig.runtime, rig.robot
     origin = robot.now
     runtime.controller.clock = lambda: robot.now - origin
+    runtime.controller.sleep = robot.advance
     status, _ = wire_live_status(rig)
     read_status = runtime.coordinator.async_read_garage_status
     requests = []

@@ -301,7 +301,7 @@ def test_observed_motion_then_pause_cannot_revive_position_permission(monkeypatc
     assert not rig.runtime.controller._pause_owned
 
 
-@pytest.mark.parametrize('target', ['options', 'runtime', 'controller'])
+@pytest.mark.parametrize('target', ['options', 'runtime', 'controller', 'all'])
 @pytest.mark.parametrize('key,value', [('enabled', False), ('cover_entity_id', 'cover.other'),
                                      ('open_contact', 'binary_sensor.other')])
 @pytest.mark.parametrize('when', ['reading', 'opening'])
@@ -310,7 +310,9 @@ def test_complete_binding_change_revokes_permission(monkeypatch, target, key, va
     async def change():
         bindings = {'options': rig.runtime.entry.options['garage_bindings']['robot'],
                     'runtime': rig.runtime.binding, 'controller': rig.runtime.controller.binding}
-        bindings[target][key] = value
+        # All current views can agree on a new door while the snapshot is for the old one.
+        for current in bindings.values() if target == 'all' else [bindings[target]]:
+            current[key] = value
     if when == 'reading':
         rig.before_response = change
     else:

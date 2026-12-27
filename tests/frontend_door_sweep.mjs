@@ -385,4 +385,182 @@ assert.match(savedPanel, /<details id="door-recalibrate-details" class="setup-st
 assert.doesNotMatch(savedPanel, /<details id="door-recalibrate-details"[^>]*open/);
 assert.match(confirmedSaved._doorReason('parked_candidate_too_far'), /不影响已保存的防撞保护/);
 
+// The default is a view preference only. It cannot manufacture a new candidate.
+assert.notEqual(confirmedSaved._doorMapView().transform, 'none', 'saved geometry starts in close view');
+assert.equal(confirmedSaved._canConfirmDoorSweep(), false);
+assert.equal(guided._doorMapView().transform, 'none', 'start a new calibration on the whole map');
+const viewActions = listen(confirmedSaved);
+viewActions['toggle-door-map-focus:click']();
+confirmedSaved._render();
+assert.equal(confirmedSaved._doorMapView().transform, 'none', 'HA redraw must respect manual whole view');
+viewActions['zone-overview:click']();
+assert.notEqual(confirmedSaved._doorMapView().transform, 'none', 'overview returns to the saved close view');
+confirmedSaved._contextImageUrl = '/old.png';
+assert.equal(confirmedSaved._doorMapView(), null, 'do not focus a mismatched saved image');
+assert.equal(confirmedSaved._doorSweepSvg(), '', 'suppress geometry on a different image');
+assert.doesNotMatch(confirmedSaved._doorSweepPanel(), /当前防撞设置已生效/);
+assert.match(confirmedSaved._doorSweepPanel(), /重新加载/);
+confirmedSaved._contextImageUrl = '/map.png';
+confirmedSaved._context.door_sweep.image_entity_id = 'image.other';
+assert.equal(confirmedSaved._doorMapView(), null, 'saved location belongs to a specific map');
+confirmedSaved._context.door_sweep.image_entity_id = 'image.test';
+confirmedSaved._context.door_sweep.status = 'invalid';
+assert.equal(confirmedSaved._doorMapView(), null, 'invalid coordinates cannot anchor a saved close view');
+assert.doesNotMatch(confirmedSaved._doorSweepPanel(), /当前防撞设置已生效/);
+
+const anchored = editor();
+const sweep = anchored._context.door_sweep;
+Object.assign(sweep, { confirmed: true, status: 'ready' });
+// This fixture maps (30, 90) to the middle of the 200 x 100 photo.
+sweep.geometry = { center: { x: 30, y: 90 }, radius_mm: 10,
+  direction_line: [{ x: 30, y: 90 }, { x: 35, y: 90 }] };
+Object.assign(sweep.parked_candidate, { x: 30, y: 65 });
+const { left, size } = anchored._doorMapView().viewport;
+assert.ok(Math.abs(left + size / 2 - 50) < 0.001, 'center on the saved door, not a new parked sample');
+assert.ok(left <= 32.5, 'keep the complete parked clearance ring in frame');
+assert.doesNotMatch(anchored._doorSweepSvg(), /data-layer="placement-arrow"/, 'only one arrow per preview');
+anchored._selectingDoorDirection = true;
+const selecting = anchored._doorMapView().viewport;
+assert.ok(Math.abs(selecting.left + selecting.size / 2 - 37.5) < 0.001, 'select around the current candidate');
+
+function clearanceEditor(mode = 'legacy') {
+  const e = editor();
+  e._loadedSources = true;
+  e._context.door_sweep.parameters = completeParameters;
+  e._context.exit_clearance = {
+    mode, revision: 'preview-1', review_revision: 'candidate-1',
+    target: { x: 55, y: 60 }, legacy_target: { x: 52, y: 56 },
+    reason: 'exit_bounds_unverified', permitted: false, geometry_valid: true,
+    buffer_mm: 215, supervision: 'none',
+  };
+  return e;
+}
+
+{
+  const e = clearanceEditor();
+  const panel = e._doorSweepPanel();
+  assert.match(panel, /候选仅供比较/, 'never confuse a candidate with an active target');
+  assert.match(panel, /相差 5 mm/);
+  assert.match(panel, /preview-1/);
+  assert.match(panel, /candidate-1/);
+  assert.match(panel, /核对出库目标和模式/);
+  assert.match(panel, /原标定/);
+  assert.match(panel, /误差/);
+  assert.match(panel, /legacy-zone-tools/);
+  assert.match(e._doorSweepSvg(), /data-layer="exit-target" cx="70" cy="75"/, 'project the backend target on the selected map');
+  assert.match(e._doorLegend(), /候选停车点/);
+  e._context.exit_clearance.target = null;
+  assert.doesNotMatch(e._doorSweepSvg(), /exit-target/, 'never infer a target from the old distance');
+  e._context.exit_clearance.reason = '<script>';
+  assert.doesNotMatch(e._doorSweepPanel(), /<script>/);
+}
+{
+  const e = clearanceEditor();
+  Object.assign(e._context.exit_clearance, {cabinet_configured: true, revision: null});
+  assert.match(e._exitPanel(), /按防撞范围计算/);
+  assert.doesNotMatch(e._exitPanel(), /红框模式|原停车点/);
+  assert.match(e._doorSweepSvg(), /data-layer="exit-target" cx="66" cy="72"/);
+  assert.match(e._doorLegend(), /出柜停车点/);
+  Object.assign(e._context.exit_clearance, {legacy_target: null, revision: 'other'});
+  assert.doesNotMatch(e._doorSweepSvg(), /exit-target/);
+}
+{
+  const e = clearanceEditor();
+  e.hass = {...e._hass, states:{...e._hass.states,
+    'vacuum.test':{attributes:{exit_clearance:{...e._context.exit_clearance,legacy_target:null}}}}};
+  assert.doesNotMatch(e._doorSweepPanel(), /相差 5 mm/, 'a changed legacy target invalidates the displayed comparison');
+}
+{
+  const {e, calls, drag} = zoneEditor();
+  drag();
+  e._context.exit_clearance = clearanceEditor('sweep')._context.exit_clearance;
+  assert.doesNotMatch(e._doorSweepPanel(), /legacy-zone-tools|preview-door-sweep|preview-fixed-sweep/);
+  assert.match(e._doorSweepPanel(), /无框模式/);
+  await e._clearZone();
+  await e._saveDraft();
+  assert.equal(calls.length, 0, 'sweep mode refuses latent manual zone handlers');
+}
+{
+  const e = clearanceEditor();
+  e._physicalChecked = true;
+  e.hass = {...e._hass, states:{...e._hass.states,
+    'vacuum.test':{attributes:{exit_clearance:{...e._context.exit_clearance,revision:'preview-2'}}}}};
+  assert.equal(e._canConfirmDoorSweep(), false, 'a replaced exit revision invalidates the pending physical review');
+  assert.doesNotMatch(e._doorSweepSvg(), /exit-target/);
+  assert.match(e._doorSweepPanel(), /已过期/);
+}
+{
+  const e = clearanceEditor(), previews = [], saves = [];
+  delete e._context.safe_zone;
+  assert.match(e._doorSweepPanel(), /preview-fixed-sweep/);
+  e._callService = async (...args) => {
+    previews.push(args);
+    const result = previewResponse('fixed-preview');
+    result.response['vacuum.test'].door_sweep.strategy = 'parked_20_v1';
+    return result;
+  };
+  e._hass.callService = async (...args) => saves.push(args);
+  e._loadContext = async () => {};
+  await e._previewDoorSweep(true);
+  assert.equal(previews[0][3].strategy, 'parked_20_v1');
+  assert.match(e._doorSweepPanel(), /保存无框候选/);
+  assert.doesNotMatch(e._doorSweepSvg(), /exit-target/, 'a new placement must not inherit an older target');
+  await e._confirmDoorSweep();
+  assert.equal(saves.length, 0);
+  e._physicalChecked = true;
+  await e._confirmDoorSweep();
+  assert.equal(saves[0][1], 'confirm_door_sweep');
+  assert.equal(saves[0][2].strategy, 'parked_20_v1', 'save the fixed review separately from legacy geometry');
+  assert.equal(saves[0][2].preview_revision, 'fixed-preview');
+  assert.equal(saves[0][2].candidate_id, 'candidate-a');
+  assert.equal('exit_clearance_mode' in saves[0][2], false);
+}
+{
+  const e = clearanceEditor();
+  e._callService = async () => previewResponse('legacy-preview');
+  await e._previewDoorSweep(true);
+  assert.equal(e._context.door_sweep.preview_revision, null, 'a fixed request must reject a legacy reply');
+  assert.equal(e._canConfirmDoorSweep(), false);
+}
+for (const mode of ['sweep', 'armed', 'locked']) {
+  const e = clearanceEditor(mode === 'sweep' ? 'sweep' : 'legacy');
+  if (mode !== 'sweep') e._context.exit_clearance.supervision = mode;
+  assert.doesNotMatch(e._doorSweepPanel(), /id="preview-fixed-sweep"|id="confirm-door-sweep"/);
+  e._context.door_sweep.strategy = 'parked_20_v1';
+  assert.equal(e._canConfirmDoorSweep(), false, 'active modes lock the fixed candidate');
+  assert.equal(e._canPlaceDoor(), false);
+  if (mode === 'armed') assert.match(e._doorSweepPanel(), /5 分钟/);
+  if (mode === 'sweep') assert.match(e._doorSweepPanel(), /自动关门未授权/);
+  if (mode !== 'sweep') assert.doesNotMatch(e._doorSweepPanel(), /候选仅供比较/);
+}
+{
+  const e = clearanceEditor('sweep');
+  e._context.exit_clearance.auto_close = true;
+  e._context.exit_clearance.permitted = true;
+  e._context.exit_clearance.reason = null;
+  assert.match(e._doorSweepPanel(), /自动关门已单独授权/);
+  e.hass = {...e._hass, states:{...e._hass.states,
+    'vacuum.test':{attributes:{exit_clearance:{...e._context.exit_clearance,target:null}}}}};
+  assert.doesNotMatch(e._doorSweepSvg(), /exit-target/, 'live removal of a target revokes its marker');
+  assert.match(e._doorSweepPanel(), /已过期/);
+}
+{
+  const e = clearanceEditor();
+  e._callService = async () => {
+    const result = previewResponse('fixed-preview');
+    result.response['vacuum.test'].door_sweep.strategy = 'parked_20_v1';
+    return result;
+  };
+  await e._previewDoorSweep(true);
+  e._physicalChecked = true;
+  e._hass.callService = async () => {
+    e.hass = {...e._hass, states:{...e._hass.states,
+      'vacuum.test':{attributes:{exit_clearance:{...e._context.exit_clearance,revision:'fresh'}}}}};
+  };
+  let read = false;
+  e._loadContext = async () => { read = true; };
+  await e._confirmDoorSweep();
+  assert.equal(read, true, 'an HA update during save must not cancel the subsequent reload');
+}
+
 console.log('door sweep frontend tests passed');

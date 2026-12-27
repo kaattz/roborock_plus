@@ -274,10 +274,8 @@ MUTATIONS = (
     ),
     Mutation(
         'held_close_bypass', 'garage_door.py',
-        "        if self.held_at_door or self.manual_return_waiting():\n"
-        "            raise GarageControlError('return_continue_required')\n",
-        "        if self.manual_return_waiting():\n"
-        "            raise GarageControlError('return_continue_required')\n",
+        "if self.held_at_door or self.manual_return_waiting() or self._closing:",
+        "if self.manual_return_waiting() or self._closing:",
         (GATE + '::test_held_robot_cannot_be_closed_out_by_old_reactive_paths[close_door]',),
     ),
     Mutation(
@@ -291,6 +289,18 @@ MUTATIONS = (
         '                    self._require_passage_map_reference(confirmation, response, expected_added_at=map_added_at)\n',
         '                    pass\n',
         ('tests/test_door_sweep_reference_flow.py::test_return_uses_walls_from_post_pause_response[automatic-response_walls]',),
+    ),
+    Mutation(
+        'let_wall_similarity_veto_v3_return', 'return_wall_shadow.py',
+        'if v3 and isinstance(err, _WallCheckFailure) and str(err) in (',
+        'if False and isinstance(err, _WallCheckFailure) and str(err) in (',
+        ('tests/test_return_wall_shadow.py::test_boundary_uses_reviewed_walls_and_path_on_both_return_entries',),
+    ),
+    Mutation(
+        'ignore_dock_drift_without_extended_reference', 'return_wall_shadow.py',
+        'if drift > MAX_DOCK_DRIFT_MM:',
+        'if False:',
+        ('tests/test_return_wall_shadow.py::test_v3_without_extended_reference_checks_dock_even_when_walls_change',),
     ),
     Mutation(
         'omit_map_alignment_error_at_door', 'garage_runtime.py',
@@ -421,45 +431,44 @@ MUTATIONS = (
     ),
     Mutation(
         'departure_ignores_hold_open_mode', 'garage_door.py',
-        "        if self.binding.get('task_door_mode') == 'hold_open':\n",
-        "        if False:\n",
+        "if (self.binding.get('task_door_mode') == 'hold_open' or self.held_at_door",
+        "if (self.held_at_door",
         ('tests/test_garage_departure_map.py::test_hold_open_mode_never_closes_after_departure',),
+        also=(("or self.binding.get('task_door_mode') == 'hold_open'", "or False"),),
     ),
     Mutation(
         'departure_ignores_1500mm_distance', 'garage_door.py',
-        "                or distance < DEPARTURE_CLOSE_MIN_DISTANCE_MM\n",
-        "                or False\n",
+        "return moving or distance >= DEPARTURE_CLOSE_MIN_DISTANCE_MM",
+        "return True",
         ('tests/test_garage_departure_map.py::test_distance_below_1500mm_never_closes_and_resets_timer',),
     ),
     Mutation(
-        'departure_ignores_15s_settle', 'garage_door.py',
-        "        if (now - self._departure_clear_since < DEPARTURE_CLOSE_SETTLE_SECONDS\n",
-        "        if (False\n",
+        'departure_ignores_15s_settle', 'garage_close.py',
+        "and start - self.first_end >= duration",
+        "and True",
         ('tests/test_garage_departure_map.py::test_departure_closes_without_pausing_after_15s_at_1500mm',),
     ),
     Mutation(
-        'departure_ignores_distinct_map_samples', 'garage_door.py',
-        "                or len(self._departure_clear_samples) < DEPARTURE_CLOSE_MIN_SAMPLES):\n",
-        "                or False):\n",
-        ('tests/test_garage_departure_map.py::test_stale_single_map_sample_cannot_satisfy_15s_settle',),
+        'departure_ignores_distinct_map_samples', 'garage_close.py',
+        "or sample.content_id in self.seen",
+        "or False",
+        ('tests/test_garage_departure_map.py::test_stale_single_map_sample_cannot_satisfy_15s_settle',
+         'tests/test_garage_close_protection.py::test_status_or_elapsed_time_never_substitutes_for_a_position[same_content]'),
+        also=(('self.seen.add(sample.content_id)', 'self.seen.add(sample.request_id)'),),
     ),
     Mutation(
         'departure_close_ignores_approaching_robot', 'garage_door.py',
-        "            if approaching:\n"
-        "                await abort_close('close_aborted_robot_approaching', pause_robot=True)\n",
-        "            pass\n",
+        "if moving and (self.is_on_the_way_back()",
+        "if False and (self.is_on_the_way_back()",
         ('tests/test_garage_departure_map.py::test_robot_approaching_during_close_stops_door_pauses_robot_and_holds',),
     ),
     Mutation(
         'departure_close_abort_skips_stop_door', 'garage_door.py',
-        "            if self.stop_door is not None:\n"
-        "                try:\n"
-        "                    await self.stop_door()\n",
-        "            if False:\n"
-        "                try:\n"
-        "                    await self.stop_door()\n",
+        "\n                        await self.stop_door()",
+        "\n                        pass",
         ('tests/test_garage_departure_map.py::test_robot_approaching_during_close_stops_door_pauses_robot_and_holds',
          GATE + '::test_stop_during_departure_close_stops_door_and_holds'),
+        also=(("\n                    await self.stop_door()", "\n                    pass"),),
     ),
     Mutation(
         'departure_close_clears_task_in_progress', 'garage_door.py',
@@ -469,9 +478,8 @@ MUTATIONS = (
     ),
     Mutation(
         'departure_distance_ignores_floor_mismatch', 'garage_runtime.py',
-        "            if expected_flag is not None and current_flag is not None and current_flag != expected_flag:\n"
-        "                return None\n",
-        "            pass\n",
+        "self._require_passage_map_reference(confirmation, raw)",
+        "pass",
         ('tests/test_garage_departure_map.py::test_confirmed_door_sweep_distance_is_used_and_wrong_floor_refuses_close',),
     ),
 )
@@ -516,7 +524,7 @@ def run_tests(workspace: Path, tests: tuple[str, ...]) -> tuple[str, str]:
     return 'ERROR', f'unexpected test exception or runner exit {result.returncode}\n{output}'
 
 
-def main() -> int:
+def main(mutations=MUTATIONS) -> int:
     if not PYTHON.is_file():
         print(f'ERROR: cached HA interpreter missing: {PYTHON}', flush=True)
         return 1
@@ -529,8 +537,8 @@ def main() -> int:
         shutil.copytree(REPO / COMPONENT, workspace / COMPONENT, ignore=ignored)
         shutil.copytree(REPO / 'tests', workspace / 'tests', ignore=ignored)
         originals = {m.module: (workspace / COMPONENT / m.module).read_text(encoding='utf-8')
-                     for m in MUTATIONS}
-        targets = tuple(dict.fromkeys(test for m in MUTATIONS for test in m.tests))
+                     for m in mutations}
+        targets = tuple(dict.fromkeys(test for m in mutations for test in m.tests))
         # Remove individual parameter selectors when the whole parametrized
         # function is already selected, so the baseline has no duplicate cases.
         targets = tuple(test for test in targets if '[' not in test or test.split('[')[0] not in targets)
@@ -539,7 +547,7 @@ def main() -> int:
             print(f'BASELINE FAILED: {detail}', flush=True)
             return 1
         print(f'BASELINE PASS: {detail}', flush=True)
-        for mutation in MUTATIONS:
+        for mutation in mutations:
             source = originals[mutation.module]
             path = workspace / COMPONENT / mutation.module
             replacements = ((mutation.before, mutation.after), *mutation.also)
@@ -564,8 +572,8 @@ def main() -> int:
                 failed.append(mutation.name)
                 label = 'SURVIVED' if status == 'PASS' else 'ERROR'
                 print(f'{label} {mutation.name}: {detail}', flush=True)
-    caught = len(MUTATIONS) - len(failed)
-    print(f'{caught}/{len(MUTATIONS)} caught; {time.monotonic() - started:.1f}s', flush=True)
+    caught = len(mutations) - len(failed)
+    print(f'{caught}/{len(mutations)} caught; {time.monotonic() - started:.1f}s', flush=True)
     return int(bool(failed))
 
 

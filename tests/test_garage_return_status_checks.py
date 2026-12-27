@@ -10,6 +10,166 @@ from test_garage_post_pause_map import GarageControlError, setup
 from _garage_pkg.garage_runtime import EVENT_GARAGE_ISSUE
 
 
+@pytest.mark.parametrize(('failure', 'sample', 'reason'), [
+    (TimeoutError, 'paused', None),
+    (ConnectionError, 'paused', None),
+    (TimeoutError, 'cached', 'return_status_unavailable'),
+    (TimeoutError, 'changed_floor', 'return_map_changed'),
+    (ConnectionError, 'idle', 'pause_not_observed'),
+    (TimeoutError, 'late_paused', 'pause_not_observed'),
+    (RuntimeError, 'rejected', 'return_command_failed'),
+])
+def test_automatic_pause_lost_reply_needs_a_new_paused_sample(monkeypatch, failure, sample, reason):
+    rig = setup(monkeypatch)
+    runtime, robot = rig.runtime, rig.robot
+    coordinator = runtime.coordinator
+    controller = runtime.controller
+    send = coordinator.properties_api.command.send
+    read = coordinator.async_read_garage_status
+    reads = []
+    controller.clock = lambda: robot.now
+    controller.sleep = robot.advance
+    controller.PAUSE_CONFIRM_POLL_SECONDS = 0
+
+    async def command(name, params=None):
+        if name != 'app_pause':
+            return await send(name, params)
+        if sample == 'rejected':
+            robot.events.append('robot:app_pause')
+            raise failure('command refused') from TimeoutError()
+        await send(name, params)
+        if sample == 'cached':
+            await coordinator.async_refresh()
+        if sample == 'late_paused':
+            robot.now += 14  # The first read takes one second more.
+        raise failure('reply lost')
+
+    async def status():
+        reads.append(len(rig.calls))
+        if sample == 'cached':
+            return coordinator.garage_status_sample
+        if sample == 'changed_floor':
+            coordinator.properties_api.status.current_map = 1
+        if sample == 'idle':
+            robot.state = 'idle'
+        return await read()
+
+    coordinator.properties_api.command.send = command
+    coordinator.async_read_garage_status = status
+    asyncio.run(runtime._handle_return())
+    assert controller.return_pause_timing['ack_at'] is None
+    if reason:
+        expected_reads = {'rejected': 0, 'idle': 15}.get(sample, 1)
+        assert reads == [0] * expected_reads
+        assert robot.events == ['robot:app_pause'] and not rig.calls
+        assert controller.held_at_door and controller.last_error == reason
+        assert controller.return_pause_timing['confirmed_at'] is None
+    else:
+        assert reads[0] == 0 and len(rig.calls) == 1
+        assert robot.events == ['robot:app_pause', 'open_cover', 'robot:app_resume']
+        assert not controller.held_at_door and controller.last_error is None
+        assert controller.return_pause_timing['confirmed_at'] is not None
+
+
+def test_manual_pause_lost_reply_does_not_enter_automatic_recovery(monkeypatch):
+    rig = setup(monkeypatch)
+    runtime, robot = rig.runtime, rig.robot
+
+    async def command(name, params=None):
+        await robot.send(name, params)
+        raise TimeoutError('reply lost')
+
+    runtime.coordinator.properties_api.command.send = command
+    with pytest.raises(GarageControlError, match='return_command_failed'):
+        asyncio.run(runtime.async_send('app_charge', lambda: robot.send('app_charge')))
+    assert runtime.controller.held_at_door
+    assert robot.events == ['robot:app_pause'] and not rig.calls
+
+
+@pytest.mark.parametrize(('stage', 'fault', 'reason'), [
+    ('initial', None, None),
+    ('initial', 'changed_floor', 'return_map_changed'),
+    ('after_open', None, None),
+    ('after_open', 'changed_floor', 'return_map_changed'),
+    ('after_open', 'moved', 'return_robot_moved'),
+    ('after_open', 'lost_open', 'open_not_confirmed'),
+    ('after_open', 'cached', 'return_status_unavailable'),
+])
+def test_automatic_return_revalidates_after_one_status_timeout(monkeypatch, stage, fault, reason):
+    rig = setup(monkeypatch)
+    runtime, robot = rig.runtime, rig.robot
+    coordinator = runtime.coordinator
+    read = coordinator.async_read_garage_status
+    attempts = []
+
+    async def status():
+        if (stage == 'initial' and not rig.calls) or (stage == 'after_open' and 'open_cover' in robot.events):
+            attempts.append(tuple(robot.events))
+            if len(attempts) == 1:
+                raise TimeoutError('status reply lost')
+            if fault == 'changed_floor':
+                coordinator.properties_api.status.current_map = 1
+            if fault == 'moved':
+                robot.state = 'returning_home'
+            if fault == 'lost_open':
+                robot.opened = False
+            if fault == 'cached':
+                return coordinator.garage_status_sample
+        return await read()
+
+    coordinator.async_read_garage_status = status
+    asyncio.run(runtime._handle_return())
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert runtime.controller.held_at_door is bool(reason)
+    assert runtime.controller.last_error == reason
+    if reason:
+        assert robot.events == (['robot:app_pause'] if stage == 'initial' else ['robot:app_pause', 'open_cover'])
+    else:
+        assert robot.events == ['robot:app_pause', 'open_cover', 'robot:app_resume']
+
+
+@pytest.mark.parametrize('stage', ['initial', 'after_open'])
+@pytest.mark.parametrize('late_result', ['timeout', 'success'])
+def test_automatic_return_deadline_cannot_be_swallowed_by_status_rpc(monkeypatch, stage, late_result):
+    rig = setup(monkeypatch)
+    runtime, robot = rig.runtime, rig.robot
+    controller = runtime.controller
+    coordinator = runtime.coordinator
+    read = coordinator.async_read_garage_status
+    attempts = []
+    cancellations = []
+    if stage == 'initial':
+        controller.RETURN_PAUSE_TIMEOUT_SECONDS = 0.05
+    else:
+        controller.PAUSE_CONFIRM_TIMEOUT_SECONDS = 0.05
+
+    async def status():
+        if (stage == 'initial' and not rig.calls) or (stage == 'after_open' and robot.opened):
+            attempts.append(tuple(robot.events))
+            if len(attempts) == 1:
+                try:
+                    await asyncio.sleep(0.5)
+                except asyncio.CancelledError:
+                    # A transport can translate cancellation into its own timeout
+                    # or finish decoding a late but otherwise valid paused reply.
+                    cancellations.append(stage)
+                    if late_result == 'timeout':
+                        raise TimeoutError('SDK timeout') from None
+        return await read()
+
+    async def run():
+        controller.clock = asyncio.get_running_loop().time
+        coordinator.async_read_garage_status = status
+        await runtime._handle_return()
+
+    asyncio.run(run())
+    expected = ['robot:app_pause'] if stage == 'initial' else ['robot:app_pause', 'open_cover']
+    assert cancellations == [stage]
+    assert attempts == [tuple(expected)]
+    assert robot.events == expected and controller.held_at_door
+    assert controller.last_error == ('pause_not_observed' if stage == 'initial' else 'return_status_unavailable')
+
+
 @pytest.mark.parametrize('manual', [False, True], ids=['automatic', 'manual'])
 @pytest.mark.parametrize(('scenario', 'reason'), [
     ('safe', None),
@@ -27,6 +187,7 @@ def test_return_checks_pause_around_three_second_map(monkeypatch, manual, scenar
     assert coordinator.update_interval.total_seconds() == 1
     events = robot.events
     alerts = []
+    failures = []
 
     def capture_event(event_type, data):
         if event_type == EVENT_GARAGE_ISSUE and data['active']:
@@ -40,6 +201,7 @@ def test_return_checks_pause_around_three_second_map(monkeypatch, manual, scenar
         if ((scenario == 'failed_before_map' and not map_returned)
                 or (scenario == 'failed_after_map' and map_returned)
                 or (scenario == 'failed_after_open' and robot.opened)):
+            failures.append(scenario)
             raise TimeoutError('no response to status request')
         if scenario == 'cached_after_map' and map_returned:
             assert coordinator.garage_status_sample['state'] == 'paused'
@@ -96,9 +258,11 @@ def test_return_checks_pause_around_three_second_map(monkeypatch, manual, scenar
     assert reported_error == (reason if manual else None)
 
     assert events[0] == 'robot:app_pause'
+    if scenario.startswith('failed_'):
+        assert failures == [scenario] * (1 if manual else 2)
     if scenario == 'failed_before_map':
         assert not rig.calls
-        assert events[1:] == ['status']
+        assert events[1:] == ['status'] * (1 if manual else 2)
     else:
         assert len(rig.calls) == 1
         assert 'status' in events[1:events.index('map requested')]

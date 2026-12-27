@@ -25,6 +25,7 @@ import pytest
 
 import garage_pkg_loader  # noqa: F401 - builds the package namespace
 from _garage_pkg.garage_door import GarageControlError, GarageController
+from garage_verified import allow_close, replay_departure
 
 
 class Rig:
@@ -73,13 +74,14 @@ class Rig:
         self.calls.append('stop')
 
     def settle_departure(self, controller, *, pause=None):
+        replay_departure(controller, lambda: self.now)
         assert asyncio.run(controller.update_after_departure(pause=pause)) is False
         self.now += 15.0
         self.sample_id += 1.0
         return asyncio.run(controller.update_after_departure(pause=pause))
 
     def build(self):
-        return GarageController(
+        controller = GarageController(
             binding={
                 'open_source': 'contact', 'close_source': 'contact',
                 'open_contact': 'binary_sensor.open',
@@ -98,6 +100,9 @@ class Rig:
             departure_distance_mm=lambda: self.departure_distance,
             stop_door=self.stop_door,
         )
+        controller.docked_clearance = lambda: None
+        allow_close(controller)
+        return controller
 
 
 # --- the discriminator -------------------------------------------------------
@@ -156,29 +161,39 @@ def test_a_mid_task_return_cycle_opens_once_and_closes_once_per_departure():
 
     async def resume():
         order.append('resume')
+        rig.observe('returning_home')
 
-    # The robot comes home while the door is already open: no pause needed.
+    # A new return always commands open after the pause, even if already open.
+    async def advance(delay):
+        rig.now += delay
+
+    controller.sleep = advance
+    controller.utc = lambda: rig.sample_id
     asyncio.run(controller.update_returning(pause=pause, resume=resume))
-    assert order == []
-    assert rig.calls == []
+    assert order == ['pause', 'resume']
+    assert rig.calls == ['open']
 
     # Docked mid-task: the door must remain open.
-    rig.state, rig.docked, rig.task_active = 'charging', True, True
+    rig.docked, rig.task_active = True, True
+    rig.observe('charging')
+    controller.refresh()
+    controller.observe_status_sample()
     assert asyncio.run(controller.sequence_finished()) is False
-    assert rig.calls == [], 'a recharge visit must not shut the door'
+    assert rig.calls == ['open'], 'a recharge visit must not shut the door'
 
     # It drives out again and clears 1,500 mm for 15 s: now the door closes without pausing.
     rig.state, rig.docked, rig.outside = 'cleaning', False, True
+    assert controller.task_in_progress is True
     assert rig.settle_departure(controller, pause=pause) is True
-    assert order == []
-    assert rig.calls == ['close']
+    assert order == ['pause', 'resume']
+    assert rig.calls == ['open', 'close']
     assert controller.task_in_progress is True
 
     # Finally the job ends at the dock (with the door already closed): the sequence settles cleanly.
     rig.state, rig.docked, rig.outside, rig.task_active = 'charging', True, False, False
     controller.refresh()
     assert asyncio.run(controller.sequence_finished()) is True
-    assert rig.calls == ['close'], 'one close for the departure, none for the recharge visits'
+    assert rig.calls == ['open', 'close'], 'one close for the departure, none for the recharge visits'
     assert controller.task_in_progress is False
 
 
@@ -213,16 +228,24 @@ def test_no_close_happens_when_distance_is_unreadable_or_too_close():
     assert not controller.held_at_door
 
 
-def test_indeterminate_close_dispatch_holds_and_reports_fault():
+@pytest.mark.parametrize(('brake_held', 'reason'), [
+    (True, 'door_command_failed'),
+    (False, 'close_stop_unverified'),
+])
+def test_indeterminate_close_dispatch_holds_and_reports_fault(brake_held, reason):
     rig = Rig(opened=True, task_active=True, state='cleaning',
               docked=False, outside=True)
     controller = rig.build()
+    allow_close(controller, moving=lambda: 'close' in rig.calls and not (brake_held and rig.stopped),
+                held=lambda: brake_held and rig.stopped > 0)
 
     async def broken_move(direction):
+        rig.calls.append(direction)
         raise RuntimeError('cover offline')
 
     controller.move_door = broken_move
 
     assert rig.settle_departure(controller) is True
+    assert rig.calls == ['close', 'stop']
     assert controller.held_at_door
-    assert controller.last_error == 'door_command_failed'
+    assert controller.last_error == reason

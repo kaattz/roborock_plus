@@ -37,6 +37,11 @@ def test_native_suggestions_required_fields_and_screenshot_recovery():
             flow.handler = "roborock_plus"
             flow.flow_id = "memory-form-flow"
             page = await flow.async_step_garage_select({"duid": "memory-robot"})
+            assert page["step_id"] == "garage_geometry"
+            page = await flow.async_step_garage_geometry(page["data_schema"]({
+                "show_advanced_settings": True,
+            }))
+            assert page["step_id"] == "garage"
             page = await flow.async_step_garage(page["data_schema"]({
                 "enabled": True, "cover_entity_id": "cover.memory",
                 "open_source": "timed", "close_source": "contact", "task_door_mode": "after_exit",

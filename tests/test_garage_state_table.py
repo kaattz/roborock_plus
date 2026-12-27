@@ -19,6 +19,7 @@ import pytest
 
 import garage_pkg_loader  # noqa: F401 - builds the package namespace
 from _garage_pkg.garage_door import GarageControlError, GarageController
+from garage_verified import allow_close, replay_departure
 
 
 class Rig:
@@ -61,7 +62,7 @@ class Rig:
         return {'ok': True}
 
     def build(self):
-        return GarageController(
+        controller = GarageController(
             binding={
                 'open_source': 'contact', 'close_source': 'contact',
                 'open_contact': 'binary_sensor.open',
@@ -79,6 +80,9 @@ class Rig:
             clock=lambda: self.now,
             departure_distance_mm=lambda: self.departure_distance,
         )
+        controller.docked_clearance = lambda: None
+        allow_close(controller)
+        return controller
 
 
 # --- row 1: a clean starts, the door opens before the robot is released ------
@@ -96,6 +100,7 @@ def test_opening_precedes_the_command():
 def test_leaving_the_zone_closes_the_door_behind_the_robot():
     rig = Rig(opened=True, task_active=True, state='cleaning', docked=False, outside=True)
     controller = rig.build()
+    replay_departure(controller, lambda: rig.now)
 
     assert asyncio.run(controller.update_after_departure()) is False
     rig.now += 15.0
@@ -119,6 +124,10 @@ def test_a_return_opens_the_door():
         order.append('resume')
         rig.observe('returning_home')
 
+    async def advance(delay):
+        rig.now += delay
+
+    controller.sleep = advance
     asyncio.run(controller.update_returning(pause=pause, resume=resume))
     assert order == ['pause', 'resume']
     assert rig.calls == ['open']

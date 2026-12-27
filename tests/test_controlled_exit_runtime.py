@@ -224,7 +224,7 @@ def build(*, timeout=30):
 
     def clock():
         ticks['n'] += 1
-        return float(ticks['n']) * 0.5
+        return float(ticks['n']) * 0.05
 
     runtime = GarageRuntime(
         hass, coordinator, binding, store=None,
@@ -234,6 +234,8 @@ def build(*, timeout=30):
         utc=lambda: coordinator.now,
     )
     runtime.controller.clock = clock
+    # This replay isolates GOTO and arrival, with a verified parked clearance.
+    runtime.controller.docked_clearance = lambda: None
     # Every controller read is also a coordinator poll: reproduce the real
     # situation, where the status trait keeps producing samples on its own.
     original_refresh = runtime.controller.refresh
@@ -270,6 +272,33 @@ def issues(runtime):
 
 # --- the trip itself ---------------------------------------------------------
 
+@pytest.mark.parametrize('loss', ['contact', 'clearance', 'cancel', 'task', 'docking'])
+def test_goto_rechecks_open_endpoint_and_ownership_at_dispatch(loss):
+    runtime, coordinator, door, services = build()
+    door.move('open_cover')
+
+    def changed():
+        if runtime.controller.phase != 'controlled_exit':
+            return
+        if loss == 'contact':
+            door.move('close_cover')
+        elif loss == 'clearance':
+            runtime.controller.docked_clearance = lambda: 'geometry_unconfirmed'
+        elif loss == 'cancel':
+            runtime.controller.cancel_return()
+        elif loss == 'task':
+            coordinator.observe(state='cleaning')
+        else:
+            coordinator.observe(state='idle')
+
+    runtime.add_listener(changed)
+    runtime.async_control_command = lambda *_: pytest.fail('must not release GOTO')
+    with pytest.raises(GarageControlError):
+        run(runtime.async_send('app_start', lambda: pytest.fail('must not clean')))
+    assert not services.calls
+    assert not runtime.controller.task_in_progress
+
+
 def test_the_door_stays_open_at_the_waypoint_so_the_clean_can_start_without_reopening():
     runtime, coordinator, door, services = build()
 
@@ -286,13 +315,21 @@ def test_the_door_stays_open_at_the_waypoint_so_the_clean_can_start_without_reop
         return {'ok': True}
 
     runtime.async_control_command = _goto_then(goto)
-    run(runtime.async_send('app_segment_clean', send))
+
+    async def exercise():
+        await runtime.async_send('app_segment_clean', send)
+        assert runtime.controller.task_in_progress is True
+        assert runtime._sequence_task and not runtime._sequence_task.done()
+        await asyncio.sleep(0)
+
+    run(exercise())
 
     assert services.calls == [('cover', 'open_cover')], (
         'the exit opens once and leaves closing to active-cleaning departure')
     assert sent == [True], 'the clean starts with the door open in case the robot returns to detach/wash the mop'
     assert runtime.controller.phase == 'outside'
-    assert runtime.controller.task_in_progress is True
+    # asyncio.run tears down the unfinished monitor. It must release its marker.
+    assert runtime.controller.task_in_progress is False
 
 
 def _goto_then(after):
@@ -312,6 +349,14 @@ def test_manual_return_preempts_a_controlled_exit_without_closing(goto_error):
     for binding in (runtime.binding, runtime.controller.binding):
         binding['dock_settle_seconds'] = 1
     runtime.entry.options = {'garage_bindings': {'robot': dict(runtime.binding)}}
+    coordinator.properties_api.status = NS(current_map=0)
+
+    async def read_status():
+        coordinator.republish()
+        coordinator.garage_status_sample['map_flag'] = 0
+        return coordinator.garage_status_sample
+
+    coordinator.async_read_garage_status = read_status
 
     async def exercise():
         goto_sent = asyncio.Event()
@@ -324,7 +369,14 @@ def test_manual_return_preempts_a_controlled_exit_without_closing(goto_error):
             if goto_error:
                 raise TimeoutError
 
-        runtime.async_control_command = _goto_then(goto)
+        async def command(name, params=None, *, refresh=True):
+            if name == 'app_pause':
+                coordinator.polling = False  # Only explicit status reads publish while paused.
+                coordinator.observe(state='paused')
+                return await coordinator._send(name)
+            return await _goto_then(goto)(name, params)
+
+        runtime.async_control_command = command
         clean = asyncio.create_task(runtime.async_send('app_start', lambda: coordinator._send('app_start')))
         await asyncio.wait_for(goto_sent.wait(), timeout=3)
         manual = asyncio.create_task(runtime.async_send('app_charge', lambda: coordinator._send('app_charge')))
@@ -333,9 +385,9 @@ def test_manual_return_preempts_a_controlled_exit_without_closing(goto_error):
         with pytest.raises(TimeoutError if goto_error else GarageControlError):
             await clean
         await manual
-        assert services.calls == [('cover', 'open_cover')]
+        assert services.calls == [('cover', 'open_cover'), ('cover', 'open_cover')]
         assert door.open
-        assert coordinator.commands == [('app_charge', None)]
+        assert coordinator.commands == [('app_pause', None), ('app_charge', None)]
 
     run(exercise())
 
@@ -590,6 +642,9 @@ def test_a_short_configured_distance_is_actually_waited_for():
 
     def refresh_then_finish():
         original_refresh()
+        # Opening and dispatch checks are not samples of the GOTO trip.
+        if runtime.controller.robot_state() != 'going_to_target':
+            return
         polls['n'] += 1
         if polls['n'] >= 3:
             # The robot finishes the trip at the requested 100mm point.

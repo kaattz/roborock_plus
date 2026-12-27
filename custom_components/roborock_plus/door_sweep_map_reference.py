@@ -152,11 +152,18 @@ def _coordinate(value: Any) -> float:
     return float(value)
 
 
-def _bounds(parked_position: Mapping[str, Any], zone: Any) -> list[int]:
+def fixed_bounds(parked_position: Mapping[str, Any]) -> list[int]:
+    """Inclusive 41 x 41 absolute cells, with P in the central cell."""
     if not isinstance(parked_position, Mapping):
         raise ValueError(_INVALID)
     x = floor(_coordinate(parked_position.get("x")) / _CELL_MM)
     y = floor(_coordinate(parked_position.get("y")) / _CELL_MM)
+    return [x - _PARKED_RADIUS_CELLS, y - _PARKED_RADIUS_CELLS,
+            x + _PARKED_RADIUS_CELLS, y + _PARKED_RADIUS_CELLS]
+
+
+def _bounds(parked_position: Mapping[str, Any], zone: Any) -> list[int]:
+    left, bottom, right, top = fixed_bounds(parked_position)
 
     def zone_coordinate(key: str) -> float:
         value = zone.get(key) if isinstance(zone, Mapping) else getattr(zone, key, None)
@@ -167,10 +174,10 @@ def _bounds(parked_position: Mapping[str, Any], zone: Any) -> list[int]:
     if low_x >= high_x or low_y >= high_y:
         raise ValueError(_INVALID)
     return [
-        min(x - _PARKED_RADIUS_CELLS, floor(low_x / _CELL_MM)),
-        min(y - _PARKED_RADIUS_CELLS, floor(low_y / _CELL_MM)),
-        max(x + _PARKED_RADIUS_CELLS, ceil(high_x / _CELL_MM)),
-        max(y + _PARKED_RADIUS_CELLS, ceil(high_y / _CELL_MM)),
+        min(left, floor(low_x / _CELL_MM)),
+        min(bottom, floor(low_y / _CELL_MM)),
+        max(right, ceil(high_x / _CELL_MM)),
+        max(top, ceil(high_y / _CELL_MM)),
     ]
 
 
@@ -259,6 +266,30 @@ def build_wall_reference(raw: bytes, parked_position: Mapping[str, Any], zone: A
     bounds = _bounds(parked_position, zone)
     _validate_bounds(bounds)
     return {"format": _FORMAT, "bounds": bounds, "digest": _wall_digest(raw, bounds)}
+
+
+def build_fixed_wall_reference(raw: bytes, parked_position: Mapping[str, Any]) -> dict:
+    """Capture the zone-independent mask, rejecting another copy anywhere in the image."""
+    bounds = fixed_bounds(parked_position)
+    _validate_bounds(bounds)
+    mask = _wall_mask(raw, bounds)
+    image, _ = _read_frame(raw)
+    side = bounds[2] - bounds[0] + 1
+    rows = [mask[i:i + side] for i in range(0, len(mask), side)]
+    # Search for the densest row first, then compare the complete window at each hit.
+    anchor = max(range(side), key=lambda i: rows[i].count(1))
+    pixels = bytes(image.pixels).translate(_WALL_MASK)
+    offset = anchor * image.width
+    stop = (image.height - side + 1 + anchor) * image.width
+    while (hit := pixels.find(rows[anchor], offset, stop)) >= 0:
+        offset = hit + 1
+        y, x = divmod(hit, image.width)
+        if x + side > image.width or (x + image.left, y - anchor + image.bottom) == tuple(bounds[:2]):
+            continue
+        origin = hit - anchor * image.width
+        if all(pixels.startswith(row, origin + i * image.width) for i, row in enumerate(rows)):
+            raise ValueError("wall_pattern_ambiguous")
+    return {"format": _FORMAT, "bounds": bounds, "digest": _mask_digest(mask, bounds)}
 
 
 def match_wall_reference(raw: bytes, reference: Mapping[str, Any]) -> bool:

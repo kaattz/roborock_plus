@@ -983,10 +983,12 @@
         "title": "选择车库扫地机",
         "description": "明确选择本集成条目中的 V1 扫地机。每扇门只能有一个管理者。",
         "data": {
-          "duid": "扫地机"
+          "duid": "扫地机",
+          "review_exit": "核对出库目标和模式"
         },
         "data_description": {
-          "duid": "绑定到稳定的设备 duid，不依赖可变的实体名称。"
+          "duid": "绑定到稳定的设备 duid，不依赖可变的实体名称。",
+          "review_exit": "打开已启用设备的出库核对页。要编辑尺寸和门磁，请取消勾选。"
         }
       },
       "garage": {
@@ -1047,7 +1049,7 @@
           "controlled_exit_enabled": "清扫前受控出库",
           "controlled_exit_timeout_seconds": "出库到达超时",
           "controlled_exit_direction": "出库方向",
-          "controlled_exit_distance_mm": "出库距离（超出危险区边界）"
+          "controlled_exit_distance_mm": "越过边界后再前进的距离（毫米）"
         },
         "data_description": {
           "open_travel_seconds": "必填，1–600 秒。用秒表测门从全关到完全打开的时间，实测35秒就填35。此项没有通用默认值，不能用建议值代替实测。",
@@ -1059,10 +1061,10 @@
           "dock_settle_seconds": "建议5秒，可填1–300秒。回到基站后等待状态稳定，至少两次新鲜观测跨越这段时间；旧样本不计。",
           "allow_estimated": "计时无法发现卡门、电机空转或通路障碍。使用计时或估算位置时必须明确接受，估算不会显示为已确认到位。",
           "handover_confirmed": "我已标定端点和时长、确认没有待续任务且机器人安全停靠、停用旧主动门控自动化，并将自动关门改用 request_garage_close。旧全局保护涉及的其他机器人须先逐台处理。",
-          "controlled_exit_enabled": "清扫前先把机器人直线开出柜门到指定目标点，到点关门，然后才发清扫命令。只有机器人出库时会蹭到旁边的门才需要开启。",
+          "controlled_exit_enabled": "清扫前先出柜，到点停稳并确认净空后才发清扫命令。关门还须满足独立的安全条件。",
           "controlled_exit_timeout_seconds": "等待到达目标点的最长时间。是否到达按坐标判定，不靠这个超时。",
           "controlled_exit_direction": "机器人从柜子出来的方向。「自动」= 从充电座指向危险区中心的方向；觉得不对就手动选一个轴。",
-          "controlled_exit_distance_mm": "机器人停在危险区边界之外多少毫米。下方会实时换算成「从充电座前进多少」。设得太短，机器人永远走不出危险区。"
+          "controlled_exit_distance_mm": "已配置柜门时，沿标定方向从防撞范围最外沿计算。范围已包含机身半径和安全余量。未配置柜门时沿用原危险区边界。"
         },
         "description_placeholders": {
           "exit_from_dock": "距充电座"
@@ -1102,6 +1104,17 @@
           "parked_body_to_door_gap_mm": "实测水平垂直距离，单位 mm。只适用于圆形机身且地图原始坐标是实际圆心；不能确定时不要确认几何。",
           "show_advanced_settings": "需要设置门实体、到位反馈或时间时打开；未打开的原配置完整保留。",
           "equal_door_leaves": "勾选并提交后，缺失扇宽按门宽一半预填；已有扇宽不覆盖。仍须现场核对。"
+        }
+      },
+      "garage_exit": {
+        "title": "出库核对与授权",
+        "description": "{robot} · 当前模式 {mode} · 监督状态 {supervision}\n\n目标 {target} · 几何有效 {geometry} · 运行许可 {permission}\n\n诊断 {reason}\n\n预览版本 {revision}\n\n旧模式（legacy）下的目标仅供对照。请在 Zones 核对通道和出柜方向。绕过集成的开关门联动、自动解锁需另行排查。授权不会发起清扫，监督期间全程禁止自动关门。正式模式（sweep）须先完成监督验证，自动关门需单独批准。",
+        "data": {
+          "action": "本次操作",
+          "physical_checked": "已现场核对并确认本次操作"
+        },
+        "data_description": {
+          "physical_checked": "请确认扫地机已安全停靠、门状态明确、外部联动无冲突。切换前还须现场核实路线、停位和净空。保存后重载集成并复核。"
         }
       }
     },
@@ -1158,11 +1171,28 @@
       "alignment_confirmation_required": "请确认出库方向及门中心居中或实际偏移。",
       "invalid_door_placement": "出库方向或门中心偏移无效，请重新选择和核对。",
       "geometry_calibration_update_required": "旧几何须重新测量停靠机身间隙并在地图确认。",
-      "parked_candidate_required": "请先读取有效的原始停靠机器人坐标。"
+      "parked_candidate_required": "请先读取有效的原始停靠机器人坐标。",
+      "invalid_exit_mode": "出库模式无效，请核实配置。",
+      "exit_preview_expired": "原预览已过期。请重新核对当前版本后再提交。",
+      "exit_confirmation_required": "请明确选择操作并完成现场核对。",
+      "exit_change_refused": "未更改模式或许可。请查看诊断并重新核对。",
+      "fixed_review_required": "请先在 Zones 核对并保存无框候选。",
+      "exit_bounds_unverified": "停靠、行驶和停车的误差上限尚未核实。",
+      "exit_not_idle": "请确认任务已结束、扫地机已停靠、柜门状态明确。",
+      "exit_external_conflict": "请先排除外部开关门和自动解锁联动冲突。",
+      "exit_supervision_required": "请先完成一次受监督的出库验证。",
+      "exit_observation_only": "当前仅供对照，尚未授予运行许可。",
+      "exit_verification_locked": "验证已锁定，请核对现场后解除。",
+      "exit_save_failed": "写入未完成，请检查配置或其他设备是否正在运行。",
+      "exit_reload_required": "等待集成重载并重新核对。",
+      "exit_review_required": "请重新核对通道和运行许可。",
+      "exit_legacy_invalid": "普通模式的出柜目标或停靠位置尚未通过核验。"
     },
     "abort": {
       "no_supported_v1": "本条目尚无已加载的 V1 扫地机，请先恢复集成连接。",
-      "options_changed": "打开表单后设置已更新。请重新打开表单查看最新设置，再修改。"
+      "options_changed": "打开表单后设置已更新。请重新打开表单查看最新设置，再修改。",
+      "exit_unavailable": "出库预览不可用。请先启用车库控制，并在 Zones 核对地图。",
+      "exit_review_required": "请在出库核对页处理监督锁定和模式切换。"
     }
   },
   "selector": {
@@ -1229,6 +1259,16 @@
       "options": {
         "left": "面朝出库方向的左侧",
         "right": "面朝出库方向的右侧"
+      }
+    },
+    "garage_exit_action": {
+      "options": {
+        "arm": "仅授权下一次受监督的出库",
+        "release": "取消验证并解除锁定",
+        "sweep": "确认实测结果并启用门扇防撞模式",
+        "legacy": "核验配置并回到普通模式",
+        "enable_close": "单独批准自动关门",
+        "disable_close": "撤销自动关门许可"
       }
     }
   },
@@ -1332,6 +1372,10 @@
         },
         "image_snapshot_id": {
           "name": "本次核对的底图快照"
+        },
+        "strategy": {
+          "name": "无框候选",
+          "description": "指定 parked_20_v1 时只核对无框候选，保留现有标定，不授予控制权。"
         }
       }
     },
@@ -1353,6 +1397,10 @@
         },
         "image_snapshot_id": {
           "name": "本次核对的底图快照"
+        },
+        "strategy": {
+          "name": "无框候选",
+          "description": "指定 parked_20_v1 时只核对无框候选，保留现有标定，不授予控制权。"
         }
       }
     }

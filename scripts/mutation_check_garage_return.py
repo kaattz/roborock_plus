@@ -1,19 +1,9 @@
-"""Confirm the return-trip tests catch the defects that shipped.
+"""Replay return-trip failures in an isolated copy, one mutant per pytest run.
 
-Two real failures are pinned here, both observed on 2026-11-08:
-
-* 14:33:16 -- the door was shut on a robot driving home. `update_returning()` left
-  the phase as `outside` (the value that means "a clean is running beyond the
-  door"), and the departure rule closed on it. The robot was then stuck outside.
-* 14:33:50 -- a pause with no resume. The close did not go through and the release
-  that should have followed was not verified, so the robot stood still.
-
-The same shape bites mid-task: a robot that returns to charge, empty or wash
-during a clean reports `returning_home` while `task_active` is still on. Excluding
-only `is_returning()` would leave that case closing the door on a robot that is
-about to drive out again.
-
-Each mutation reverts one guard and requires the suite to go red.
+2026-11-08 14:33:16: a return was mistaken for a departure and the door shut.
+14:33:50: a failed release was missed. Departure no longer pauses and resumes
+the robot. Test both release defects where resume still exists (return), plus
+the equivalent false success after an aborted departure close.
 """
 
 from __future__ import annotations
@@ -28,281 +18,132 @@ REPO = Path(__file__).resolve().parent.parent
 COMPONENT = REPO / "custom_components" / "roborock_plus"
 DOOR = COMPONENT / "garage_door.py"
 RUNTIME = COMPONENT / "garage_runtime.py"
-TESTS = ["tests/test_garage_return_trip.py", "tests/test_garage_charge_command.py",
-         "tests/test_garage_door_rules.py"]
-TEST_HELPERS = ["tests/garage_pkg_loader.py"]
+TESTS = ["tests/test_garage_resume_recheck.py", "tests/test_garage_return_trip.py",
+         "tests/test_garage_charge_command.py", "tests/test_garage_door_rules.py"]
+TEST_HELPERS = ["tests/garage_pkg_loader.py", "tests/garage_verified.py"]
 TIMEOUT_SECONDS = 120
 
-
-def drop_the_way_back_guard(door: str) -> str:
-    """THE 14:33:16 BUG: no "on the way back" exclusion at all.
-
-    A returning robot reports outside the zone for the whole doorway approach, so
-    the departure rule shuts the door on it.
-    """
-    return door.replace(
-        "        if self.is_on_the_way_back():\n"
-        "            # The robot is driving in, or is home with work still to do. Whatever\n"
-        "            # its position says, this is not \"the clean went out and the door can\n"
-        "            # be shut\" -- that mistake closed the door on a returning robot at\n"
-        "            # 14:33:16 on 2026-11-08 and left it stuck outside.\n"
-        "            return False\n",
-        "",
-    )
-
-
-def ignore_mid_task_dock_visits(door: str) -> str:
-    """Exclude only `is_returning()`, missing charging/emptying/washing mid-clean.
-
-    The robot is docked with `task_active` on and will drive out again by itself;
-    closing now puts a shut door in its path.
-    """
-    return door.replace(
-        "        if self.is_returning():\n            return True\n"
-        "        return bool(self.robot_docked() and self.task_running())\n",
-        "        return self.is_returning()\n",
-    )
-
-
-def let_the_return_phase_look_like_an_exit(door: str) -> str:
-    """Put `phase = 'outside'` back at the end of a return.
-
-    That value is what the departure rule closes on, so the next tick shuts the
-    door on a robot that has just been let through it.
-    """
-    return door.replace(
-        "        self.phase = 'resuming_return'\n"
-        "        await resume()\n"
-        "        # Deliberately not 'outside'. That value means \"a clean is running beyond\n"
-        "        # the door\", and the departure rule closes on it -- which is how the door\n"
-        "        # was shut on a robot driving home at 14:33:16 on 2026-11-08. The return\n"
-        "        # stays in its own phase until the robot is docked.\n"
-        "        self.phase = 'resuming_return'\n",
-        "        self.phase = 'resuming_return'\n"
-        "        await resume()\n"
-        "        self.phase = 'outside'\n",
-    )
-
-
-def swallow_the_release_failure(door: str) -> str:
-    """Report nothing when the release itself fails.
-
-    The robot stays paused and the phase claims the door work finished, which is
-    how it stood still from 14:33:50 onward.
-    """
-    return door.replace(
-        "            try:\n"
-        "                await resume()\n"
-        "            except Exception as err:  # noqa: BLE001 - reported, never swallowed\n"
-        "                reason = getattr(err, 'reason', None) or 'resume_failed'\n"
-        "                _LOGGER.error(\n"
-        "                    'Garage could not release the paused robot (%s) after an exit '\n"
-        "                    'attempt that %s; it is still paused',\n"
-        "                    reason,\n"
-        "                    'closed the door' if closed else f'failed to close ({close_error})',\n"
-        "                )\n"
-        "                self.last_error = reason\n"
-        "                self.phase = 'blocked'\n",
-        "            await resume()\n",
-    )
-
-
-def call_a_closed_door_a_success(door: str) -> str:
-    """Treat "the door shut" as success even when the robot was never released."""
-    return door.replace(
-        "        if closed and not release_failed:\n",
-        "        if closed:\n",
-    )
-
-
-def forward_charge_untouched(runtime: str) -> str:
-    """THE SHUT-DOOR CASE: send `app_charge` without opening the door first.
-
-    A clean is running, the departure rule has shut the door, and the household
-    presses "return to base". The robot drives at a closed door.
-    """
-    return runtime.replace(
-        "        if name == 'app_charge':\n"
-        "            return await self._send_charge(command, send)\n",
-        "        if name == 'app_charge':\n"
-        "            return await send()\n",
-    )
-
-
-def charge_without_pausing(runtime: str) -> str:
-    """Open the door, but let the robot keep moving while it does."""
-    return runtime.replace(
-        "            await self._pause_robot()\n"
-        "            self.controller.refresh()\n",
-        "            self.controller.refresh()\n",
-    )
-
-
-def charge_even_when_the_door_will_not_open(runtime: str) -> str:
-    """Swallow a failed open and send the command anyway."""
-    return runtime.replace(
-        "        except GarageControlError:\n"
-        "            self.publish()\n"
-        "            raise\n",
-        "        except GarageControlError:\n"
-        "            self.publish()\n",
-    )
-
-
-def open_the_door_for_every_charge(runtime: str) -> str:
-    """Open the door even for a docked robot.
-
-    An unasked door movement is its own defect: a robot already inside needs no
-    passage, and the household never asked for the door to move.
-    """
-    return runtime.replace(
-        "        if self.controller.robot_docked():\n"
-        "            return False\n"
-        "        if not self.controller.task_running():\n"
-        "            return False\n",
-        "        if False:\n"
-        "            return False\n",
-    )
-
-
-def resume_without_a_confirmed_pause(door: str) -> str:
-    """THE COLLISION: release the robot even though the stop was never confirmed.
-
-    The robot may still be driving, and the door did not open. Sending it forward
-    is the one thing the whole sequence exists to prevent.
-    """
-    return door.replace(
-        "        if not await self._confirm_pause():\n"
-        "            # Not confirmed stopped. The door is not touched and the robot is NOT\n"
-        "            # resumed: an unconfirmed stop may still be a moving robot, and a\n"
-        "            # resume would send it at a door that never opened. It waits for a\n"
-        "            # human, which is inconvenient and safe.\n"
-        "            self.phase = 'blocked'\n"
-        "            self.last_error = 'pause_not_observed'\n"
-        "            raise GarageControlError('pause_not_observed')\n",
-        "        if not await self._confirm_pause():\n"
-        "            self.phase = 'blocked'\n"
-        "            self.last_error = 'pause_not_observed'\n"
-        "            await resume()\n"
-        "            raise GarageControlError('pause_not_observed')\n",
-    )
-
-
-def open_the_door_without_a_confirmed_pause(door: str) -> str:
-    """Move the door while the robot may still be driving at it."""
-    return door.replace(
-        "        if not await self._confirm_pause():\n"
-        "            # Not confirmed stopped. The door is not touched and the robot is NOT\n"
-        "            # resumed: an unconfirmed stop may still be a moving robot, and a\n"
-        "            # resume would send it at a door that never opened. It waits for a\n"
-        "            # human, which is inconvenient and safe.\n"
-        "            self.phase = 'blocked'\n"
-        "            self.last_error = 'pause_not_observed'\n"
-        "            raise GarageControlError('pause_not_observed')\n"
-        "        self.phase = 'opening'\n",
-        "        self.phase = 'opening'\n",
-    )
-
-
-def read_the_pause_once_instead_of_waiting(door: str) -> str:
-    """THE 15:19:49 BUG: a single lagging sample decides the pause failed.
-
-    The command went out, the robot stopped, and the sample in hand was the one
-    taken before it. The sequence then gave up with the door shut and the robot
-    paused outside it.
-    """
-    return door.replace(
-        "        deadline = self.clock() + self.PAUSE_CONFIRM_TIMEOUT_SECONDS\n"
-        "        for _ in range(self.PAUSE_CONFIRM_MAX_READS):\n"
-        "            self.refresh()\n"
-        "            if self.robot_state() == 'paused':\n"
-        "                return True\n"
-        "            if self.clock() >= deadline:\n"
-        "                return False\n"
-        "            await self.sleep(self.PAUSE_CONFIRM_POLL_SECONDS)\n"
-        "        return False\n",
-        "        self.refresh()\n"
-        "        return self.robot_state() == 'paused'\n",
-    )
-
-
-def trust_the_snapshot_instead_of_the_latch(door: str) -> str:
-    """THE 16:16 LOOP: judge "on the way back" by the current state only.
-
-    A return is `returning_home -> paused -> returning_home -> docking`, and
-    `paused` is not a returning state. Between the pause this integration commands
-    and the resume, the snapshot says "not returning", so the departure rule shut
-    the door it had just opened -- 1.4 seconds after the open was confirmed -- and
-    the cycle repeated.
-    """
-    return door.replace(
-        "        if self.return_in_progress and not self.return_completed:\n"
-        "            # The latch outranks the snapshot, but not reality: a robot confirmed on\n"
-        "            # its dock is home, so the return it was in cannot still be in progress.\n"
-        "            if self.robot_docked():\n"
-        "                self.note_return_completed()\n"
-        "            else:\n"
-        "                return True\n",
-        "",
-    )
-
-
-def never_release_the_latch(door: str) -> str:
-    """Release the latch only in `sequence_finished`, never on a docked reading.
-
-    A door that can never be shut is its own failure: the clean ends and the door
-    stays open for hours.
-    """
-    return door.replace(
-        "            if self.robot_docked():\n"
-        "                self.note_return_completed()\n"
-        "            else:\n"
-        "                return True\n",
-        "            return True\n",
-    )
-
-
+# Each replacement must match exactly once. When two guards independently
+# prevent the same action, remove both in the same isolated mutant.
 MUTATIONS = [
-    ("THE 14:33:16 BUG: no on-the-way-back guard at all", drop_the_way_back_guard),
-    ("only returning_home is excluded, not a mid-task dock visit",
-     ignore_mid_task_dock_visits),
-    ("a return leaves the phase looking like a departed clean",
-     let_the_return_phase_look_like_an_exit),
-    ("THE 14:33:50 BUG: a failed release is swallowed", swallow_the_release_failure),
-    ("a closed door is called success even when the robot is still paused",
-     call_a_closed_door_a_success),
-    ("THE SHUT-DOOR CASE: app_charge is forwarded without opening the door",
-     forward_charge_untouched),
-    ("the robot is not paused before the door opens", charge_without_pausing),
-    ("a door that will not open does not stop the command",
-     charge_even_when_the_door_will_not_open),
-    ("the door is opened even for a docked robot", open_the_door_for_every_charge),
-    ("THE COLLISION: resumed without a confirmed pause",
-     resume_without_a_confirmed_pause),
-    ("the door moves without a confirmed pause",
-     open_the_door_without_a_confirmed_pause),
-    ("THE 15:19:49 BUG: the pause is read once instead of waited for",
-     read_the_pause_once_instead_of_waiting),
-    ("THE 16:16 LOOP: the latch is ignored, the snapshot decides",
-     trust_the_snapshot_instead_of_the_latch),
-    ("the latch is never released, so the door can never shut",
-     never_release_the_latch),
+    ("14:33:16: a return can be closed out by the departure rule", DOOR, [
+        ("or self.is_on_the_way_back() or not self.task_in_progress", "or not self.task_in_progress"),
+        ("if (not self.robot_outside() or self.is_on_the_way_back()", "if (not self.robot_outside()"),
+        ("if moving and (self.is_on_the_way_back()", "if moving and (False"),
+    ]),
+    ("a mid-task dock visit is mistaken for a completed return", DOOR, [
+        ("return bool(self.robot_docked() and self.task_running())", "return False"),
+    ]),
+    ("a return leaves the phase looking like a departed clean", DOOR, [
+        ("self.phase = 'resuming_return'", "self.phase = 'outside'"),
+    ]),
+    ("14:33:50: a failed release is swallowed", DOOR, [
+        ("            result = await resume()\n",
+         "            try:\n                result = await resume()\n            except Exception:\n                return\n"),
+    ]),
+    ("resume is called successful while the robot is still paused", DOOR, [
+        ("raise GarageControlError('resume_not_observed')", "return"),
+    ]),
+    ("a failed close is reported as a successful departure", DOOR, [
+        ("            await self.close_door(departure=True, pause=pause)\n",
+         "            try:\n                await self.close_door(departure=True, pause=pause)\n"
+         "            except GarageControlError:\n                self.held_at_door = False\n"
+         "                self.last_error = None\n"),
+    ]),
+    ("app_charge bypasses passage checks", RUNTIME, [
+        ("return await self._request_manual_return(send)", "return await send()"),
+    ]),
+    ("the robot is not paused before the door opens", RUNTIME, [
+        ("        await controller.pause_for_passage(self._pause_return_robot)\n", ""),
+    ]),
+    ("a door that will not open does not stop the command", RUNTIME, [
+        ("                response = await self._send_charge(send, epoch)\n",
+         "                try:\n                    response = await self._send_charge(send, epoch)\n"
+         "                except GarageControlError:\n                    return await send()\n"),
+    ]),
+    ("manual return opens the door even for a docked robot", RUNTIME, [
+        ("if controller.robot_docked() and (not self._passage_lock.locked() or controller.task_running()):",
+         "if False:"),
+        ("if controller.robot_docked():\n                    _LOGGER.info('Manual return skipped:",
+         "if False:\n                    _LOGGER.info('Manual return skipped:"),
+    ]),
+    ("resumed without a confirmed pause", DOOR, [
+        ("            await self.pause_for_passage(pause)\n",
+         "            try:\n                await self.pause_for_passage(pause)\n"
+         "            except GarageControlError:\n                await resume()\n                raise\n"),
+    ]),
+    ("the door moves without a confirmed pause", DOOR, [
+        ("            if not confirmed:\n", "            if not confirmed:\n                await self.move_door('open')\n"),
+    ]),
+    ("15:19:49: the pause is read once instead of waited for", DOOR, [
+        ("for _ in range(max_reads):", "for _ in range(1):"),
+    ]),
+    ("16:16 loop: the latch is ignored, the snapshot decides", DOOR, [
+        ("if self.return_in_progress and not self.return_completed:", "if False:"),
+    ]),
+    ("the latch is never released, so the door can never shut", DOOR, [
+        ("if self.robot_docked():\n                self.note_return_completed()", "if False:\n                self.note_return_completed()"),
+    ]),
+    ("already open skips the automatic pause", DOOR, [
+        ("if self.held_at_door or not self.is_returning():", "if self.open_confirmed() or self.held_at_door or not self.is_returning():"),
+    ]),
+    ("already open skips the new command", DOOR, [
+        ("        await self.open_door(continuing_return=True)", "        if not already_open:\n            await self.open_door(continuing_return=True)"),
+    ]),
+    ("automatic return resumes before the pause settles", DOOR, [
+        ("RETURN_RESUME_SETTLE_SECONDS = 2.0", "RETURN_RESUME_SETTLE_SECONDS = 0.0"),
+    ]),
+    ("restored feedback revives a revoked resume permission", DOOR, [
+        ("self._watch_open_before_resume = automatic", "self._watch_open_before_resume = False"),
+    ]),
+    ("time alone overrides a closed cover", DOOR, [
+        ("if self._cover_moving or self._cover_closed or", "if self._cover_moving or"),
+    ]),
+    ("command acknowledgement substitutes for full travel", DOOR, [
+        ("and self.state.direction == 'open' and self.state.passage_allowed is True", ""),
+    ]),
+    ("late confirmation after timeout", DOOR, [
+        ("if self.clock() >= deadline:\n                raise GarageControlError('open_not_confirmed')",
+         "if self.clock() >= deadline and not self.return_open():\n                raise GarageControlError('open_not_confirmed')"),
+    ]),
+    ("ignore feedback loss after release", DOOR, [
+        ("if self._return_dispatch is not None and not self.return_open():", "if False:"),
+    ]),
+    ("repeated docking reports trigger a new pause", DOOR, [
+        ("if self._return_dispatch is not None:\n            await self.check_return_watch(pause)", "if False:\n            await self.check_return_watch(pause)"),
+    ]),
+    ("ignore a return push during closing", DOOR, [
+        ("if self._closing and state in RETURNING_STATES:", "if False:"),
+    ]),
+    ("reissue a resume with unknown delivery", RUNTIME, [
+        ("        return await self._recheck_resume(dispatch, reason)",
+         "        await self.async_control_command('app_resume', refresh=False)\n        return await self._recheck_resume(dispatch, reason)"),
+    ]),
+    ("ignore a floor change during resume recovery", RUNTIME, [
+        ("if type(controller.robot.map_flag) is not int or controller.robot.map_flag != controller._pause_map:",
+         "if False:"),
+    ]),
+    ("accept an expired independent resume sample", DOOR, [
+        ("and self.utc() - sample <= resume_status.max_age", ""),
+    ]),
+    ("trust paused refresh without polling", RUNTIME, [
+        ("if current.get('state') != 'paused':", "if True:"),
+    ]),
+    ("lose the recovery status on a single timeout", RUNTIME, [
+        ("if (expired() or self._closed or self._manual_return_pending", "if (True or self._closed or self._manual_return_pending"),
+    ]),
 ]
 
 
 def _run_tests(workspace: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, "-m", "pytest", *TESTS, "-q", "-p", "no:cacheprovider"],
+        [sys.executable, "-B", "-m", "pytest", *TESTS, "-q", "-x", "-p", "no:cacheprovider"],
         cwd=workspace, capture_output=True, text=True, timeout=TIMEOUT_SECONDS,
     )
 
 
 def main() -> int:
-    original = DOOR.read_text(encoding="utf-8")
-    runtime_original = RUNTIME.read_text(encoding="utf-8")
     caught = 0
-    escaped: list[str] = []
-
     with tempfile.TemporaryDirectory(prefix="roborock-return-trip-") as directory:
         workspace = Path(directory)
         component = workspace / "custom_components" / "roborock_plus"
@@ -312,84 +153,45 @@ def main() -> int:
             shutil.copyfile(source, component / source.name)
         for test in TESTS + TEST_HELPERS:
             shutil.copyfile(REPO / test, workspace / test)
-        door_path = component / "garage_door.py"
-        runtime_path = component / "garage_runtime.py"
-        door_path.write_text(original, encoding="utf-8")
-        runtime_path.write_text(runtime_original, encoding="utf-8")
-
+        originals = {source: (component / source.name).read_text(encoding="utf-8")
+                     for source in (DOOR, RUNTIME)}
         try:
             baseline = _run_tests(workspace)
         except subprocess.TimeoutExpired:
             print("BASELINE FAILED (timed out)")
             return 1
-        if baseline.returncode != 0:
-            print("BASELINE FAILED")
-            print(baseline.stdout + baseline.stderr)
+        if baseline.returncode:
+            print("BASELINE FAILED", baseline.stdout, baseline.stderr)
             return 1
-        print("BASELINE PASSED", flush=True)
+        print("BASELINE PASSED", baseline.stdout.splitlines()[-1], flush=True)
 
-        for name, mutate in MUTATIONS:
-            if mutate.__code__.co_varnames[:1] == ("runtime",):
-                mutated_runtime = mutate(runtime_original)
-                if mutated_runtime == runtime_original:
-                    print(f"SETUP FAILED  {name}  (anchor not found)")
-                    escaped.append(name)
-                    continue
-                try:
-                    compile(mutated_runtime, str(runtime_path), "exec")
-                except SyntaxError as err:
-                    print(f"SETUP FAILED  {name}  (does not compile: {err})")
-                    escaped.append(name)
-                    continue
-                runtime_path.write_text(mutated_runtime, encoding="utf-8")
-                try:
-                    result = _run_tests(workspace)
-                except subprocess.TimeoutExpired:
-                    print(f"CAUGHT        {name}  (timed out)", flush=True)
-                    caught += 1
-                    continue
-                finally:
-                    runtime_path.write_text(runtime_original, encoding="utf-8")
-                if result.returncode != 0:
-                    print(f"CAUGHT        {name}", flush=True)
-                    caught += 1
-                else:
-                    print(f"ESCAPED       {name}", flush=True)
-                    escaped.append(name)
-                continue
-            mutated = mutate(original)
-            if mutated == original:
-                print(f"SETUP FAILED  {name}  (anchor not found)")
-                escaped.append(name)
-                continue
+        for name, source, changes in MUTATIONS:
+            path = component / source.name
+            mutated = originals[source]
             try:
-                compile(mutated, str(door_path), "exec")
-            except SyntaxError as err:
-                print(f"SETUP FAILED  {name}  (does not compile: {err})")
-                escaped.append(name)
-                continue
-            door_path.write_text(mutated, encoding="utf-8")
-            try:
+                for old, new in changes:
+                    if mutated.count(old) != 1:
+                        raise ValueError(f"expected one match for {old!r}")
+                    mutated = mutated.replace(old, new)
+                compile(mutated, str(path), "exec")
+                path.write_text(mutated, encoding="utf-8")
                 result = _run_tests(workspace)
-            except subprocess.TimeoutExpired:
-                print(f"CAUGHT        {name}  (timed out)", flush=True)
-                caught += 1
+            except (SyntaxError, ValueError, subprocess.TimeoutExpired) as err:
+                print(f"SETUP FAILED  {name}: {err}", flush=True)
                 continue
-            if result.returncode != 0:
-                print(f"CAUGHT        {name}", flush=True)
+            finally:
+                path.write_text(originals[source], encoding="utf-8")
+            failure = next((line for line in result.stdout.splitlines() if line.startswith("FAILED ")), None)
+            if result.returncode == 1 and failure:
+                print(f"CAUGHT        {name}  {failure}", flush=True)
                 caught += 1
-            else:
+            elif result.returncode == 0:
                 print(f"ESCAPED       {name}", flush=True)
-                escaped.append(name)
+            else:
+                print(f"TEST ERROR    {name}", result.stdout, result.stderr, flush=True)
 
-        door_path.write_text(original, encoding="utf-8")
-
-    print()
     print(f"{caught}/{len(MUTATIONS)} mutations caught")
-    if escaped:
-        print("ESCAPED: " + "; ".join(escaped))
-        return 1
-    return 0
+    return int(caught != len(MUTATIONS))
 
 
 if __name__ == "__main__":

@@ -462,7 +462,13 @@ async def _async_options_updated(hass: HomeAssistant, entry: RoborockConfigEntry
     if previous == current:
         return
     coordinators = getattr(data, 'v1', ())
-    if (previous is not None and previous.get(CONF_GARAGE_BINDINGS) == current.get(CONF_GARAGE_BINDINGS)
+    transition = hass.data.get("roborock_plus_exit_reload", {}).pop(entry.entry_id, None)
+    if transition is not None:
+        duid, old, expected, committed = transition
+        if not await committed:
+            return
+    if (transition is None and previous is not None
+            and previous.get(CONF_GARAGE_BINDINGS) == current.get(CONF_GARAGE_BINDINGS)
             and any(runtime.owns_garage_work() for c in coordinators
                     if (runtime := getattr(c, 'garage_runtime', None)) is not None)):
         data.options_reload_pending = True
@@ -475,7 +481,28 @@ async def _async_options_updated(hass: HomeAssistant, entry: RoborockConfigEntry
             candidates.begin()
         if (runtime := getattr(coordinator, 'garage_runtime', None)) is not None:
             runtime.shutdown()
-    await hass.config_entries.async_reload(entry.entry_id)
+    if transition is None:
+        await hass.config_entries.async_reload(entry.entry_id)
+        return
+
+    # Only this exact options change may hand off the in-memory review. A
+    # failed/cancelled reload, another update or process restart grants nothing.
+    restored = False
+    try:
+        original = any(getattr(c, "garage_runtime", None) is old for c in coordinators)
+        success = await hass.config_entries.async_reload(entry.entry_id)
+        latest = {key: value for key, value in entry.options.items() if key != INITIALIZED_KEY}
+        if not original or success is not True or expected != current or latest != expected:
+            return
+        for coordinator in getattr(getattr(entry, "runtime_data", None), "v1", ()):
+            new = getattr(coordinator, "garage_runtime", None)
+            if coordinator.duid == duid and new is not None and new is not old:
+                new.finish_exit_reload(old)
+                restored = True
+                return
+    finally:
+        if not restored:
+            old.notify("exit_reload_failed")
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: RoborockConfigEntry) -> bool:

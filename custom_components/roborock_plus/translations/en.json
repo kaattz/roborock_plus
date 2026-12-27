@@ -1390,10 +1390,12 @@
         "title": "Select garage robot",
         "description": "Select a V1 robot from this integration entry explicitly. Each door has one controller.",
         "data": {
-          "duid": "Robot"
+          "duid": "Robot",
+          "review_exit": "Review exit target and mode"
         },
         "data_description": {
-          "duid": "Bind to the stable device duid rather than a mutable entity name."
+          "duid": "Bind to the stable device duid rather than a mutable entity name.",
+          "review_exit": "Open the review for an enabled robot. Leave unchecked to edit dimensions and door contacts."
         }
       },
       "garage": {
@@ -1454,7 +1456,7 @@
           "controlled_exit_enabled": "Controlled exit before cleaning",
           "controlled_exit_timeout_seconds": "Exit waypoint timeout",
           "controlled_exit_direction": "Exit direction",
-          "controlled_exit_distance_mm": "Exit distance past the danger-zone edge"
+          "controlled_exit_distance_mm": "Extra distance beyond the boundary (mm)"
         },
         "data_description": {
           "open_travel_seconds": "Enter the measured full travel time in seconds (1–600). A timed or estimated source waits the full journey; there is no universal default.",
@@ -1466,10 +1468,10 @@
           "dock_settle_seconds": "Suggested: 5 seconds, adjustable from 1 to 300. At least two fresh dock observations must span this window; repeated old samples do not count.",
           "allow_estimated": "Timing cannot detect a jam, motor slip, or obstruction. Accept explicitly to use timed or estimated position evidence; estimates never become confirmed endpoints.",
           "handover_confirmed": "I calibrated endpoints/timing, checked that no task needs resuming and that the robot is safely docked, disabled old active door-control automations, and routed automatic closing through request_garage_close. Other robots sharing the legacy guard must be handled first.",
-          "controlled_exit_enabled": "Drive the robot straight out of the cabinet to a waypoint and shut the door before any clean command. Leave off unless the robot grazes a door on its way out.",
+          "controlled_exit_enabled": "Leave the cabinet before cleaning. Confirm the stopped position and clearance before dispatching a clean. Closing has separate safety checks.",
           "controlled_exit_timeout_seconds": "How long to wait for the waypoint before giving up. Reaching it is judged by position, not by this timeout.",
           "controlled_exit_direction": "Which way the robot leaves the cabinet. \"Auto\" uses the direction from the charger toward the centre of the danger zone; pick an axis by hand if that answer looks wrong.",
-          "controlled_exit_distance_mm": "How far past the danger-zone edge the robot should stop, in millimetres. Displayed as \"how far forward from the dock\" below. Too short and the robot never leaves the zone."
+          "controlled_exit_distance_mm": "For a configured door, measure from the outer edge of the sweep along the calibrated heading. The edge already includes the robot radius and safety margin. Unconfigured doors use the original zone edge."
         },
         "description_placeholders": {
           "exit_from_dock": "Distance from the dock"
@@ -1509,6 +1511,17 @@
           "parked_body_to_door_gap_mm": "Measure the horizontal perpendicular distance in mm. Only a circular body whose raw map point is its actual center is supported; do not confirm if uncertain.",
           "show_advanced_settings": "Open to configure the cover, endpoint feedback or timing. Hidden saved settings are preserved.",
           "equal_door_leaves": "Select and submit to suggest half the door span for missing widths; saved widths are never overwritten. Review on site."
+        }
+      },
+      "garage_exit": {
+        "title": "Exit review and permissions",
+        "description": "{robot} · Current mode {mode} · Supervision {supervision}\n\nTarget {target} · Valid geometry {geometry} · Permission {permission}\n\nDiagnostic {reason}\n\nPreview revision {revision}\n\nIn legacy mode the target is for comparison only. Check the corridor and exit direction in Zones. Check external door automations and automatic unlocking separately. Authorizing a supervised exit starts no cleaning and blocks all automatic closing for that run. Sweep mode requires a supervised check. Automatic closing needs separate approval.",
+        "data": {
+          "action": "Requested change",
+          "physical_checked": "I checked the installation and confirm this change"
+        },
+        "data_description": {
+          "physical_checked": "Check docking, door feedback and conflicting automations. Verify the actual route, stopping point and clearance before switching. Saving reloads the integration and rechecks the review."
         }
       }
     },
@@ -1565,11 +1578,28 @@
       "alignment_confirmation_required": "Confirm the exit direction and door-center alignment or measured offset.",
       "invalid_door_placement": "The exit direction or door-center offset is invalid. Select and review it again.",
       "geometry_calibration_update_required": "Update the old geometry by measuring the parked-body gap and confirming it on the map.",
-      "parked_candidate_required": "Read a valid raw parked robot position first."
+      "parked_candidate_required": "Read a valid raw parked robot position first.",
+      "invalid_exit_mode": "Invalid exit mode. Check the configuration.",
+      "exit_preview_expired": "Preview expired. Check the new revision before submitting again.",
+      "exit_confirmation_required": "Select a change and confirm the on-site checks.",
+      "exit_change_refused": "No mode or permission changed. Check the diagnostic and review again.",
+      "fixed_review_required": "Review and save the independent candidate in Zones first.",
+      "exit_bounds_unverified": "Verify docking, travel and stopping error bounds first.",
+      "exit_not_idle": "Check that the task ended, the robot docked and the door is at a confirmed endpoint.",
+      "exit_external_conflict": "Resolve external door and automatic unlocking conflicts.",
+      "exit_supervision_required": "Complete a supervised exit first.",
+      "exit_observation_only": "For comparison only. No permission granted.",
+      "exit_verification_locked": "Verification locked. Check the installation before releasing the lock.",
+      "exit_save_failed": "Settings could not be written. Check configuration and other active robots.",
+      "exit_reload_required": "Waiting for reload and review.",
+      "exit_review_required": "Review the corridor and runtime permissions again.",
+      "exit_legacy_invalid": "The legacy configuration or zone could not be verified."
     },
     "abort": {
       "no_supported_v1": "No loaded V1 robot is available in this entry. Restore the integration connection first.",
-      "options_changed": "The settings changed after this form was opened. Reopen the form to see the latest settings."
+      "options_changed": "The settings changed after this form was opened. Reopen the form to see the latest settings.",
+      "exit_unavailable": "Exit preview unavailable. Enable garage control and review the map in Zones.",
+      "exit_review_required": "Manage verification locks and mode changes in the exit review."
     }
   },
   "selector": {
@@ -1636,6 +1666,16 @@
       "options": {
         "left": "Left facing out",
         "right": "Right facing out"
+      }
+    },
+    "garage_exit_action": {
+      "options": {
+        "arm": "Authorize one supervised exit",
+        "release": "Cancel verification and release lock",
+        "sweep": "Confirm field results and enable sweep mode",
+        "legacy": "Validate and return to legacy mode",
+        "enable_close": "Approve automatic closing separately",
+        "disable_close": "Revoke automatic closing permission"
       }
     }
   },
@@ -1799,6 +1839,10 @@
         },
         "image_snapshot_id": {
           "name": "Reviewed immutable map snapshot"
+        },
+        "strategy": {
+          "name": "Independent candidate",
+          "description": "Use parked_20_v1 to review a separate candidate without a legacy zone. Existing calibration is retained. This grants no control permission."
         }
       }
     },
@@ -1820,6 +1864,10 @@
         },
         "image_snapshot_id": {
           "name": "Reviewed immutable map snapshot"
+        },
+        "strategy": {
+          "name": "Independent candidate",
+          "description": "Use parked_20_v1 to review a separate candidate without a legacy zone. Existing calibration is retained. This grants no control permission."
         }
       }
     }

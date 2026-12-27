@@ -25,7 +25,7 @@ def map_info(api):
 
 @pytest.mark.parametrize('change', [None, 'before_preview', 'background_walls', 'same_slot_recreated', 'multi_wall'])
 def test_confirmation_persists_the_candidate_wall_reference(monkeypatch, change):
-    from _garage_pkg.door_sweep_map_reference import build_wall_reference
+    from _garage_pkg.door_sweep_map_reference import build_fixed_wall_reference
 
     state = rig()
     info = map_info(state.entity.coordinator.properties_api)
@@ -62,7 +62,7 @@ def test_confirmation_persists_the_candidate_wall_reference(monkeypatch, change)
             return
         draft = await preview_service(state, candidate)
         expected = {'map_flag': 0, 'map_added_at': 123,
-                    'walls': build_wall_reference(raw, candidate, state.context['safe_zone'])}
+                    'walls': build_fixed_wall_reference(raw, candidate)}
         assert draft['map_reference'] == expected
         if change == 'background_walls':
             other = raw_map({(x + 1, y) for x, y in WALLS}, point=(100, 20))
@@ -118,6 +118,7 @@ def test_changing_saved_reference_breaks_confirmation_revision():
 ])
 @pytest.mark.parametrize('manual', [False, True], ids=['automatic', 'manual'])
 def test_return_uses_walls_from_post_pause_response(monkeypatch, caplog, change, manual):
+    caplog.set_level('INFO', logger='_garage_pkg.return_wall_shadow')
     state = setup(monkeypatch)
     runtime = state.runtime
     api = runtime.coordinator.properties_api
@@ -152,11 +153,8 @@ def test_return_uses_walls_from_post_pause_response(monkeypatch, caplog, change,
             info.add_time += 1
     elif change == 'configuration':
         runtime.entry.options['garage_bindings']['robot']['cover_entity_id'] = 'cover.other'
-    allowed = change in (None, 'cached_index', 'cached_walls', 'inflight_cache', 'opening_cache')
+    allowed = change not in ('fresh_position_in_sweep', 'configuration')
     reason = {
-        'response_walls': 'map_reference_walls_changed',
-        'both_walls': 'map_reference_walls_changed',
-        'recreated': 'map_reference_walls_changed',
         'fresh_position_in_sweep': 'robot_in_door_sweep',
         'configuration': 'geometry_confirmation_changed',
     }.get(change)
@@ -174,7 +172,9 @@ def test_return_uses_walls_from_post_pause_response(monkeypatch, caplog, change,
         assert state.robot.events == ['robot:app_pause', 'open_cover', 'robot:app_charge' if manual else 'robot:app_resume']
         assert not runtime.controller.held_at_door
         cache_logs = [record for record in caplog.records if 'Ignoring cached return map' in record.getMessage()]
-        if change in ('cached_walls', 'inflight_cache', 'opening_cache'):
+        if change in ('response_walls', 'both_walls', 'recreated'):
+            assert 'strict=map_reference_walls_changed result=diagnostic' in caplog.text
+        if change in ('cached_walls', 'both_walls', 'inflight_cache', 'opening_cache'):
             assert len(cache_logs) == 1
             assert 'map_reference_walls_changed' in cache_logs[0].getMessage()
         else:

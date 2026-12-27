@@ -12,7 +12,8 @@ from roborock import RoborockStateCode
 from roborock.devices.traits.v1.status import StatusTrait
 from roborock.roborock_message import RoborockDataProtocol
 
-from test_garage_post_pause_map import setup
+from test_garage_post_pause_map import response_frame, setup
+from garage_verified import GaragePositionSample, allow_close
 from test_garage_status_sample import Clock, methods
 
 
@@ -39,7 +40,8 @@ def wire_live_status(rig, clock=None, *, direct_queries=False):
             callback(frame)
     status.update_from_dps = deliver
     cls = methods(clock or Clock())
-    for name in ('observe_live_status', '_setup_v1_status_observer', '_update_status'):
+    coordinator._dock_top_up = None
+    for name in ('observe_live_status', '_setup_v1_status_observer', '_update_status', '_dock_already_sampled'):
         assert hasattr(cls, name), 'live observations must be wired to revocation'
         setattr(coordinator, name, getattr(cls, name).__get__(coordinator))
     if direct_queries:
@@ -56,11 +58,17 @@ def wire_live_status(rig, clock=None, *, direct_queries=False):
     ('moving_push', (2000, 0), ['robot:app_pause']),
     ('floor_changed', (2000, 0), ['robot:app_pause']),
     ('failed_recheck', (2000, 0), ['robot:app_pause']),
+    ('transient_recheck', (2000, 0), ['robot:app_pause', 'open_cover', 'robot:app_resume']),
 ])
 def test_return_with_status_request_crossing_pause(monkeypatch, reader, after, point, expected):
     from _garage_pkg.door_sweep_candidate import async_read_entity_status
+    from _garage_pkg.door_sweep_store import STORAGE_KEY
+    from _garage_pkg.exit_permission import frame_id
 
     rig = setup(monkeypatch, point=point)
+    rig.runtime.controller.docked_clearance = rig.runtime._docked_clearance
+    rig.runtime.hass.data[STORAGE_KEY].for_motion = lambda duid: dict(rig.record)
+    allow_close(rig.runtime.controller)
     coordinator = rig.runtime.coordinator
 
     class RobotClock:
@@ -94,11 +102,12 @@ def test_return_with_status_request_crossing_pause(monkeypatch, reader, after, p
                 await reply.wait()
                 state = 'returning_home'
             else:
+                if after == 'failed_recheck' or (after == 'transient_recheck' and len(requests) == 2):
+                    assert 'open_cover' not in rig.robot.events and not rig.calls
+                    raise TimeoutError('status unavailable')
                 if len(requests) == 2:
                     assert 'open_cover' not in rig.robot.events
                     assert not rig.calls
-                    if after == 'failed_recheck':
-                        raise TimeoutError('status unavailable')
                     status.update_from_dps({RoborockDataProtocol.BATTERY: 87})
                     if after == 'moving_push':
                         push(status, 'returning_home')
@@ -114,7 +123,7 @@ def test_return_with_status_request_crossing_pause(monkeypatch, reader, after, p
         entity = NS(coordinator=coordinator, _status_trait=status)
         first_read = coordinator._update_status() if reader == 'coordinator' else async_read_entity_status(entity)
         pending = asyncio.create_task(first_read)
-        await started.wait()
+        await asyncio.wait_for(started.wait(), timeout=2)
         send = coordinator.properties_api.command.send
         async def command(name, params=None):
             result = await send(name, params)
@@ -127,17 +136,39 @@ def test_return_with_status_request_crossing_pause(monkeypatch, reader, after, p
         coordinator.properties_api.command.send = command
         assert not await rt._sequence_step(manual_only=False)
         assert rig.robot.events == expected
+        if after == 'failed_recheck':
+            assert len(requests) == 4 and rt.controller.last_error == 'return_status_unavailable'
+        if after == 'transient_recheck':
+            # The crossing response and the push cannot confirm a pause.
+            assert rt.controller.return_pause_timing['ack_at'] is None
+            assert rt.controller.return_pause_timing['confirmed_at'] > requests[2]
         if len(expected) == 1:
             assert rt.controller.held_at_door
             assert not await rt._sequence_step(manual_only=False)
             assert rig.robot.events == expected
             return
         assert not rt.controller.held_at_door and rt.controller.is_returning()
+        # Use the installed door's timeout for the final charge, not the
+        # five-second operation budget of the pause/return fixture.
+        rt.binding['operation_timeout_seconds'] = 90
         for state, dock_task_active in [('docking', False), ('charging', True), ('charging', False)]:
             rig.robot.state = state
             await coordinator.async_refresh()
             finished = await rt._sequence_step(manual_only=False)
             if state == 'charging' and not dock_task_active:
+                assert not finished and rig.robot.events == expected
+                stamp = coordinator.garage_status_sample['sampled_at']
+                raw = rig.trait.raw_api_response = response_frame((0, 0))
+                coordinator.garage_dock_reference = GaragePositionSample(
+                    1, stamp, stamp, frame_id(raw), 'robot', 0, state, 0, 0, 0, 0)
+                # Each RPC above takes 125 ms. Start the last request 30 s after
+                # the first task-free charging sample, with fresh polls throughout.
+                for second in range(1, 31):
+                    rig.robot.now = stamp.timestamp() + second
+                    await coordinator.async_refresh()
+                    finished = await rt._sequence_step(manual_only=False)
+                    if second < 30:
+                        assert not finished and rig.robot.events == expected
                 assert finished
                 assert rig.robot.events == [*expected, 'close_cover']
                 assert rt.controller.closed_confirmed() and rt.controller.phase == 'idle'
@@ -145,7 +176,7 @@ def test_return_with_status_request_crossing_pause(monkeypatch, reader, after, p
             else:
                 assert not finished and rig.robot.events == expected
     asyncio.run(exercise())
-    assert len(rig.calls) == int(after == 'paused')
+    assert len(rig.calls) == int(after in ('paused', 'transient_recheck'))
     if after.startswith('moving'):
         assert rig.runtime.controller.last_error == 'return_robot_moved'
     if len(expected) == 1:
@@ -486,6 +517,7 @@ def test_departure_push_revokes_old_docked_open_exemption(monkeypatch, returns_t
 def test_only_post_departure_poll_can_restore_docked_exemption(monkeypatch, new_request):
     from datetime import datetime, timezone
     rig = setup(monkeypatch)
+    rig.runtime.controller.docked_clearance = lambda: None
     status, _ = wire_live_status(rig)
     coordinator = rig.runtime.coordinator
     coordinator.garage_status_sample['state'] = 'charging'

@@ -23,6 +23,7 @@ import pytest
 
 import garage_pkg_loader  # noqa: F401 - builds the package namespace
 from _garage_pkg.garage_door import GarageControlError, GarageController
+from garage_verified import allow_close, replay_departure
 
 
 class Rig:
@@ -60,7 +61,7 @@ class Rig:
         return {'ok': True}
 
     def build(self):
-        return GarageController(
+        controller = GarageController(
             binding={
                 'open_source': 'contact', 'close_source': 'contact',
                 'open_contact': 'binary_sensor.open',
@@ -76,6 +77,9 @@ class Rig:
             clock=lambda: self.now,
             departure_distance_mm=lambda: self.departure_distance,
         )
+        controller.docked_clearance = lambda: None
+        allow_close(controller)
+        return controller
 
 
 # --- outside a task, the door is not touched ---------------------------------
@@ -195,6 +199,7 @@ def test_departure_closing_still_happens():
     rig = Rig(opened=True, task_active=True, state='cleaning', docked=False)
     rig.outside = True
     controller = rig.build()
+    replay_departure(controller, lambda: rig.now)
 
     assert asyncio.run(controller.update_after_departure()) is False
     rig.now += 15.0

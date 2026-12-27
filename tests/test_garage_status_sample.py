@@ -32,12 +32,14 @@ def methods(clock):
     coordinator = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "RoborockDataUpdateCoordinator")
     selected = [node for node in coordinator.body if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and node.name in {
         "_update_status", "async_read_garage_status", "_update_device_prop", "_async_update_data",
-        "observe_live_status", "_setup_v1_status_observer",
+        "_dock_already_sampled",
+        "observe_live_status", "_setup_v1_status_observer", "_defer_garage_refresh", "_observing_departure",
     }]
     helper = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "_refresh_traits")
     wrapper = ast.ClassDef(name="Coordinator", bases=[], keywords=[], body=selected, decorator_list=[])
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), helper, wrapper], type_ignores=[])
     scope = {
+        "asyncio": asyncio,
         "async_read_status": async_read_status,
         "RoborockStateCode": RoborockStateCode,
         "RoborockDataProtocol": RoborockDataProtocol,
@@ -71,6 +73,7 @@ class Harness:
         self.status = NS(state=NS(name="charging"), state_name="charging", in_cleaning=0, in_returning=0, refresh=self.status_rpc)
         self.other = NS(refresh=self.other_rpc)
         self.coordinator = methods(self.clock)()
+        self.coordinator._dock_top_up = None
         self.coordinator.display_status = Mock()
         self.coordinator.properties_api = NS(
             status=self.status, consumables=self.other, clean_summary=None,

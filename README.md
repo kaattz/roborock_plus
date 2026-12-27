@@ -2,9 +2,11 @@
 
 [![HACS](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz/)
 
-当前版本 **[v0.14.0](https://github.com/kaattz/roborock_plus/releases/tag/v0.14.0)** · [中文更新记录](CHANGELOG.md)
+当前版本 **[v0.14.1](https://github.com/kaattz/roborock_plus/releases/tag/v0.14.1)** · [中文更新记录](CHANGELOG.md)
 
-**升级提醒**　已开启「清扫前受控出库」的 G20S Ultra 在普通固定柜门模式下改用遥控离座。请先核对[离座条件与关门流程](#清扫与返航流程)。使用分区定时清扫的用户需[单独更新蓝图](#配套蓝图)。
+**从 v0.14.0 升级**　本次仅修复 Home Assistant 设备注册兼容性问题，无需重新标定柜门或更新蓝图。
+
+**从 v0.13.0 或更早版本升级**　已开启「清扫前受控出库」的 G20S Ultra 在普通固定柜门模式下改用遥控离座。请先核对[离座条件与关门流程](#清扫与返航流程)。使用分区定时清扫的用户需[单独更新蓝图](#配套蓝图)。
 
 基于官方内置 `roborock` 集成演化的 Home Assistant 自定义集成。除了保留原有能力、补齐暂停恢复语义之外，主要解决一件事：
 扫地机停在一扇电动门后面，出门清扫时门要开，回来时门要开，其余时间门要关，而任何一步出错都不能让它撞门。

@@ -3,7 +3,8 @@
 Identifiers and connections became unique per config entry in HA 2026.8, which
 deprecated the unscoped lookup and the config-entry update parameters. These
 calls only log a warning for custom integrations today but raise from HA
-2027.8, so they are pinned here.
+2027.8, so they are pinned here. HA 2026.12 also deprecated ATTR_CONNECTIONS
+alongside dictionary access to DeviceInfo.
 
 See https://developers.home-assistant.io/blog/2026/07/21/device-registry-single-config-entry/
 and https://developers.home-assistant.io/blog/2026/08/24/device-registry-follow-up-changes/
@@ -11,12 +12,12 @@ and https://developers.home-assistant.io/blog/2026/08/24/device-registry-follow-
 
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 COMPONENT = ROOT / "custom_components" / "roborock_plus"
 
 # Patterns that are deprecated and must not appear in the integration.
 FORBIDDEN = {
+    "ATTR_CONNECTIONS": "use DeviceInfo connections without the deprecated constant",
     # Ambiguous: identifiers are only unique per config entry now.
     "async_get_device(": "use async_get_device_by_identifier / async_get_devices",
     "async_is_composite_device_id": "removed in 2027.9",

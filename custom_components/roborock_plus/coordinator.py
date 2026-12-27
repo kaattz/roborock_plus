@@ -29,7 +29,6 @@ from roborock.roborock_message import (
 )
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import ATTR_CONNECTIONS
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
@@ -208,9 +207,11 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         )
         self.device_info = get_device_info(device)
         if mac := properties_api.network_info.mac:
-            self.device_info[ATTR_CONNECTIONS] = {
-                (dr.CONNECTION_NETWORK_MAC, dr.format_mac(mac))
-            }
+            connections = {(dr.CONNECTION_NETWORK_MAC, dr.format_mac(mac))}
+            if isinstance(self.device_info, dict):
+                self.device_info["connections"] = connections
+            else:
+                self.device_info.connections = connections
         self.last_update_state: str | None = None
         # Keep track of last attempt to refresh maps/rooms to know when to try again.
         self._last_home_update_attempt: datetime

@@ -209,10 +209,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: RoborockConfigEntry) -> 
     # check the disabled state before creating coordinators.
     device_registry = dr.async_get(hass)
     for device in devices:
-        device_registry.async_get_or_create(
-            config_entry_id=entry.entry_id,
-            **get_device_info(device),
-        )
+        info = get_device_info(device)
+        if isinstance(info, dict):  # Legacy DeviceInfo is a TypedDict.
+            device_registry.async_get_or_create(config_entry_id=entry.entry_id, **info)
+        else:
+            device_registry.async_get_or_create_from_info(
+                config_entry_id=entry.entry_id, device_info=info
+            )
 
     enabled_devices = [
         device

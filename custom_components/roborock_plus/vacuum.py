@@ -40,6 +40,7 @@ from .entity import (
     RoborockCoordinatedEntityB01Q7,
     RoborockCoordinatedEntityB01Q10,
     RoborockCoordinatedEntityV1,
+    RoborockEntityV1,
 )
 from .clean_command_watch import async_watch_clean_command_started
 from .garage_commands import command_value, should_guard_clean_command
@@ -247,15 +248,27 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         params: dict[str, Any] | list[Any] | int | None = None,
     ) -> dict:
         """Route every V1 transport entry through the opted-in garage owner."""
+        async def dispatch() -> dict:
+            if command_name(command) != "get_map_v1":
+                return await super(RoborockVacuum, self).send(command, params)
+            from .v1_map_access import service_map_slot
+
+            # The usual coordinated send also refreshes HA. Release the map
+            # slot first so that refresh can schedule its own position read.
+            async with service_map_slot(self.coordinator) as available:
+                if not available:
+                    raise HomeAssistantError(translation_domain=DOMAIN, translation_key="map_failure")
+                response = await RoborockEntityV1.send(self, command, params)
+            await self.coordinator.async_refresh()
+            return response
+
         try:
             if is_garage_configured(self.coordinator):
                 runtime = getattr(self.coordinator, 'garage_runtime', None)
                 if runtime is None:
                     raise GarageControlError(getattr(self.coordinator, 'garage_setup_error', None) or 'session_recovery_required')
                 self.coordinator.garage_vacuum_entity_id = getattr(self, 'entity_id', None)
-                return await runtime.async_send(
-                    command, lambda: super(RoborockVacuum, self).send(command, params),
-                )
+                return await runtime.async_send(command, dispatch)
         except GarageControlError as err:
             if err.reason in ("door_reference_review_required", "dock_reference_drift"):
                 raise ServiceValidationError(translation_domain=DOMAIN, translation_key=err.reason) from err
@@ -263,7 +276,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
                 translation_domain=DOMAIN, translation_key='garage_control_error',
                 translation_placeholders={'reason': err.reason},
             ) from err
-        return await super().send(command, params)
+        return await dispatch()
 
     async def async_start_garage_cleaning_stage(
         self, stage: dict[str, Any], previous_receipt: dict[str, Any] | None = None,
@@ -540,11 +553,13 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         earlier task's position for hours -- which is how a parked robot came
         to be reported in the living room while standing in the danger zone.
         """
+        from .v1_map_access import position_content
+
         map_content_trait = self.coordinator.properties_api.map_content
         refreshed = await self._async_try_refresh_map_content(map_content_trait)
         if refreshed:
             self.coordinator.note_map_position_sample()
-        map_data = map_content_trait.map_data
+        map_data = position_content(self.coordinator).map_data
         if map_data is None:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -599,12 +614,17 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         The vacuum rejects or times out on map reads while it is busy, so a
         failed read is not an error the caller has to surface.
         """
+        from .v1_map_access import map_reserved, service_map_slot
+
         try:
-            await map_content_trait.refresh()
+            async with service_map_slot(self.coordinator) as available:
+                if not available:
+                    return False
+                await map_content_trait.refresh()
         except (RoborockException, ValueError) as err:
             _LOGGER.debug("Keeping cached map content: %s", err)
             return False
-        return True
+        return not map_reserved(self.coordinator)
 
     async def get_dock_position(self) -> ServiceResponse:
         """Get the real marker in the currently loaded map, never a default."""
@@ -627,9 +647,13 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         close_margin: int,
     ) -> ServiceResponse:
         """Get a suggested safe zone from dock-relative geometry."""
+        from .v1_map_access import service_map_slot
+
         map_content_trait = self.coordinator.properties_api.map_content
         try:
-            await map_content_trait.refresh()
+            async with service_map_slot(self.coordinator) as available:
+                if available:
+                    await map_content_trait.refresh()
         except (RoborockException, ValueError) as err:
             _LOGGER.debug(
                 "Safe-zone suggestion map refresh failed for %s: %s",
@@ -692,13 +716,17 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
             placement_suggestion,
         )
         from .safe_zone_editor import exit_clearance_for
+        from .v1_map_access import map_reserved, position_content, service_map_slot
+        from .v1_position_trust import ResolvedPosition
+
         candidates = get_candidates(self.coordinator)
         generation = candidates.begin() if prepare_candidate else None
         home_read_succeeded = False
         map_before = None
         try:
-            await async_read_entity_status(self)
-            map_before = self._status_trait.current_map
+            if not map_reserved(self.coordinator):
+                await async_read_entity_status(self)
+                map_before = self._status_trait.current_map
         except (RoborockException, ValueError) as err:
             _LOGGER.debug("Editor initial status read failed for %s: %s", self.entity_id, err)
 
@@ -713,16 +741,19 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
             # its floor. Run it LAST: another map read here would leave home at A
             # and map_content at B, defeating the raw-response guard below.
             if map_before is not None and getattr(self._home_trait, '_discovery_completed', False) is True:
-                await self._home_trait.refresh()
-                home_read_succeeded = True
+                async with service_map_slot(self.coordinator) as available:
+                    if available:
+                        await self._home_trait.refresh()
+                        home_read_succeeded = True
         except (RoborockException, ValueError) as err:
             _LOGGER.debug(
                 "Falling back to cached home data for %s: %s", self.entity_id, err
             )
         map_after = None
         try:
-            await async_read_entity_status(self)
-            map_after = self._status_trait.current_map
+            if not map_reserved(self.coordinator):
+                await async_read_entity_status(self)
+                map_after = self._status_trait.current_map
         except (RoborockException, ValueError):
             pass  # Browsing cached content is allowed; confirmation is not.
 
@@ -831,13 +862,20 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         current_position = None
         calibration = None
         image_meta = None
-        # Resolved unconditionally: `map_data` can legitimately be absent while
-        # the home data above still produced a map, and the trust fields below
-        # are reported either way.
-        resolved = self.coordinator.resolve_vacuum_position()
+        # The live position can be newer than every rendered image. Keep the
+        # cached image browsable without drawing a marker from a different frame.
+        home_content = (self._home_trait.home_map_content or {}).get(current_map.map_flag)
+        browsing = map_reserved(self.coordinator) or position_content(self.coordinator) is not map_content_trait
+        frame_content = map_content_trait
+        if browsing:
+            resolved = ResolvedPosition(None, None, False, "sample_too_old")
+            live = getattr(self.coordinator, 'live_map_frame', None)
+            frame_content = live.content if live is not None and live.map_flag == current_map.map_flag else home_content
+        else:
+            resolved = self.coordinator.resolve_vacuum_position()
         # Capture all products of this parse in the same event-loop turn.
-        frame_data = map_content_trait.map_data
-        frame_png = getattr(map_content_trait, 'image_content', None)
+        frame_data = getattr(frame_content, 'map_data', None)
+        frame_png = getattr(frame_content, 'image_content', None)
         if frame_data is not None:
             if resolved.x is not None and resolved.y is not None:
                 current_position = {"x": resolved.x, "y": resolved.y}
@@ -869,10 +907,9 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         # The exact image entity and HomeTrait's map-keyed payload must agree.
         # This only associates the preview geometry with its floor, and says
         # nothing about when the robot position inside that payload was sampled.
-        home_content = (self._home_trait.home_map_content or {}).get(current_map.map_flag)
-        raw = getattr(map_content_trait, 'raw_api_response', None)
+        raw = getattr(frame_content, 'raw_api_response', None)
         source_verified = bool(
-            home_read_succeeded and map_read_succeeded
+            not browsing and home_read_succeeded and map_read_succeeded
             and map_before is not None and map_before == map_after == current_map.map_flag
             and exact_image_entity_id is not None and image_entity_id == exact_image_entity_id
             and image_url and raw is not None and home_content is not None
@@ -905,7 +942,8 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
             await async_prepare_candidate(self, result, generation)
             from .safe_zone_editor import issue_zone_snapshot
             zone_png = frame_png
-            if (getattr(resolved, 'from_dock', False) and isinstance(raw, bytes)
+            if (source_verified and not map_reserved(self.coordinator)
+                    and getattr(resolved, 'from_dock', False) and isinstance(raw, bytes)
                     and (converter := getattr(map_content_trait, 'converter', None)) is not None
                     and callable(getattr(converter, 'parse_map_content', None))):
                 from functools import partial
@@ -929,6 +967,16 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
                 corrected = await executor(rerender) if callable(executor) else rerender()
                 if corrected is not None:
                     zone_png = corrected
+            if not browsing and map_reserved(self.coordinator):
+                # Protection may have started while preparing the candidate.
+                if candidates.generation == generation:
+                    candidates.begin()
+                result.update(current_position=None, position_trusted=False, position_source="sample_too_old")
+                result['door_sweep'].update(
+                    available=False, source_available=False, confirmed=False, can_confirm=False,
+                    configuration_confirmed=False, position_verifiable=False, preview_revision=None,
+                    status='invalid', reason='map_source_unverified', parked_candidate=None, image_data_url=None,
+                )
             result['zone_editor_snapshot'] = issue_zone_snapshot(self, result, zone_png)
         result['exit_clearance'] = exit_clearance_for(self.coordinator)
         if invalid_review:

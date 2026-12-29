@@ -72,7 +72,8 @@ def assess(rt, raw=None):
         if not review:
             raise ValueError('fixed_review_required')
         if raw is None:
-            raw = rt.coordinator.properties_api.map_content.raw_api_response
+            from .v1_map_access import position_content
+            raw = position_content(rt.coordinator).raw_api_response
         sweep = fixed_geometry(rt, raw)
         geometry = True
         if rt.exit_evidence is None:
@@ -123,7 +124,8 @@ class ExitPermission:
         self.key = (getattr(rt.entry, 'entry_id', None), rt.coordinator.duid)
 
     def accept_frame(self, raw, previous):
-        current = self.rt.coordinator.properties_api.map_content.raw_api_response
+        from .v1_map_access import position_content
+        current = position_content(self.rt.coordinator).raw_api_response
         token = frame_id(raw)
         if token in self.frames or any(token == frame_id(frame) for frame in (previous, current)):
             raise GarageControlError('position_unverifiable')

@@ -1,0 +1,18 @@
+{
+  "origin": "2026-12-29T09:33:00+08:00",
+  "opening": -179.324780,
+  "cover_open": -178.544299,
+  "left_closed": -171.534722,
+  "fully_open": -144.048396,
+  "close_request": 15.444708,
+  "closing": 15.661899,
+  "cover_closed": 16.407942,
+  "left_open": 21.278729,
+  "expired": 22.265,
+  "map_age": 2.088,
+  "rpc_age": 1.087,
+  "status_age": 0.514,
+  "pause_ack_check": 22.347,
+  "paused": 26.909465,
+  "fully_closed": 43.696552
+}

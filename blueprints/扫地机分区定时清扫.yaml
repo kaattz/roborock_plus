@@ -15,7 +15,7 @@ blueprint:
     —— 蓝图从选中的扫地机设备上自己找。同理「拖地强度」\n和「拖地模式」两个 select 也是自己找的，所以整套只填一个实体。\n\n推导判据（都取自设备实际能力，不靠名字）：\n\n|
     要找 | 判据 |\n| --- | --- |\n| 任务进行中 | 该设备上 `device_class: running` 且 id 含 `task_active`
     |\n| 设备状态 | 该设备上唯一同时支持 `manual_mode` 与 `segment_cleaning` 的传感器 |\n| 拖地强度 | 该设备上 options 同时含 `off` 与 `extreme` |\n| 拖地模式 | 该设备上 options 含 `deep_plus`
-    |\n\n找不到时**告警并停止**，不猜、不跳过。\n\n## 柜门\n\n开门由集成的 `garage_guard` 在下发命令前自动完成，本蓝图不管门。\n"
+    |\n\n找不到时**告警并停止**，不猜、不跳过。\n\n## 柜门\n\n开门由集成的 `garage_guard` 在下发命令前自动完成，本蓝图不管门。\n若同一设备上的车库控制故障传感器在清扫期间告警或失联，即使回站时已恢复，也会提示核对清扫结果。\n"
   domain: automation
   author: kaattz
   homeassistant:
@@ -258,6 +258,13 @@ variables:
   area_label: "{{ areas | map('area_name') | join('、') }}"
   device_entities_list: '{{ device_entities(device_id(vacuum_entity)) | default([],
     true) }}'
+  garage_fault_entities: >-
+    {{ expand(device_entities_list)
+       | selectattr('entity_id', 'match', '^binary_sensor[.]')
+       | selectattr('attributes.task_door_mode', 'defined')
+       | selectattr('attributes.device_class', 'defined')
+       | selectattr('attributes.device_class', 'eq', 'problem')
+       | map(attribute='entity_id') | list }}
   status_entity: >-
     {% set found = expand(device_entities_list)
        | selectattr('entity_id', 'match', '^sensor[.]')
@@ -285,6 +292,7 @@ variables:
   deadline: '{{ as_timestamp(now()) + (retry_window | int(0)) * 60 }}'
   # 遥控期间 vacuum 也显示 cleaning，task_active 也会亮。必须等设备报真实清扫。
   clean_started: false
+  garage_start: []
   # 服务可能在离座后才抛错。只有上次尝试以来一直停靠、无任务才可重试。
   attempt_mark: []
 triggers: !input my_trigger
@@ -394,6 +402,13 @@ actions:
           - condition: template
             value_template: '{{ wait.completed }}'
           then:
+          # 记录本轮正常状态的起点。故障恢复后 last_changed 仍会变化，
+          # 正常的拆拖布和返航仅更新阶段属性，不影响判定。
+          - variables:
+              garage_start: &garage_mark >-
+                {{ expand(garage_fault_entities) | selectattr('state', 'eq', 'off')
+                   | sort(attribute='entity_id') | map(attribute='last_changed')
+                   | map('as_timestamp') | list }}
           - variables:
               clean_started: true
         - if:
@@ -471,6 +486,7 @@ actions:
   - variables:
       clean_minutes: >-
         {{ ((as_timestamp(now()) - clean_started_at) / 60) | round(0) | int }}
+      garage_end: *garage_mark
   - if:
     - condition: template
       value_template: >-
@@ -501,11 +517,25 @@ actions:
           value_template: >-
             {{ is_state(vacuum_entity, 'docked') or is_state(vacuum_entity, 'charging') }}
         then:
-        - action: '{{ notify_script }}'
-          data:
-            level: info
-            title: '{{ area_label }}：已完成'
-            message: '清扫结束，用时约 {{ clean_minutes }} 分钟。扫地机状态：{{ states(vacuum_entity) }}。'
+        - if:
+          - condition: template
+            value_template: >-
+              {{ garage_start | count == garage_fault_entities | count
+                 and garage_end == garage_start }}
+          then:
+          - action: '{{ notify_script }}'
+            data:
+              level: info
+              title: '{{ area_label }}：已完成'
+              message: '清扫结束，用时约 {{ clean_minutes }} 分钟。扫地机状态：{{ states(vacuum_entity) }}。'
+          else:
+          - action: '{{ notify_script }}'
+            data:
+              level: warning
+              title: '{{ area_label }}：清扫结果待确认'
+              message: >-
+                扫地机已回站，但本轮柜门控制曾告警或状态不可用。
+                请核对清扫记录，确认是否有遗漏区域。
         else:
         - action: '{{ notify_script }}'
           data:

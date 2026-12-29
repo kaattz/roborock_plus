@@ -141,11 +141,15 @@ def test_late_older_response_cannot_replace_newer_candidate():
     state = rig()
     async def exercise():
         waiting, release = asyncio.Event(), asyncio.Event()
-        async def block():
-            state.before_response = None
+        # RPCs are serialized. A previous response may still finish rendering
+        # after a newer preview has been issued.
+        parse = state.trait.converter.async_parse_map_content
+        async def block(raw):
+            state.trait.converter.async_parse_map_content = parse
             waiting.set()
             await release.wait()
-        state.before_response = block
+            return await parse(raw)
+        state.trait.converter.async_parse_map_content = block
         old_context = {**state.context, 'door_sweep': dict(state.context['door_sweep'])}
         old_generation = state.candidates.begin()
         task = asyncio.create_task(state.module.async_prepare_candidate(state.entity, old_context, old_generation))

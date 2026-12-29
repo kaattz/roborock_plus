@@ -48,7 +48,7 @@ def test_dock_status_expiry_is_distinct_from_map_expiry(monkeypatch, caplog, age
     c = h.coordinator
     c.garage_status_sample["request_started_at"] -= timedelta(seconds=status_age - age)
     identity = c._position_identity(h.now)
-    c._record_position(c._begin_live_map_read(), h.start, h.start, identity, None)
+    c._record_position(c._begin_live_map_read(), h.start, h.start, identity, None, h.trait)
     ref = c.garage_dock_reference
     assert ref and c.garage_position_sample
     h.now += timedelta(seconds=age)
@@ -85,6 +85,43 @@ def test_dock_refresh_respects_normal_poll_and_lock(monkeypatch, case):
         assert c.async_read_garage_status.await_count == int(case == "due")
 
     asyncio.run(run())
+
+
+def test_protective_pause_with_no_push_or_scheduled_poll(monkeypatch, caplog):
+    from test_garage_departure_map import DepartureRig
+
+    h = docked(monkeypatch)
+    c = h.coordinator
+    c._local_status_poll_interval = timedelta(seconds=5)
+    rig = DepartureRig()
+    ctl = rig.runtime.controller
+    ctl.hold_at_door("close_aborted_position_lost")
+    ctl.collecting_close_position = ctl.close_interrupted = True
+    ctl.close_protection = None
+    c.garage_runtime.controller = ctl
+    ctl.dock_status_read_due = c.dock_status_read_due
+    reads = []
+
+    async def read():
+        reads.append(h.now)
+        rig.state = "paused"
+        rig.publish_sample(new_map=False)
+        return rig.coordinator.garage_status_sample
+
+    async def wait(seconds):
+        rig.mono += seconds
+        rig.now += seconds
+        h.now += timedelta(seconds=seconds)
+
+    async def pause():
+        rig.events.append("pause")
+
+    c.async_read_garage_status = read
+    ctl.sleep = wait
+    asyncio.run(ctl._protect_close(None, pause, ctl.last_error, ctl._command_epoch))
+    assert rig.events == ["pause"] and ctl.held_at_door
+    assert reads == [h.start + timedelta(seconds=1)]
+    assert "stop_verified=False pause_safe=True" in caplog.text
 
 
 @pytest.mark.parametrize("first", ["ordinary", "top_up", "ordinary_finished"])

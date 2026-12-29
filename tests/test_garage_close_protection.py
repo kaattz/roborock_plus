@@ -1,7 +1,9 @@
 """Endpoint-only and instrumented door replays share the physical clearance checks."""
 import asyncio
+import json
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 from garage_verified import allow_close
@@ -94,6 +96,138 @@ def test_endpoint_only_departure(scenario):
         assert c.held_at_door and c.close_interrupted and c.last_error == 'close_stop_unverified'
         assert rig.issues[-1]['active'] and rig.issues[-1]['reason'] == c.last_error
         assert not any('resume' in event or 'open_cover' in event for event in rig.events)
+
+
+@pytest.mark.parametrize('early_closed', [True, False])
+def test_dec29_close_lost_map_and_late_pause(early_closed, caplog):
+    """Replay the endpoint echo and compare with a cover still reporting travel."""
+    t = json.loads((Path(__file__).parent / 'fixtures' / 'garage_close_20261229.json').read_text('utf-8'))
+    rig = DepartureRig()
+    c = rig.runtime.controller
+    c.close_protection = None
+    c.binding['operation_timeout_seconds'] = 90
+    rig.state = 'segment_cleaning'
+    rig.mono = rig.now = t['close_request'] - 15
+    rig.publish_sample()
+    lookup = rig.hass.states.get
+
+    def observed(key):
+        value = lookup(key)
+        if key == 'cover.garage' and rig.closing and early_closed and rig.mono >= t['cover_closed']:
+            value.state = 'closed'
+            value.attributes['current_position'] = 0
+        if key == 'binary_sensor.open' and rig.mono < t['left_open']:
+            value.state = 'off'
+        return value
+
+    async def advance(delay):
+        end = rig.mono + delay
+        if rig.mono < t['expired'] <= end:
+            end = t['expired']
+        rig.mono = end
+        rig.now = rig.mono
+        if rig.mono >= t['paused']:
+            rig.state = 'paused'
+        rig.publish_sample(new_map=rig.mono < t['expired'])
+        if rig.mono >= t['expired']:
+            rig.coordinator.garage_position_sample = None
+            rig.coordinator.last_map_position_update = None
+
+    async def send(command):
+        rig.events.append('robot:' + command)
+        await advance(t['pause_ack_check'] - rig.mono)
+
+    rig.hass.states.get = observed
+    rig.coordinator.properties_api.command.send = send
+    rig.coordinator.async_refresh = lambda: advance(0)
+    c.sleep = advance
+    rig.close_confirms = False
+
+    async def replay():
+        await rig.tick()
+        await advance(15)
+        await rig.tick()
+        assert t['paused'] <= rig.mono < t['expired'] + c.PAUSE_CONFIRM_TIMEOUT_SECONDS
+        assert not c.closed_confirmed()
+        rig.closing = False
+        await advance(t['fully_closed'] - rig.mono)
+        c.refresh()
+        assert c.closed_confirmed()
+
+    asyncio.run(replay())
+    assert 'cause=close_aborted_position_lost stop_verified=False pause_safe=True' in caplog.text
+    expected = ['cover:close_cover'] + ([] if early_closed else ['cover:stop_cover'])
+    assert rig.events == [*expected, 'robot:app_pause']
+    assert c.held_at_door and c.close_interrupted and c.last_error == 'close_stop_unverified'
+    assert rig.issues[-1]['active']
+
+
+@pytest.mark.parametrize('case', ['immediate', 'timeout', 'old_request', 'stale', 'late', 'epoch', 'failed'])
+def test_protective_pause_requires_fresh_response_in_same_window(case, caplog):
+    rig = DepartureRig()
+    c = rig.runtime.controller
+    c.close_protection = None
+    c.hold_at_door('close_aborted_position_lost')
+    start = rig.mono
+
+    async def pause():
+        rig.events.append('pause')
+        if case == 'failed':
+            raise TimeoutError
+        if case == 'epoch':
+            c.cancel_return()
+        if case != 'timeout':
+            rig.state = 'paused'
+        rig.publish_sample(dt_seconds=5.01 if case == 'late' else .08)
+        if case == 'old_request':
+            rig.coordinator.garage_status_sample['request_started_at'] -= timedelta(seconds=1)
+        if case == 'stale':
+            rig.coordinator.last_update_success = False
+
+    asyncio.run(c._protect_close(None, pause, c.last_error, c._command_epoch))
+    assert rig.events == ['pause']
+    assert c.held_at_door
+    assert f'pause_safe={case == "immediate"}' in caplog.text
+    if case == 'timeout':
+        assert rig.mono - start == pytest.approx(c.PAUSE_CONFIRM_TIMEOUT_SECONDS)
+
+
+def test_cancel_while_waiting_for_protective_pause_keeps_interlock(caplog):
+    rig = DepartureRig(close_confirms=False)
+    c = rig.runtime.controller
+    c.close_protection = None
+
+    async def replay():
+        waiting, release = asyncio.Event(), asyncio.Event()
+
+        async def acknowledge(command):
+            rig.events.append('robot:' + command)
+
+        async def advance(delay):
+            if 'robot:app_pause' in rig.events:
+                waiting.set()
+                await release.wait()
+                rig.state = 'paused'
+            rig.publish_sample(dt_seconds=delay, new_map=False)
+            rig.coordinator.garage_position_sample = None
+
+        rig.coordinator.properties_api.command.send = acknowledge
+        c.sleep = advance
+        await rig.tick()
+        rig.publish_sample(dt_seconds=15)
+        task = asyncio.create_task(rig.tick())
+        await asyncio.wait_for(waiting.wait(), 1)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert c._closing and c.held_at_door and not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(replay())
+    assert rig.events == ['cover:close_cover', 'cover:stop_cover', 'robot:app_pause']
+    assert 'stop_verified=False pause_safe=True' in caplog.text
+    assert c.held_at_door and c.close_interrupted and not c._closing
 
 
 def test_untrusted_idle_cannot_close_explicitly():

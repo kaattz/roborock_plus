@@ -1,11 +1,11 @@
-"""The blueprint, replayed against the two endings recorded on 2026-11-10.
+"""Replay the 2026-11-10 endings and the 2026-12-29 garage interruption.
 
-Both are real sequences read out of the recorder, and both produced a wrong
-notification:
+Real sequences read out of the recorder produced wrong notifications:
 
 * the afternoon clean **finished** (0 -> 4.2 m², device error sensor `none`) but
   the completion block sampled `vacuum` at 15:09:21, five seconds before it
   reached `docked`, saw `returning`, and announced "清扫异常结束";
+* a garage fault cleared on manual return, so the aborted task looked complete;
 * every successful clean, finished or not, was followed by "扫地机定时清扫未执行",
   because that block asked `task_active` *now* instead of whether a clean had
   ever started in this round.
@@ -49,6 +49,8 @@ BROKEN = "清扫异常结束"
 NEVER_RAN = "未执行"
 STATUS = "sensor.memory_activity"
 OPTIONS = {"options": ["charging", "manual_mode", "segment_cleaning"]}
+GUARD = "binary_sensor.renamed_guard"
+WATER = "binary_sensor.water_low"
 
 
 def _inputs(retry_window: int = 30) -> dict:
@@ -144,6 +146,12 @@ async def _replay_with_states(scenario: str, retry_window: int | None) -> list[d
             )
 
         start_idle()
+        device_entities = [STATUS]
+        if scenario.startswith("garage_"):
+            device_entities.extend([GUARD, WATER])
+            guard_attrs = {"device_class": "problem", "task_door_mode": "after_exit"}
+            set_state(GUARD, "off", {**guard_attrs, "phase": "idle"})
+            set_state(WATER, "off", {"device_class": "problem"})
 
         async def setting(call) -> None:
             return None
@@ -157,6 +165,40 @@ async def _replay_with_states(scenario: str, retry_window: int | None) -> list[d
 
             async def ending() -> None:
                 await asyncio.sleep(0.2)
+                if scenario.startswith("garage_"):
+                    # 2026-12-29 09:31:21–09:32:05. The normal mop detour
+                    # changes phase and pauses motion without ending the task.
+                    set_state("vacuum.memory_robot", "returning")
+                    set_state(STATUS, "going_to_wash_the_mop", OPTIONS)
+                    set_state(GUARD, "off", {**guard_attrs, "phase": "pausing_return"})
+                    set_state("vacuum.memory_robot", "paused")
+                    set_state(STATUS, "paused", OPTIONS)
+                    set_state("vacuum.memory_robot", "docked")
+                    set_state(STATUS, "detaching_the_mop", OPTIONS)
+                    set_state("vacuum.memory_robot", "cleaning")
+                    set_state(STATUS, "segment_cleaning", OPTIONS)
+                    set_state(GUARD, "off", {**guard_attrs, "phase": "closing"})
+                    if scenario == "garage_manual_return":
+                        # 09:33:22 protection, 09:33:26 pause, 09:35:50
+                        # manual return. At 09:36:26 the fault already clears.
+                        for reason in ("close_aborted_position_lost", "close_stop_unverified"):
+                            set_state(
+                                GUARD, "on",
+                                {**guard_attrs, "phase": "held_at_door", "reason": reason},
+                            )
+                        set_state("vacuum.memory_robot", "paused")
+                        set_state(STATUS, "paused", OPTIONS)
+                        set_state("vacuum.memory_robot", "returning")
+                        set_state(GUARD, "off", {**guard_attrs, "phase": "outside"})
+                    elif scenario == "garage_sensor_lost":
+                        hass.states.async_remove(GUARD)
+                    else:
+                        # Another problem sensor on this robot is not a door fault.
+                        set_state(WATER, "on", {"device_class": "problem"})
+                    set_state(STATUS, "returning_home", OPTIONS)
+                    await asyncio.sleep(0)
+                    # 09:37:22 docked; 09:37:24 task ended.
+                    set_state(STATUS, "charging", OPTIONS)
                 if scenario == "ends_while_returning":
                     # 2026-11-10 15:09:21: task over, robot still 5 s from the dock.
                     set_state("binary_sensor.memory_task_active", "off")
@@ -197,7 +239,7 @@ async def _replay_with_states(scenario: str, retry_window: int | None) -> list[d
         await asyncio.wait_for(
             script.async_run(
                 {
-                    "device_entities_list": [STATUS],
+                    "device_entities_list": device_entities,
                     "task_active_entity": "binary_sensor.memory_task_active",
                     "mop_intensity_entity": "select.memory_intensity",
                     "mop_route_entity": "",
@@ -208,6 +250,23 @@ async def _replay_with_states(scenario: str, retry_window: int | None) -> list[d
         )
         await hass.async_block_till_done()
         return alerts
+
+
+def test_manual_dock_after_a_cleared_garage_fault_does_not_prove_completion() -> None:
+    alerts = asyncio.run(_replay("garage_manual_return"))
+    assert _titles(alerts) == ["：已开始清扫", "：清扫结果待确认"]
+    assert alerts[-1]["level"] == "warning"
+    assert "柜门" in alerts[-1]["message"]
+
+
+def test_losing_the_bound_guard_is_not_a_confirmed_clean() -> None:
+    alerts = asyncio.run(_replay("garage_sensor_lost"))
+    assert _titles(alerts) == ["：已开始清扫", "：清扫结果待确认"]
+
+
+def test_mop_detour_and_normal_garage_phase_changes_do_not_cancel_success() -> None:
+    alerts = asyncio.run(_replay("garage_mop_detour"))
+    assert _titles(alerts) == ["：已开始清扫", "：已完成"]
 
 
 def test_a_clean_that_ends_while_the_robot_is_driving_home_is_reported_as_finished() -> None:

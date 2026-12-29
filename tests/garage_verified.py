@@ -19,6 +19,8 @@ def publish_frame(coordinator, frame: GaragePositionSample) -> None:
     status['map_flag'] = frame.map_flag
     coordinator.last_map_position_update = frame.completed_at
     coordinator.garage_position_sample = frame
+    if not hasattr(coordinator, 'garage_departure_map_ready'):
+        coordinator.garage_departure_map_ready = True
 
 
 def allow_close(controller, *, moving=None, held=lambda: False,
@@ -56,6 +58,7 @@ def replay_departure(controller, elapsed):
                 getattr(robot, 'x', 25696.0), getattr(robot, 'y', 26500.0), 25696.0, 24500.0,
             )
         robot.position_sample = frame
+        robot.departure_map_ready = True
         robot.x, robot.y, robot.map_flag = frame.x, frame.y, frame.map_flag
         robot.sample_id = robot.sample_started_utc = robot.sample_utc = status
         return robot

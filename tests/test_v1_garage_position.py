@@ -1,7 +1,9 @@
 """Exercise the existing V1 polling path with the SDK trait and native map blocks."""
 
 import asyncio
+import json
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
@@ -34,6 +36,92 @@ def live(monkeypatch):
     h.parsed.charger = NS(x=100, y=200)
     h.result = reply()
     return h
+
+
+def test_dec29_close_map_stream(live, monkeypatch, caplog):
+    """Actual request ages and status timing, synthetic distinct native map blocks."""
+    trace = json.loads((Path(__file__).parent / "fixtures/garage_close_20261229.json").read_text())
+    h, c = live, live.coordinator
+    c.config_entry.options = {"v1_map_position_poll_interval": 1}
+    c.hass = NS(is_stopping=False)
+    c.garage_runtime = NS(controller=NS())
+    departing(h, c.garage_runtime.controller)
+    c._last_map_position_attempt = None
+    assert c._position_max_age() == timedelta(seconds=2)
+    previous = trace["expired"] - trace["map_age"]
+    pending = trace["expired"] - trace["rpc_age"]
+    number = 0
+
+    def clock(second, status_age=0.0):
+        h.now = h.start + timedelta(seconds=second)
+        status = h.now - timedelta(seconds=status_age)
+        c.garage_status_sample.update(request_started_at=status, sampled_at=status)
+
+    async def frame_at(second, duration=0.3):
+        nonlocal number
+        number += 1
+        clock(second)
+
+        async def request(_command):
+            clock(second + duration)
+            return reply(150 + number)
+
+        monkeypatch.setattr(h.trait._rpc_channel, "send_command", request)
+        c.garage_runtime.controller._window = NS(first_end=0)
+        await h.poll()
+        assert c.garage_position_sample is not None
+
+    async def replay():
+        for i in range(17):
+            await frame_at(previous - 16 + i)
+        assert c.garage_departure_map_ready
+        c._position_requested_at = h.start + timedelta(seconds=pending)
+        clock(previous + 1.9)
+        assert c.garage_position_sample is not None
+        assert not c.garage_departure_map_ready
+        clock(trace["expired"], trace["status_age"])
+        assert c.garage_position_sample is None
+        assert "reason=expired age=2.088s" in caplog.text and "rpc_age=1.087" in caplog.text
+        # The actual completion time was not logged. Simulate the late response.
+        await frame_at(pending, 1.1)
+        assert not c.garage_departure_map_ready
+        for i in range(15):
+            await frame_at(pending + 1.2 + i)
+        assert not c.garage_departure_map_ready
+        await frame_at(pending + 16.2)
+        assert c.garage_departure_map_ready
+        # A near miss between two controller checks must also break continuity.
+        await frame_at(pending + 17.2, 0.91)
+        assert not c.garage_departure_map_ready
+
+    asyncio.run(replay())
+
+
+@pytest.mark.parametrize("loss", ["duplicate", "failure"])
+def test_departure_blocks_on_missed_read_before_expiry(live, monkeypatch, loss):
+    h, c = live, live.coordinator
+    c.config_entry.options = {"v1_map_position_poll_interval": 1}
+    c._last_map_position_attempt = None
+    c.hass = NS(is_stopping=False)
+    c.garage_runtime = NS(controller=NS())
+    departing(h, c.garage_runtime.controller)
+
+    async def request(_command):
+        h.now += timedelta(milliseconds=100)
+        if tick == 17:
+            if loss == "failure":
+                raise ValueError("no map response")
+            return reply(166)
+        return reply(150 + tick)
+
+    monkeypatch.setattr(h.trait._rpc_channel, "send_command", request)
+    c.garage_runtime.controller._window = NS(first_end=0)
+    for tick in range(19):
+        h.now = h.start + timedelta(seconds=tick)
+        c.garage_status_sample.update(request_started_at=h.now, sampled_at=h.now)
+        asyncio.run(h.poll())
+        assert c.garage_position_sample is not None
+        assert c.garage_departure_map_ready is (tick == 16)
 
 
 def test_position_identity_is_not_status_time_or_last_success(live):
@@ -443,6 +531,7 @@ def test_departure_poll_respects_map_ownership(live, case):
 
 @pytest.mark.parametrize("case", [
     "closing", "finished", "refreshed", "refreshing", "normal", "official", "departure", "cancelled",
+    "early_sleep",
 ])
 def test_early_poll_during_close(live, monkeypatch, case):
     h, c = live, live.coordinator
@@ -458,9 +547,13 @@ def test_early_poll_during_close(live, monkeypatch, case):
     c.config_entry.async_create_background_task = lambda hass, coro, **kw: asyncio.create_task(coro)
     h.now += timedelta(milliseconds=980)
     times = []
+    waits = []
 
     async def wait(seconds):
-        assert seconds == pytest.approx(0.02)
+        assert seconds == pytest.approx(0.004 if waits else 0.02)
+        if case == "early_sleep" and not waits:
+            seconds -= 0.004
+        waits.append(seconds)
         h.now += timedelta(seconds=seconds)
         if case == "finished":
             controller.collecting_close_position = False
@@ -487,7 +580,7 @@ def test_early_poll_during_close(live, monkeypatch, case):
                 await c._map_position_task
         else:
             await c._map_position_task
-        if case in ("closing", "departure"):
+        if case in ("closing", "departure", "early_sleep"):
             assert times == [h.start + timedelta(seconds=1)]
             assert c._last_map_position_attempt == times[0]
         else:
@@ -499,7 +592,7 @@ def test_early_poll_during_close(live, monkeypatch, case):
 @pytest.mark.parametrize("case", [
     "closing", "finished", "stopping", "unloaded", "replaced", "busy", "official", "docked", "normal",
     "departure", "closed", "cancelled", "returning", "held", "hold_open", "supervised", "discovery",
-    "map_selection", "mop_service", "repeat_departure", "departure_official",
+    "map_selection", "mop_service", "repeat_departure", "departure_official", "early_wake",
 ])
 def test_close_map_deadline(live, monkeypatch, case):
     """A 710 ms map reply leaves 290 ms until the next permitted local request."""
@@ -518,14 +611,14 @@ def test_close_map_deadline(live, monkeypatch, case):
         departing(h, controller)
     if case == "repeat_departure":
         controller.return_in_progress = controller.return_completed = True
+    controller._window = NS(first_end=0)  # protection interval, no UI rendering
     calls = []
 
-    async def refresh():
+    async def request(_command):
         calls.append(h.now)
         h.now += timedelta(milliseconds=710)
-        h.trait.raw_api_response = reply(150 + len(calls))
         h.parsed.vacuum_position.x = 150 + len(calls)
-        h.trait.map_data = h.parsed
+        return reply(150 + len(calls))
 
     async def run():
         loop = asyncio.get_running_loop()
@@ -537,7 +630,7 @@ def test_close_map_deadline(live, monkeypatch, case):
             return handle
 
         monkeypatch.setattr(loop, "call_later", later)
-        monkeypatch.setattr(h.trait, "refresh", refresh)
+        monkeypatch.setattr(h.trait._rpc_channel, "send_command", request)
         c._schedule_map_position_update(h.status)
         await c._map_position_task
         if case in ("official", "departure_official", "normal", "docked"):
@@ -578,9 +671,15 @@ def test_close_map_deadline(live, monkeypatch, case):
             c._map_selection = object()
         if case == "mop_service":
             h.status.state = "detaching_the_mop"
+        if case == "early_wake":
+            h.now = h.start + timedelta(milliseconds=996)
+            handle._run()
+            assert calls == [h.start] and len(timers) == 2
+            delay, handle = timers.pop()
+            assert delay == pytest.approx(0.004)
         h.now = h.start + timedelta(seconds=1)
         handle._run()
-        if case in ("closing", "departure", "repeat_departure"):
+        if case in ("closing", "departure", "repeat_departure", "early_wake"):
             assert not c._map_position_task.done()
             c._schedule_map_position_update(h.status)
             await c._map_position_task
@@ -605,7 +704,8 @@ def test_close_map_loss_diagnostic(live, case, caplog):
         c.observe_live_status("cleaning")
     elif case == "slow_response":
         async def delay():
-            h.now += timedelta(seconds=9)
+            # 10 seconds plus the one-second transport, without any renderer.
+            h.now += timedelta(seconds=10)
         h.on_request = delay
         h.result = reply(sequence=2)
         asyncio.run(h.poll())
@@ -715,7 +815,7 @@ def test_close_status_rpc_failure(live, closing, caplog):
 
 @pytest.mark.parametrize("case", ["normal", "closing", "state_change", "departure", "departure_transition"])
 def test_due_home_discovery_during_close(live, case):
-    """Only periodic discovery may wait. Status transitions and position polls must run."""
+    """Status transitions must run, but discovery cannot take the cleaning map slot."""
     h, c = live, live.coordinator
     c.hass = NS()
     c._device.is_local_connected = True
@@ -750,7 +850,9 @@ def test_due_home_discovery_during_close(live, case):
             h.status.in_returning = 1
         await c._async_update_data()
         assert c._map_position_task is None
-        if case in ("closing", "departure"):
+        if case != "normal":
+            home.discover_home.assert_not_awaited()
+        if case in ("closing", "departure", "departure_transition"):
             assert c.garage_position_sample is first
             assert c._last_home_update_attempt == due
             home.discover_home.assert_not_awaited()
@@ -762,8 +864,10 @@ def test_due_home_discovery_during_close(live, case):
             assert c.garage_position_sample.x == 180
             assert h.calls.count("refresh") == 2
             home.discover_home.assert_not_awaited()
-            controller.collecting_close_position = False
-            controller.task_in_progress = False
+        if case != "normal":
+            controller.collecting_close_position = controller.task_in_progress = False
+            h.status.state = h.status.state_name = "idle"
+            h.status.in_cleaning = h.status.in_returning = 0
             await c._async_update_data()
         home.discover_home.assert_awaited_once()
         home.refresh.assert_awaited_once()

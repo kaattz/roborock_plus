@@ -25,6 +25,7 @@ class UpdateFailed(Exception):
 def methods(clock):
     """Compile production methods, not a test reimplementation of their logic."""
     import garage_pkg_loader  # noqa: F401
+    from _garage_pkg.v1_map_access import map_reserved
     from _garage_pkg.v1_status_polling import async_read_status
     from roborock import RoborockStateCode
     from roborock.roborock_message import RoborockDataProtocol
@@ -40,6 +41,7 @@ def methods(clock):
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), helper, wrapper], type_ignores=[])
     scope = {
         "asyncio": asyncio,
+        "map_reserved": map_reserved,
         "async_read_status": async_read_status,
         "RoborockStateCode": RoborockStateCode,
         "RoborockDataProtocol": RoborockDataProtocol,

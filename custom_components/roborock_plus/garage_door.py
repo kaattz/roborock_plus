@@ -699,7 +699,8 @@ class GarageController:
                     self.robot.outside_danger_zone, self.robot.task_active,
                     getattr(sample, 'requested_at', None), valid_sample(self.robot, self.utc(), age))
             raise GarageControlError('close_aborted_position_lost' if moving else 'position_unverifiable')
-        elif not moving and self.robot.position_sample != self._window.last:
+        elif not moving and (self.robot.position_sample != self._window.last
+                             or (mode == 'departure' and not self.robot.departure_map_ready)):
             raise GarageControlError('position_unverifiable')
 
     async def _collect_idle(self, epoch: int, protection: CloseProtection | None) -> None:
@@ -755,15 +756,26 @@ class GarageController:
             _LOGGER.exception('Protective stop could not be verified')
         return stopped
 
-    async def _pause_close(self, pause, reason: str) -> bool:
+    async def _pause_close(self, pause, reason: str, epoch: int) -> bool:
         if pause is not None and not self.robot_docked() and self.robot_state() != 'paused':
             before, sent = getattr(self.robot, 'sample_id', None), self.utc()
+            deadline = self.clock() + self.PAUSE_CONFIRM_TIMEOUT_SECONDS
             try:
-                async with asyncio.timeout(self.PAUSE_CONFIRM_TIMEOUT_SECONDS):
+                async with asyncio.timeout(self.PAUSE_CONFIRM_TIMEOUT_SECONDS) as window:
                     await pause()
-                    self.refresh()
-                    if self.robot_state() == 'paused' and self._sample_after(before, sent):
-                        return True
+                    # The first status read can lag the command. Reuse the
+                    # rate-limited local status slot without resending pause.
+                    for _ in range(self.PAUSE_CONFIRM_MAX_READS):
+                        self.refresh()
+                        remaining = deadline - self.clock()
+                        if epoch != self._command_epoch or window.expired() or remaining <= 0:
+                            break
+                        if self.robot_state() == 'paused' and self._sample_after(before, sent):
+                            return True
+                        if self.dock_status_read_due and (read := self.dock_status_read_due()):
+                            await read()
+                            continue
+                        await self.sleep(min(self.PAUSE_CONFIRM_POLL_SECONDS, remaining))
             except Exception:
                 _LOGGER.exception('Protective pause could not be verified')
             _LOGGER.error('Robot pause unconfirmed after %s', reason)
@@ -773,7 +785,7 @@ class GarageController:
     async def _protect_close(self, protection, pause, reason: str, epoch: int) -> None:
         """Do not wait for a door RPC to finish before pausing an approaching robot."""
         stopped, paused = await asyncio.gather(
-            self._brake_close(protection, epoch), self._pause_close(pause, reason))
+            self._brake_close(protection, epoch), self._pause_close(pause, reason, epoch))
         _LOGGER.warning('Garage close interrupted: cause=%s stop_verified=%s pause_safe=%s', reason, stopped, paused)
         if not stopped:
             self.hold_at_door('close_stop_unverified')
@@ -988,6 +1000,8 @@ class GarageController:
             if not self._window.observe(self.robot.position_sample, age,
                                         DEPARTURE_CLOSE_SETTLE_SECONDS, DEPARTURE_CLOSE_MIN_SAMPLES,
                                         reference=getattr(self.robot, 'departure_reference', None)):
+                return False
+            if not self.robot.departure_map_ready:
                 return False
             await self.close_door(departure=True, pause=pause)
         except GarageControlError as err:

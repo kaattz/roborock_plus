@@ -38,6 +38,7 @@ from .garage_door import (
     ACTIVE_CLEANING_STATES, GarageControlError, GarageController, PauseReplyLost, ResumeConfirmation, cabinet_configured,
 )
 from .return_wall_shadow import passage_extra_uncertainty, return_passage_uncertainty
+from .v1_map_access import map_slot, position_content
 from .v1_task_state import is_v1_task_active
 
 REGISTRY_KEY = 'roborock_plus_garage_owners'
@@ -109,6 +110,7 @@ class RobotObservation(NamedTuple):
     # Scoped to the GOTO arrival check. Never evidence for a door close.
     exit_clear: bool | None = None
     departure_reference: CloseReference | None = None
+    departure_map_ready: bool = False
 
 
 @dataclass
@@ -357,7 +359,7 @@ class GarageRuntime:
             if (not self.controller.robot_docked() or robot.in_returning != 0
                     or robot.in_cleaning is None or not valid_sample(robot, self.utc(), age)
                     or sample.duid != self.coordinator.duid
-                    or sample.content_id != frame_id(self.coordinator.properties_api.map_content.raw_api_response)
+                    or sample.content_id != frame_id(position_content(self.coordinator).raw_api_response)
                     or (sample.charger_x, sample.charger_y) != (dock['x'], dock['y'])
                     or math.hypot(sample.x - point['x'], sample.y - point['y']) > evidence.bounds.dock_mm):
                 return 'dock_clearance_unverified'
@@ -600,8 +602,10 @@ class GarageRuntime:
                 start = self.clock()
                 async with asyncio.timeout(min(self.PASSAGE_MAP_TIMEOUT_SECONDS, permit.evidence.max_age_s)):
                     trait = self.coordinator.properties_api.map_content
-                    previous = trait.raw_api_response
-                    response = await trait.rpc_channel.send_command(RoborockCommand.GET_MAP_V1)
+                    async with map_slot(self.coordinator, independent=True):
+                        self._require_same_return_pause(epoch, paused_at)
+                        previous = position_content(self.coordinator).raw_api_response
+                        response = await trait.rpc_channel.send_command(RoborockCommand.GET_MAP_V1)
                 self._require_same_return_pause(epoch, paused_at)
                 self._exit.accept_frame(response, previous)
                 self._exit.require(response)
@@ -618,7 +622,9 @@ class GarageRuntime:
                 confirmation = store.get_loaded(self.coordinator.duid)
                 sweep = self._confirmed_return_sweep(confirmation)
                 map_added_at = self._return_map_generation(confirmation)
-                response = await trait.rpc_channel.send_command(RoborockCommand.GET_MAP_V1)
+                async with map_slot(self.coordinator, independent=True):
+                    self._require_same_return_pause(epoch, paused_at)
+                    response = await trait.rpc_channel.send_command(RoborockCommand.GET_MAP_V1)
                 position = read_return_position(response)
                 v3 = confirmation['passage_reference_version'] == 3
                 try:
@@ -668,7 +674,7 @@ class GarageRuntime:
         """Report background map differences once per attempt."""
         if snapshot['cached_map_mismatch_logged']:
             return
-        trait = self.coordinator.properties_api.map_content
+        trait = position_content(self.coordinator)
         cached_frame = getattr(trait, 'raw_api_response', None)
         if cached_frame is None or cached_frame is snapshot['checked_cached_frame']:
             return
@@ -853,7 +859,7 @@ class GarageRuntime:
         if (frame is None
                 or frame.duid != self.coordinator.duid or frame.map_flag != robot.map_flag
                 or frame.state not in ('charging', 'charging_complete')
-                or frame.content_id != frame_id(self.coordinator.properties_api.map_content.raw_api_response)):
+                or frame.content_id != frame_id(position_content(self.coordinator).raw_api_response)):
             if self._exit_dock_floor is not None or diagnose:
                 raise GarageControlError(self._missing_dock_reason())
             raise GarageControlError('dock_clearance_unverified')
@@ -870,7 +876,7 @@ class GarageRuntime:
         if use_saved_sweep and not self._exit.active and confirmation.get('passage_reference_version') == 3:
             generation = self._return_map_generation(confirmation)
         else:
-            raw = self.coordinator.properties_api.map_content.raw_api_response
+            raw = position_content(self.coordinator).raw_api_response
             generation = self._require_passage_map_reference(confirmation, raw)
         return confirmation, self._confirmed_return_sweep(confirmation), generation
 
@@ -906,7 +912,7 @@ class GarageRuntime:
         from .garage_close import valid_sample
 
         frame = robot.position_sample
-        raw = self.coordinator.properties_api.map_content.raw_api_response
+        raw = position_content(self.coordinator).raw_api_response
         if (not valid_sample(robot, self.utc(), self._observation_max_age())
                 or frame.duid != self.coordinator.duid or frame.content_id != frame_id(raw)
                 or (not robot.docked and (frame.x, frame.y) != (robot.x, robot.y))):
@@ -1109,7 +1115,7 @@ class GarageRuntime:
         try:
             resolved = c.resolve_vacuum_position()
             zone = None if self._exit.active or self._cabinet_configured else self._zone_provider()
-            map_data = getattr(c.properties_api.map_content, 'map_data', None)
+            map_data = getattr(position_content(c), 'map_data', None)
             charger = getattr(map_data, 'charger', None)
             numbers = (resolved.x, resolved.y, getattr(charger, 'x', None), getattr(charger, 'y', None))
             valid = all(isinstance(n, (int, float)) and not isinstance(n, bool)
@@ -1146,6 +1152,7 @@ class GarageRuntime:
             frame = None
         robot = robot._replace(
             position_sample=frame,
+            departure_map_ready=getattr(c, 'garage_departure_map_ready', False) is True,
             position_trusted=trusted,
             outside_danger_zone=outside, position_sample_id=position_sample,
             x=position_x, y=position_y,
@@ -2060,7 +2067,7 @@ class GarageRuntime:
         if zone is None:
             return None
         try:
-            map_data = self.coordinator.properties_api.map_content.map_data
+            map_data = position_content(self.coordinator).map_data
             charger = getattr(map_data, 'charger', None)
         except (AttributeError, TypeError):
             return None
@@ -2366,9 +2373,11 @@ class GarageRuntime:
         started = self.clock()
         try:
             trait = self.coordinator.properties_api.map_content
-            previous = trait.raw_api_response
             async with asyncio.timeout(min(self.PASSAGE_MAP_TIMEOUT_SECONDS, permit.evidence.max_age_s)):
-                raw = await trait.rpc_channel.send_command(RoborockCommand.GET_MAP_V1)
+                async with map_slot(self.coordinator, independent=True):
+                    self._require_command_epoch(epoch)
+                    previous = position_content(self.coordinator).raw_api_response
+                    raw = await trait.rpc_channel.send_command(RoborockCommand.GET_MAP_V1)
             self._require_command_epoch(epoch)
             self._exit.accept_frame(raw, previous)
             result = self._exit.require(raw)

@@ -223,6 +223,43 @@ def test_departure_closes_without_pausing_after_15s_at_1500mm():
     assert rig.issues == []
 
 
+def test_departure_waits_for_continuous_map_before_dispatch():
+    rig = DepartureRig()
+    rig.runtime.controller.close_protection = None
+    rig.coordinator.garage_departure_map_ready = False
+
+    async def run():
+        await rig.tick()
+        rig.publish_sample(dt_seconds=15)
+        await rig.tick()
+        assert not rig.events and rig.opened and not rig.issues
+        rig.coordinator.garage_departure_map_ready = True
+        rig.publish_sample(dt_seconds=1)
+        await rig.tick()
+
+    asyncio.run(run())
+    assert rig.events == ['cover:close_cover']
+
+
+def test_departure_revokes_unstable_map_at_dispatch():
+    rig = DepartureRig()
+    controller = rig.runtime.controller
+    original = controller.close_door
+
+    async def lose_map_budget(**kwargs):
+        rig.coordinator.garage_departure_map_ready = False
+        await original(**kwargs)
+
+    async def run():
+        await rig.tick()
+        rig.publish_sample(dt_seconds=15)
+        controller.close_door = lose_map_budget
+        await rig.tick()
+
+    asyncio.run(run())
+    assert rig.events == [] and rig.opened and not controller.close_interrupted
+
+
 def test_hold_open_mode_never_closes_after_departure():
     rig = DepartureRig(mode='hold_open')
 

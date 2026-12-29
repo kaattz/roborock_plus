@@ -27,6 +27,7 @@ from .door_sweep_context import (
 )
 from .door_sweep_map_reference import build_fixed_wall_reference, read_departure_positions
 from .garage_config import validate_binding, validate_door_placement
+from .v1_map_access import map_reserved, service_map_slot
 from .v1_position_trust import DEFAULT_DOCK_TOLERANCE
 from .v1_status_polling import async_read_status
 
@@ -128,7 +129,7 @@ async def async_prepare_candidate(entity: Any, context: dict, generation: int) -
     preview.update(parked_candidate=None, parked_candidate_reason=None,
                    image_data_url=None, map_reference_reason=None)
     try:
-        if preview.get('source_available') is not True:
+        if preview.get('source_available') is not True or map_reserved(entity.coordinator):
             raise ValueError('map_source_unverified')
         async with asyncio.timeout(10):
             state, flag = await async_read_entity_status(entity)
@@ -144,16 +145,23 @@ async def async_prepare_candidate(entity: Any, context: dict, generation: int) -
             api = entity.coordinator.properties_api
             map_added_at = saved_map_added_at(api, flag)
             trait = api.map_content
-            converter = copy.deepcopy(trait.converter)
-            response = await trait.rpc_channel.send_command(RoborockCommand.GET_MAP_V1)
+            async with service_map_slot(entity.coordinator) as available:
+                if not available or candidates.generation != generation:
+                    raise ValueError('map_source_unverified')
+                response = await trait.rpc_channel.send_command(RoborockCommand.GET_MAP_V1)
+            if map_reserved(entity.coordinator):
+                raise ValueError('map_source_unverified')
             if not isinstance(response, bytes):
                 raise ValueError('position_unverifiable')
+            converter = copy.deepcopy(trait.converter)
             parsed = await converter.async_parse_map_content(response)
             data = parsed.map_data
+            if map_reserved(entity.coordinator):
+                raise ValueError('map_source_unverified')
             state_after, flag_after = await async_read_entity_status(entity)
             if state_after not in DOCKED:
                 raise ValueError('geometry_calibration_requires_docked')
-            if (candidates.generation != generation or flag != flag_after
+            if (map_reserved(entity.coordinator) or candidates.generation != generation or flag != flag_after
                     or map_added_at != saved_map_added_at(api, flag)
                     or physical_binding_identity(binding) != physical_binding_identity(binding_for(entity))):
                 raise ValueError('parked_candidate_changed')
@@ -224,7 +232,7 @@ def validate_candidate_identity(entity: Any, candidate_id: str, context: dict) -
         raise ValueError('geometry_calibration_requires_docked')
     record = candidates.require(candidate_id)
     preview = context['door_sweep']
-    if (record['duid'] != entity.coordinator.duid
+    if (map_reserved(entity.coordinator) or record['duid'] != entity.coordinator.duid
             or record['map_flag'] != flag
             or record['binding_identity'] != physical_binding_identity(binding_for(entity))
             or preview.get('source_available') is not True

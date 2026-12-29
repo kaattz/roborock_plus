@@ -635,7 +635,6 @@ class RoborockCurrentRoom(RoborockCoordinatedEntityV1, SensorEntity):
             is_dock_entity=False,
         )
         self._home_trait = coordinator.properties_api.home
-        self._map_content_trait = coordinator.properties_api.map_content
 
     @property
     def options(self) -> list[str]:
@@ -647,13 +646,16 @@ class RoborockCurrentRoom(RoborockCoordinatedEntityV1, SensorEntity):
     @property
     def native_value(self) -> str | None:
         """Return the value reported by the sensor."""
+        from .v1_map_access import position_content
+
+        data = position_content(self.coordinator).map_data
         if (
             self._home_trait.current_map_data is not None
-            and self._map_content_trait.map_data is not None
-            and self._map_content_trait.map_data.vacuum_room is not None
+            and data is not None
+            and data.vacuum_room is not None
         ):
             for room in self._home_trait.current_map_data.rooms:
-                if room.segment_id == self._map_content_trait.map_data.vacuum_room:
+                if room.segment_id == data.vacuum_room:
                     return room.name
         return None
 

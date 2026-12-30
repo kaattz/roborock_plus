@@ -391,7 +391,7 @@ def test_short_exit_status_cadence_and_catch_up(monkeypatch, scenario):
         await asyncio.Event().wait()
 
     rt.controller.sleep = sleep
-    rt._pause_return_robot = pause
+    rt.pause_return_robot = pause
 
     async def run():
         if scenario in ("failed", "cancelled", "manual_map_changed", "manual_map_selected"):

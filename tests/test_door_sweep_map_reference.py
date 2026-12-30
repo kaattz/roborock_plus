@@ -210,3 +210,36 @@ def test_malformed_stored_reference_never_matches(changes):
 
     with pytest.raises(ValueError, match="^map_reference_invalid$"):
         api.match_wall_reference(data, reference)
+
+
+def parked(walls=None, **kwargs):
+    from test_return_wall_shadow import anchors, sample
+    return sample(anchors() if walls is None else walls, (100, 20), **kwargs)
+
+
+def test_fixed_bounds_round_down_and_ignore_legacy_expansion():
+    grid = module()
+    raw = parked()
+    point = {'x': 100, 'y': -1}
+    fixed = grid.build_fixed_wall_reference(raw, point)
+    assert fixed['bounds'] == [-18, -21, 22, 19]
+    assert grid.match_wall_reference(raw, fixed)
+    old = grid.build_wall_reference(raw, point, {'min_x': -1500, 'max_x': 3000, 'min_y': -500, 'max_y': 2000})
+    assert old['bounds'] == [-30, -21, 60, 40]
+    assert grid.match_wall_reference(raw, old)
+
+
+@pytest.mark.parametrize('problem,reason', [
+    ('crop', 'coverage'), ('sparse', 'wall_pattern'), ('duplicate', 'ambiguous'),
+])
+def test_invalid_fixed_wall_window(problem, reason):
+    from test_return_wall_shadow import anchors
+
+    walls = anchors()
+    if problem == 'duplicate':
+        walls.update((x + 125, y) for x, y in WALLS)
+    if problem == 'sparse':
+        walls -= WALLS
+    raw = parked(walls, **({'left': -17} if problem == 'crop' else {}))
+    with pytest.raises(ValueError, match=reason):
+        module().build_fixed_wall_reference(raw, {'x': 100, 'y': 20})

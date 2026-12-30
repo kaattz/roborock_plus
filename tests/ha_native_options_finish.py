@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from types import MappingProxyType, SimpleNamespace
 
 import pytest
+import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntries, ConfigEntry, SOURCE_USER
 from homeassistant.core import HomeAssistant
@@ -213,8 +214,9 @@ def test_real_options_manager_finishes_with_one_existing_listener_reload(route):
     asyncio.run(exercise())
 
 
-def test_native_exit_authorization_is_written_once_in_the_locked_callback():
-    """Use the native schema and flow manager with an in-memory garage and reload."""
+@pytest.mark.parametrize("enable", [False, True])
+def test_native_retired_mode_requires_confirmation_and_one_reload(enable):
+    """A successful HA save discards only this binding's retired permissions."""
     from test_options_ui import _valid_garage
 
     async def exercise():
@@ -223,8 +225,8 @@ def test_native_exit_authorization_is_written_once_in_the_locked_callback():
         with TemporaryDirectory() as directory:
             hass = HomeAssistant(directory)
             hass.config_entries = ConfigEntries(hass, {})
-            binding = dict(_valid_garage(), controlled_exit_enabled=True,
-                           controlled_exit_distance_mm=630, controlled_exit_timeout_seconds=120)
+            binding = dict(_valid_garage(), controlled_exit_enabled=True, exit_clearance_mode="sweep",
+                           exit_verification_pending=True, controlled_exit_timeout_seconds=120)
             hass.states.async_set("cover.door", "closed", {"supported_features": 3})
             previous = {"garage_control_version": 1, "garage_bindings": {"robot": binding}}
             entry = ConfigEntry(
@@ -234,31 +236,9 @@ def test_native_exit_authorization_is_written_once_in_the_locked_callback():
             )
             events = []
 
-            async def change(action, revision, save):
-                assert action == "arm" and revision == "xyz"
-                # This isolated coordinator has no background polling. Model
-                # the last dock poll under the lock, after the preview.
-                coordinator.garage_status_sample = parked_coordinator("robot").garage_status_sample
-                save(dict(binding, exit_verification_pending=True))
-                assert entry.options["garage_bindings"]["robot"]["exit_verification_pending"]
-                events.append("saved")
-
-            def preview():
-                return {
-                    "mode": "legacy", "supervision": "none", "geometry_valid": True,
-                    "permitted": False, "revision": "xyz", "review_revision": "checked",
-                    "target": {"x": 12, "y": 42},
-                }
-
-            old = SimpleNamespace(
-                fixed_review={"physical_revision": "checked"},
-                diagnostic_exit_clearance=preview, exit_clearance=preview,
-                async_exit_options=change, publish=lambda: events.append("publish"),
-                shutdown=lambda: events.append("shutdown"),
-                notify=events.append,
-            )
             coordinator = parked_coordinator("robot")
-            coordinator.garage_runtime = old
+            coordinator.garage_setup_error = "exit_mode_reconfirmation_required"
+            coordinator.garage_runtime = None
             entry.runtime_data = SimpleNamespace(v1=[coordinator])
             hass.config_entries._entries[entry.entry_id] = entry
             hass.data["roborock_plus_options_snapshot"] = {entry.entry_id: deepcopy(previous)}
@@ -266,7 +246,7 @@ def test_native_exit_authorization_is_written_once_in_the_locked_callback():
             async def reload(entry_id):
                 assert entry_id == entry.entry_id
                 events.append("reload")
-                coordinator.garage_runtime = SimpleNamespace(finish_exit_reload=events.append)
+                assert coordinator.garage_setup_error == "garage_reload_blocked"
                 return True
 
             hass.config_entries.async_reload = reload
@@ -276,17 +256,32 @@ def test_native_exit_authorization_is_written_once_in_the_locked_callback():
             flow.handler = entry.entry_id
             flow.flow_id = "isolated-exit-options"
             flow.context = {}
-            menu = await flow.async_step_garage_select()
-            assert menu["type"] is FlowResultType.MENU and menu["step_id"] == "garage_menu"
-            assert menu["menu_options"] == ["garage_geometry", "garage", "garage_timing", "garage_exit"]
-            review = await flow.async_step_garage_exit()
-            result = await flow.async_step_garage_exit(
-                review["data_schema"]({"action": "arm", "physical_checked": True})
+            page = await flow.async_step_garage_select()
+            assert page["type"] is FlowResultType.FORM and page["step_id"] == "garage_reconfirm"
+            action = "ordinary" if enable else "disable"
+            with pytest.raises(vol.Invalid):
+                page["data_schema"]({"confirm_exit_mode": True})
+            refused = await flow.async_step_garage_reconfirm(page["data_schema"]({"exit_decision": action}))
+            assert refused["errors"]["base"] == "exit_mode_reconfirmation_required"
+            assert not events and entry.options == previous
+            result = await flow.async_step_garage_reconfirm(
+                page["data_schema"]({"exit_decision": action, "confirm_exit_mode": True})
             )
+            if enable:
+                assert result["type"] is FlowResultType.MENU
+                assert result["menu_options"] == ["garage_geometry", "garage", "garage_timing"]
+                assert not events and entry.options == previous
+                timing = await flow.async_step_garage_timing()
+                answers = options_schema_input(timing["data_schema"], dict(binding, controlled_exit_distance_mm=630))
+                result = await flow.async_step_garage_timing(answers)
             assert result["type"] is FlowResultType.CREATE_ENTRY and result["data"] is None
             await hass.config_entries.options.async_finish_flow(flow, result)
             await hass.async_block_till_done()
-            assert events == ["saved", "publish", "shutdown", "reload", old]
+            saved = entry.options["garage_bindings"]["robot"]
+            assert saved["enabled"] is enable
+            assert "exit_clearance_mode" not in saved and "exit_verification_pending" not in saved
+            assert saved.get("controlled_exit_distance_mm") == (630 if enable else None)
+            assert events == ["reload"]
             remove_listener()
 
     asyncio.run(exercise())

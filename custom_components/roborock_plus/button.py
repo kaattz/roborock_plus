@@ -241,7 +241,7 @@ class RoborockRoutineButtonEntity(RoborockEntity, ButtonEntity):
             if error:
                 raise GarageControlError(error)
             if is_garage_configured(self._coordinator) or runtime is not None:
-                if runtime is None or runtime._closed:
+                if runtime is None or runtime.closed:
                     raise GarageControlError('session_recovery_required')
                 await runtime.async_routine(lambda: self._coordinator.execute_routines(self._routine_id))
             else:

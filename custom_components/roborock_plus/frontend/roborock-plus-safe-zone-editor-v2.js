@@ -363,29 +363,11 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       parked_candidate_required: "请先读取有效的原始停靠机器人坐标。",
       invalid_door_geometry: "门型或尺寸无效，请核对集成设置里的实际测量值。",
       runtime_unavailable: "车库控制暂不可用，请检查集成设置。",
-      fixed_review_invalid: "无框候选未保存或已失效，请重新标定。",
-      fixed_review_required: "请在标定位置时选择「预览无框候选」，现场核对后保存。",
-      exit_review_busy: "请等任务结束并在集成选项中退出验证或回退旧模式，再重新标定。",
-      exit_review_required: "运行许可需要重新核对，请前往集成选项。",
-      exit_evidence_unavailable: "现场资料不完整，无法核实出柜条件。",
-      exit_external_conflict: "尚未排除外部自动化直调柜门或自动解锁的冲突。",
-      exit_preview_expired: "出柜预览已过期，请重新加载地图并核对。",
-      exit_authorization_expired: "单次授权已过期，请前往集成选项核实。",
-      exit_verification_locked: "监督验证尚未解除，请核实机器人和柜门状态。",
-      exit_reload_required: "集成重载后需要重新核对，暂时无法出柜。",
-      exit_observation_only: "当前只比较无框候选，仍按原模式运行。",
+      exit_mode_reconfirmation_required: "请到配置 → 车库门控制，重新确认并保存绑定。",
       missing_safety_configuration: "请先在集成选项中配置柜门和反馈来源。",
-      fixed_reference_invalid: "无法核实基站周围的墙体，请重新标定。",
       map_reference_generation_changed: "地图版本已变化，请重新加载。",
       map_reference_walls_changed: "基站周围的墙体与核对时不一致，请重新标定。",
       baseline_dock_changed: "基站坐标已发生变化，请重新标定。",
-      exit_bounds_unverified: "停靠、行进和停车误差尚未核实。",
-      exit_buffer_insufficient: "缓冲距离不足，无法覆盖定位和停车误差。",
-      exit_corridor_unverified: "出柜通道尚未完成现场核对。",
-      exit_corridor_too_narrow: "出柜通道过窄。",
-      exit_stop_outside_corridor: "停车位置超出已核对的通道。",
-      exit_target_out_of_range: "停车点超出已核对的范围。",
-      exit_route_unverified: "地图未能确认整段出柜路线畅通。",
     })[reason] || reason;
   }
 
@@ -432,7 +414,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     const sweep = this._context?.door_sweep;
     const imageId = this._imageEntityId || this._context?.image_entity_id;
     return !!(!this._loadingContext && !this._exitStale && this._parkedCandidate() &&
-      this._legacyAvailable() &&
+      this._editingAllowed() &&
       this._hasLoadedSnapshot() &&
       !this._previewing && this._alignmentChecked &&
       sweep.placement?.heading_deg === this._placement.heading_deg &&
@@ -453,13 +435,13 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     this._confirmationRequest = null;
     this._confirming = false;
     if (this._context?.door_sweep) {
-      Object.assign(this._context.door_sweep, { preview_revision: null, can_confirm: false, geometry: null, strategy: null });
+      Object.assign(this._context.door_sweep, { preview_revision: null, can_confirm: false, geometry: null });
     }
   }
 
   _canPlaceDoor() {
     const sweep = this._context?.door_sweep;
-    return !!(!this._loadingContext && this._legacyAvailable() && this._parkedCandidate() && sweep?.source_available === true &&
+    return !!(!this._loadingContext && this._editingAllowed() && this._parkedCandidate() && sweep?.source_available === true &&
       this._hasLoadedSnapshot() &&
       this._context.vacuum_entity_id === this._vacuumEntityId && sweep.image_entity_id === this._imageEntityId &&
       this._contextImageUrl && this._contextImageUrl === this._currentImageUrl() &&
@@ -479,8 +461,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     this._render();
   }
 
-  async _previewDoorSweep(fixed = false) {
-    if (fixed && !this._context?.exit_clearance) return;
+  async _previewDoorSweep() {
     if (this._confirming || !this._canPlaceDoor() || !this._alignmentChecked || !Number.isFinite(this._placement.heading_deg) || !Number.isFinite(this._placement.lateral_offset_mm)) return;
     this._invalidateDoorDraft();
     const request = {}, generation = this._contextGeneration, candidateId = this._parkedCandidate().id;
@@ -492,12 +473,10 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     try {
       const result = await this._callService("roborock_plus", "preview_door_sweep", { entity_id: this._vacuumEntityId }, {
         candidate_id: candidateId, ...placement, alignment_confirmed: true,
-        ...(fixed ? { strategy: "parked_20_v1" } : {}),
       });
       if (request !== this._previewRequest || generation !== this._contextGeneration || !this._canPlaceDoor()) return;
       const preview = this._unwrapEntityServiceResponse(result.response)?.door_sweep;
-      if (!preview || preview.parked_candidate?.id !== candidateId ||
-          (fixed ? preview.strategy !== "parked_20_v1" : !!preview.strategy)) throw new Error("preview_changed");
+      if (!preview || preview.parked_candidate?.id !== candidateId || preview.strategy) throw new Error("preview_changed");
       this._context.door_sweep = { ...this._context.door_sweep, ...preview };
     } catch (err) {
       if (request === this._previewRequest) this._error = this._doorReason(err?.message || String(err));
@@ -575,7 +554,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     if (!anchor || anchor.x < 0 || anchor.y < 0 || anchor.x > width || anchor.y > height) return null;
     const near = this._focusDoorMap ?? saved;
     const exit = this._context.exit_clearance;
-    const waypoint = this._usesCabinetBoundary() ? exit.legacy_target : exit?.revision && exit.target;
+    const waypoint = this._editingAllowed() && exit?.controlled_exit_method !== "app_rc_start" && exit?.legacy_target;
     const projectedTarget = !this._editingPlacement && !this._legacyZoneExpanded && !this._selectingDoorDirection &&
       !this._exitStale && waypoint && this._mapToImage(waypoint);
     const target = projectedTarget && projectedTarget.x >= 0 && projectedTarget.x <= width &&
@@ -690,7 +669,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       <span><i class="direction-key" aria-hidden="true">➜</i>出柜方向</span>
       <span><i class="sweep-key"></i>门扇活动范围</span>
       <span><i style="background:#a855f7"></i>机器人中心禁入区</span>
-      ${view?.target ? `<span><i class="exit-key"></i>${this._legacyAvailable() && !this._usesCabinetBoundary() ? "候选停车点" : "出柜停车点"}</span>` : ""}
+      ${view?.target ? `<span><i class="exit-key"></i>出柜停车点</span>` : ""}
       ${this._legacyZoneExpanded ? '<span><i style="background:#ef4444"></i>原危险区</span>' : ''}</div>`;
   }
 
@@ -699,60 +678,42 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     const vacuum = this._hass?.states?.[this._vacuumEntityId];
     const live = vacuum?.attributes?.exit_clearance;
     if (!exit || !vacuum) return false;
-    return !live || vacuum.state === "unavailable" || live.mode !== exit.mode || live.revision !== exit.revision ||
-      live.review_revision !== exit.review_revision || live.permitted !== exit.permitted ||
-      live.supervision !== exit.supervision || live.auto_close !== exit.auto_close ||
-      live.reason !== exit.reason || live.geometry_valid !== exit.geometry_valid ||
+    return !live || vacuum.state === "unavailable" || live.revision !== exit.revision ||
+      live.reason !== exit.reason || live.controlled_exit_method !== exit.controlled_exit_method ||
       live.cabinet_configured !== exit.cabinet_configured ||
-      live.legacy_target?.x !== exit.legacy_target?.x || live.legacy_target?.y !== exit.legacy_target?.y ||
-      live.target?.x !== exit.target?.x || live.target?.y !== exit.target?.y;
+      live.legacy_target?.x !== exit.legacy_target?.x || live.legacy_target?.y !== exit.legacy_target?.y;
   }
 
-  _legacyAvailable() {
+  _editingAllowed() {
     const exit = this._context?.exit_clearance;
-    return !exit || (!this._exitStale && exit.mode === "legacy" && exit.supervision === "none");
+    return !this._exitStale && exit?.reason !== "exit_mode_reconfirmation_required";
   }
 
   _usesCabinetBoundary() {
-    return this._legacyAvailable() && this._context?.exit_clearance?.cabinet_configured === true;
+    return this._editingAllowed() && this._context?.exit_clearance?.cabinet_configured === true;
   }
 
   _exitPanel() {
     const exit = this._context?.exit_clearance;
     if (!exit || this._loadingContext) return "";
     if (this._exitStale) return '<div class="setup-notice" role="status">出柜预览已过期，请重新加载地图并核对。</div>';
-    const legacy = this._legacyAvailable();
-    const valid = p => Number.isFinite(p?.x) && Number.isFinite(p?.y);
-    const point = p => valid(p) ? `X ${p.x} · Y ${p.y} mm` : "暂不可用";
-    const target = exit.target, old = exit.legacy_target;
+    if (!this._editingAllowed()) return `<div class="setup-notice" role="status">${this._escape(this._doorReason(exit.reason))}</div>`;
+    if (exit.controlled_exit_method === "app_rc_start") return '<div class="helper">出柜方式：遥控离座</div>';
+    const target = exit.legacy_target;
+    const valid = Number.isFinite(target?.x) && Number.isFinite(target?.y);
+    if (!valid && exit.reason === "runtime_unavailable") return "";
     const cabinet = this._usesCabinetBoundary();
-    const delta = valid(old) && valid(target) ? ` · 相差 ${Math.round(Math.hypot(old.x-target.x,old.y-target.y))} mm` : "";
-    const supervision = ({
-      armed: "下一次受控出柜已获单次授权，授权后 5 分钟内有效。自动关门已禁用。",
-      locked: "监督验证已锁定，请在集成选项中核实。自动关门已禁用。",
-    })[exit.supervision];
-    const reason = exit.reason ? this._doorReason(exit.reason) : "";
-    const permitted = exit.permitted === true;
-    const version = value => `<span class="exit-version" title="${this._escape(value)}">${this._escape(value || "暂无")}</span>`;
     return `<details id="exit-clearance">
-      <summary>${this._icon("zones")}出柜停车点<small>${cabinet ? "按防撞范围计算" : legacy ? "红框模式" : "无框模式"} · ${supervision ? "监督验证" : permitted ? "已授权" : "未授权"}</small></summary>
-      ${cabinet ? `<div>出柜停车点 · ${point(old)}</div><div class="helper">沿标定方向越过防撞范围后，再前进设定的出柜距离。停车点仅供核对。</div>` : ""}
-      <div class="helper">无框标定${exit.geometry_valid === true ? "已核对" : "待核对"} · 无框运行许可${permitted ? "有效" : "未取得"}</div>
-      ${exit.mode === "sweep" ? `<div class="helper">${exit.auto_close === true ? "自动关门已单独授权，仍需实时核验。" : "自动关门未授权"}</div>` : ""}
-      ${supervision ? `<p class="setup-notice">${supervision}</p>` : ""}
-      ${reason ? `<p class="setup-notice">${this._escape(reason)}</p>` : ""}
-      ${legacy && !cabinet ? `<div>原停车点 · ${point(old)}</div>` : ""}
-      <div>${legacy ? "无框候选仅供比较" : "无框停车点"} · ${point(target)}</div>
-      <div class="helper">缓冲 ${Number.isFinite(exit.buffer_mm) ? `${exit.buffer_mm} mm` : "待核对"}${legacy ? delta : ""}</div>
-      ${legacy && !cabinet && valid(target) ? '<div class="helper">黄点来自已保存的无框候选，可能与原标定的方向和范围不同。</div>' : ""}
-      <p class="helper">预览版本 ${version(exit.revision)}<br>核对版本 ${version(exit.review_revision)}</p>
-      <a class="settings-link" href="/config/integrations/integration/roborock_plus" target="_blank" rel="noopener noreferrer">去集成选项核对和切换模式</a>
-      <p class="helper">打开 Roborock Plus 配置 → 车库门控制，有可用候选时选择「核对出库目标和模式」。请先核对现场通道和外部联动，返回后重新加载地图。</p>
+      <summary>${this._icon("zones")}出柜停车点<small>${cabinet ? "按防撞范围计算" : "红框模式"}</small></summary>
+      <div>${valid ? `X ${target.x} · Y ${target.y} mm` : "暂不可用"}</div>
+      ${exit.reason ? `<p class="setup-notice">${this._escape(this._doorReason(exit.reason))}</p>` : ""}
+      <div class="helper">沿出柜方向越过${cabinet ? "防撞范围" : "红框边界"}后，再前进设定的出柜距离。停车点仅供核对。</div>
+      <a class="settings-link" href="/config/integrations/integration/roborock_plus" target="_blank" rel="noopener noreferrer">去配置 → 车库门控制</a>
     </details>`;
   }
 
   _legacyTools() {
-    if (!this._legacyAvailable()) return "";
+    if (!this._editingAllowed()) return "";
     const zoneSnapshot = this._loadedZoneSnapshot();
     return `<details id="legacy-zone-tools" class="legacy-zone-tools" ${this._legacyZoneExpanded ? 'open' : ''}>
             <summary>${this._icon("tune")}高级设置<small>原危险区</small></summary>
@@ -771,7 +732,6 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
   _doorSweepPanel(view = this._doorMapView()) {
     const sweep = this._context?.door_sweep;
     if (!sweep) return `<div class="panel door-setup">${this._exitPanel()}${this._legacyTools()}</div>`;
-    const fixed = sweep.strategy === "parked_20_v1";
     const candidate = this._parkedCandidate();
     const invalidStatus = sweep.configuration_confirmed ? "配置已保存，地图坐标待核实" : "需重新核对";
     const status = ({ unconfigured: "待设置", draft: "待核对", ready: "已保存", invalid: invalidStatus })[sweep.status] || "暂不可用";
@@ -801,9 +761,9 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     const showingSaved = isConfirmedReady && view && this._savedMapReady();
     const intro = this._loadingContext ? '正在重新读取地图和防撞范围…' :
       this._exitStale ? '地图或运行条件已变化。' :
-      !this._legacyAvailable() ? '标定已锁定。请在集成选项中结束监督验证或回到普通模式，再重新标定。' :
+      !this._editingAllowed() ? '标定已锁定。' :
       !isConfirmedReady ? '填写尺寸 → 标出方向 → 核对保存。设置过程不会让机器人或门动作。' :
-      showingSaved ? (this._context.exit_clearance ? '已保存防撞范围。请核对出柜方向和运行许可。' : '当前防撞设置已生效。请核对出柜方向和门扇活动范围。') :
+      showingSaved ? '当前防撞设置已生效。请核对出柜方向和门扇活动范围。' :
       canPlace && !sweep.geometry ? '请核对新方向和偏移，再预览防撞范围。' :
       '当前地图无法显示已保存的范围，请核对地图实体并重新加载。';
     const recalibrationBody = `
@@ -815,9 +775,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
           <button id="select-door-direction" ${!canPlace || this._confirming ? 'disabled' : ''}>${this._selectingDoorDirection ? '取消选点' : Number.isFinite(this._placement.heading_deg) ? '重新选择出柜方向' : '选择出柜方向'}</button>
           <details id="door-offset-details"><summary>柜门不居中？调整左右位置</summary><label>面对门外，门中心向右为正、向左为负（mm）<input id="door-lateral-offset" type="number" value="${this._escape(this._placement.lateral_offset_mm)}" ${this._confirming ? 'disabled' : ''}></label><div class="helper">0 表示柜门与机器人居中；请按实物核对。</div></details>
           <label class="review-check"><input id="alignment-checked" type="checkbox" ${this._alignmentChecked ? 'checked' : ''} ${!canPlace || !Number.isFinite(this._placement.heading_deg) || this._confirming ? 'disabled' : ''}>箭头朝向柜门外，柜门左右位置也已核对。</label>
-          <button id="preview-door-sweep" ${previewDisabled ? 'disabled' : ''}>${this._context.exit_clearance ? '预览原防撞范围' : '预览防撞范围'}</button>
-          ${this._context.exit_clearance ? `<button id="preview-fixed-sweep" ${previewDisabled ? 'disabled' : ''}>预览无框候选</button>
-            <div class="helper">无框候选独立保存，不会替换当前设置或授予运行许可。</div>` : ''}
+          <button id="preview-door-sweep" ${previewDisabled ? 'disabled' : ''}>预览防撞范围</button>
         </div>
       </section>
       <section class="setup-step"><h3>③ 核对并保存</h3>
@@ -826,7 +784,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
           <div class="helper">${model} · ${side}${hinge ? ` · ${hinge}` : ''}<br>${dimensions}<br>${values}</div>
           <div class="setup-notice">位置可能滞后。白色圆圈的中心或大小与实物不符时，不要确认。</div>
           <label class="review-check"><input id="physical-checked" type="checkbox" ${this._physicalChecked ? 'checked' : ''} ${!canReview || this._confirming ? 'disabled' : ''}>我已现场核对尺寸、余量和方向；${doorCondition}；机身可按圆形计算，白色圆圈的中心和大小与停靠机身一致。</label>
-          <button id="confirm-door-sweep" class="btn-primary" ${!canReview || !this._physicalChecked || this._confirming ? 'disabled' : ''}>${fixed ? '保存无框候选' : '保存防撞设置'}</button>
+          <button id="confirm-door-sweep" class="btn-primary" ${!canReview || !this._physicalChecked || this._confirming ? 'disabled' : ''}>保存防撞设置</button>
         </div>
       </section>`;
     const reload = `<div class="actions"><button id="reload-parked-position" ${this._loadingContext || this._confirming ? 'disabled' : ''}>重新读取</button></div>`;
@@ -852,7 +810,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
           <p class="helper">平开门开角须不超过 90°；上翻门须为固定顶铰链。机身须能按圆形计算。100 mm 是首次建议值，不是安全保证；安全余量需现场核对。</p>
         </details>
       </details>
-      ${!this._legacyAvailable() ? (showWarning ? '' : reload) : isConfirmedReady
+      ${!this._editingAllowed() ? (showWarning ? '' : reload) : isConfirmedReady
         ? `<details id="door-recalibrate-details" class="setup-step"><summary>${this._icon("target")}重新标定位置</summary>${recalibrationBody}${showWarning ? '' : reload}</details>`
         : recalibrationBody + (showWarning ? '' : reload)}
       ${this._exitPanel()}
@@ -876,7 +834,6 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     }
     const sweep = this._context.door_sweep;
     const candidate = this._parkedCandidate();
-    const fixed = sweep.strategy === "parked_20_v1";
     const vacuumId = this._vacuumEntityId;
     const imageId = this._imageEntityId;
     const generation = this._contextGeneration;
@@ -889,13 +846,12 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         entity_id: vacuumId, preview_revision: sweep.preview_revision,
         image_entity_id: sweep.image_entity_id, candidate_id: candidate.id,
         physical_checked: true,
-        ...(fixed ? { strategy: "parked_20_v1" } : {}),
       });
       if (request !== this._confirmationRequest || generation !== this._contextGeneration) return;
       this._physicalChecked = false;
       await this._loadContext();
       if (vacuumId === this._vacuumEntityId && imageId === this._imageEntityId && generation + 1 === this._contextGeneration) {
-        this._notice = fixed ? "已单独保存无框候选，请到集成选项核对。未切换模式。" : "几何配置已确认；未操作门或机器人。";
+        this._notice = "几何配置已确认；未操作门或机器人。";
         this._render();
       }
     } catch (err) {
@@ -905,8 +861,6 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         this._invalidateContext();
         this._error = this._doorReason(err?.message || String(err));
         this._render();
-      } else if (fixed && err?.message === "position_unverifiable") {
-        this._error = "尚未取得独立的停靠地图，请等待下一帧后再次核对。";
       } else {
         if (this._context?.door_sweep) this._context.door_sweep.parked_candidate = null;
         this._error = this._doorReason(err?.message || String(err));
@@ -941,7 +895,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       this._context = this._unwrapEntityServiceResponse(result.response);
       this._editingPlacement = false;
       this._exitStale = this._exitChanged();
-      if (!this._legacyAvailable()) this._legacyZoneExpanded = false;
+      if (!this._editingAllowed()) this._legacyZoneExpanded = false;
       const sweep = this._context?.door_sweep;
       const suggestion = sweep?.placement || sweep?.placement_suggestion;
       this._placement = {
@@ -1040,7 +994,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
   }
 
   _setLegacyZoneMode(open) {
-    if (!this._legacyAvailable()) open = false;
+    if (!this._editingAllowed()) open = false;
     if (open === this._legacyZoneExpanded) return;
     const previousUrl = this._currentImageUrl();
     this._legacyZoneExpanded = open;
@@ -1057,7 +1011,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
   }
 
   _canEditLegacyZone() {
-    return this._legacyAvailable() && this._legacyZoneExpanded && !!this._loadedZoneSnapshot() && !this._writingZone &&
+    return this._editingAllowed() && this._legacyZoneExpanded && !!this._loadedZoneSnapshot() && !this._writingZone &&
       !this._loadingContext && !this._confirming;
   }
 
@@ -1346,7 +1300,6 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         .map-legend .margin-key { border: 1.5px dashed #bdd0df; background: #94a3b824; }
         .map-legend .exit-key { border-radius: 50%; background: #ffd76d; border: 1px solid #392708; }
         #exit-clearance { font-size: 14px; font-variant-numeric: tabular-nums; }
-        .exit-version { display: inline-block; vertical-align: bottom; max-width: 18ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
         .map-legend .direction-key { color: #22d3ee; width: auto; height: auto; font-size: 17px; font-style: normal; }
         .map-legend .sweep-key { border: 1px solid #ff78bd; background: repeating-linear-gradient(135deg, #68294e 0 3px, #ffaad9 3px 5px); }
         .editor-card > .helper:only-child { padding: 24px; }
@@ -1588,7 +1541,6 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       this._render();
     });
     this.shadowRoot.getElementById("preview-door-sweep")?.addEventListener("click", () => this._previewDoorSweep());
-    this.shadowRoot.getElementById("preview-fixed-sweep")?.addEventListener("click", () => this._previewDoorSweep(true));
     this.shadowRoot.getElementById("physical-checked")?.addEventListener("change", (ev) => {
       this._physicalChecked = this._canConfirmDoorSweep() && ev.target.checked;
       this._render();

@@ -11,7 +11,7 @@ from test_fixed_dock_status import charging_polls, dock, poll
 from test_garage_post_pause_map import response_frame
 
 # isort: split
-from _garage_pkg.exit_permission import frame_id
+from _garage_pkg.v1_map_access import frame_id
 from _garage_pkg.garage_door import GarageControlError
 
 

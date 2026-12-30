@@ -30,12 +30,12 @@ def test_calibrated_exit_uses_the_reviewed_heading_and_expanded_edge():
     assert "防撞范围" in handler._exit_distance_placeholder()
 
 
-@pytest.mark.parametrize("mode", ["legacy", "sweep"])
-def test_first_enable_reveals_missing_exit_parameters_without_saving(mode):
+@pytest.mark.parametrize("legacy", [{}, {"exit_clearance_mode": "legacy"}])
+def test_first_enable_reveals_missing_exit_parameters_without_saving(legacy):
     handler = _options_handler()
     handler._garage_duid = "robot-a"
     handler._garage_draft = dict(_valid_garage(), controlled_exit_enabled=False,
-                                 exit_clearance_mode=mode)
+                                 **legacy)
     initial = asyncio.run(handler.async_step_garage_timing())
     assert initial["description_placeholders"].get("exit_from_dock") == ""
     page = asyncio.run(handler.async_step_garage_timing({"controlled_exit_enabled": True}))
@@ -43,12 +43,8 @@ def test_first_enable_reveals_missing_exit_parameters_without_saving(mode):
     assert defaults(page)["controlled_exit_timeout_seconds"] == 120
     assert "controlled_exit_timeout_seconds" not in handler._garage_draft
     assert "garage_bindings" not in handler.config_entry.options
-    if mode == "legacy":
-        assert defaults(page)["controlled_exit_distance_mm"] == 623
-        assert page["description_placeholders"]["exit_from_dock"]
-    else:
-        assert "controlled_exit_distance_mm" not in defaults(page)
-        assert page["description_placeholders"]["exit_from_dock"] == ""
+    assert defaults(page)["controlled_exit_distance_mm"] == 623
+    assert page["description_placeholders"]["exit_from_dock"]
     # A second, incomplete submission must reach the real validator.
     again = asyncio.run(handler.async_step_garage_timing({"controlled_exit_enabled": True}))
     assert again["errors"]["base"] == "missing_controlled_exit_target"

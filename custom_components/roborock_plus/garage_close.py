@@ -7,6 +7,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+#: Minimum confirmed distance from the door sweep (or danger zone) before closing behind a departing robot.
+DEPARTURE_CLOSE_MIN_DISTANCE_MM = 1500.0
+
+#: Continuous stable duration beyond the safe distance before closing.
+DEPARTURE_CLOSE_SETTLE_SECONDS = 15.0
+
+#: Distinct position/status samples required during the departure settle window.
+DEPARTURE_CLOSE_MIN_SAMPLES = 2
+
+#: Distance below which an in-flight departure close must abort (stop door + pause robot).
+DEPARTURE_CLOSE_ABORT_DISTANCE_MM = 800.0
+
+
 @dataclass(frozen=True)
 class CloseProtection:
     """Independent, installation-specific evidence. No provider on endpoint-only doors.

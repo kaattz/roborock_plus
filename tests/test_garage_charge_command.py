@@ -217,7 +217,12 @@ def test_a_working_robot_outside_is_paused_then_let_in():
     """
     runtime, rig = build(state="cleaning", outside=True, opened=False, trusted_passage=True)
 
-    run(runtime.async_send("app_charge", lambda: rig.send("app_charge")))
+    try:
+        run(runtime.async_send("app_charge", lambda: rig.send("app_charge")))
+    except GarageControlError:
+        # A later interlock can block a missing pause. Check actual order too.
+        assert rig.events[:1] == ["robot:app_pause"]
+        raise
 
     assert "robot:app_pause" in rig.events, (
         "the robot must be stopped before anything else moves")
@@ -524,9 +529,13 @@ def test_manual_timed_return_requires_new_open_and_full_travel(monkeypatch, loss
             if loss == "stop":
                 controller.cancel_return()
 
+    # Assert outside the command callback: the runtime translates transport
+    # exceptions, which would otherwise obscure a premature charge attempt.
+    charge_attempts = []
+
     async def charge():
-        assert opened_at is not None and now - opened_at >= 4
-        assert not controller.open_confirmed()
+        charge_attempts.append((None if opened_at is None else now - opened_at,
+                                controller.open_confirmed()))
         return await rig.send("app_charge")
 
     runtime.hass.services.async_call = open_door
@@ -537,9 +546,14 @@ def test_manual_timed_return_requires_new_open_and_full_travel(monkeypatch, loss
     if loss is None:
         run(request)
         assert rig.events == ["robot:app_pause", "map_check", "open_cover", "robot:app_charge"]
+        assert len(charge_attempts) == 1
+        elapsed, confirmed = charge_attempts[0]
+        assert elapsed is not None and elapsed >= 4
+        assert not confirmed
     else:
         with pytest.raises(GarageControlError):
             run(request)
+        assert not charge_attempts
         expected = ["robot:app_pause", "map_check"]
         if loss != "geometry":
             expected.append("open_cover")

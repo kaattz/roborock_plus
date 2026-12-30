@@ -411,7 +411,7 @@ def test_confirmed_door_sweep_distance_is_used_and_wrong_floor_refuses_close(mon
     del rig.runtime._motion_geometry
     confirmation = {'map_reference': {'map_flag': 0}, 'reviewed_dock': {'x': 25696, 'y': 28439}}
     fake_store = NS(for_motion=lambda duid: confirmation)
-    rig.runtime._passage_bindings = lambda: ()
+    rig.runtime.passage_bindings = lambda: ()
     rig.coordinator.properties_api.map_content.raw_api_response = b'test'
     def check_floor(conf, raw):
         if conf['map_reference']['map_flag'] != rig.map_flag:

@@ -10,7 +10,6 @@ import pytest
 
 from test_garage_observation_revocation import options_listener
 from test_garage_ownership_release import _hass, _runtime
-from test_controlled_exit_options import exit_fixture, submit
 from test_options_ui import _options_handler, _valid_garage
 
 
@@ -32,11 +31,17 @@ def save(flow):
     return asyncio.run(flow.async_step_garage_timing({}))
 
 
-def test_exit_review_cannot_interrupt_an_independent_brake():
-    flow, events, _, old = exit_fixture()
-    old._safety = NS(busy=True)
-    assert submit(flow)["errors"]["base"] == "exit_change_refused"
-    assert "write" not in events
+def test_reconfirmation_cannot_interrupt_an_independent_brake():
+    saved = dict(_valid_garage(), exit_verification_pending=True)
+    flow = _options_handler({"garage_bindings": {"robot-a": saved}})
+    robot = flow.config_entry.runtime_data.v1[0]
+    robot.garage_runtime = _runtime(_hass(), robot.duid)
+    robot.garage_runtime._safety = NS(busy=True)
+    flow.hass.config_entries.async_update_entry = Mock()
+    asyncio.run(flow.async_step_garage_select({"duid": "robot-a"}))
+    result = asyncio.run(flow.async_step_garage_reconfirm({"exit_decision": "disable", "confirm_exit_mode": True}))
+    assert result["errors"]["base"] == "garage_busy"
+    flow.hass.config_entries.async_update_entry.assert_not_called()
 
 
 @pytest.mark.parametrize("state", ["held_at_door", "blocked", "setup_failed"])

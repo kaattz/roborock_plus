@@ -209,7 +209,9 @@ def test_atomic_setup(monkeypatch, fault):
     monkeypatch.setattr(GarageRuntime, 'async_restore', AsyncMock(side_effect=ValueError if fault == 'restore' else None))
     monkeypatch.setattr(GarageRuntime, '_upgrade_door_confirmation', AsyncMock(side_effect=ValueError if fault == 'upgrade' else None))
 
-    async def read(_):
+    start = GarageRuntime.async_start
+
+    async def start_reserved(self):
         assert c.garage_runtime is None and c.garage_setup_error
         assert COVER in hass.data[garage_runtime.REGISTRY_KEY]
         if fault == 'store':
@@ -218,7 +220,9 @@ def test_atomic_setup(monkeypatch, fault):
             other = NS(**vars(c))
             await garage_runtime.async_setup_garages(hass, NS(**{**vars(entry), 'runtime_data': NS(v1=[other])}))
             assert other.garage_setup_error == 'duplicate_binding'
-    monkeypatch.setattr(door_sweep_store, 'FixedReviewStore', lambda _: NS(async_get=read))
+        await start(self)
+
+    monkeypatch.setattr(GarageRuntime, 'async_start', start_reserved)
     if fault in ('listen', 'cancel'):
         hass.bus.async_listen = Mock(side_effect=ValueError if fault == 'listen' else asyncio.CancelledError)
     if fault == 'cancel':
@@ -289,7 +293,6 @@ def test_first_return_between_refresh_and_registration_is_protected(monkeypatch)
     monkeypatch.setattr(safe_zone_store, 'get_safe_zone_store',
                         lambda _: NS(async_load=AsyncMock(), get_loaded=lambda _: None))
     monkeypatch.setattr(door_sweep_store, 'get_door_sweep_store', lambda _: NS(async_load=AsyncMock()))
-    monkeypatch.setattr(door_sweep_store, 'FixedReviewStore', lambda _: NS(async_get=AsyncMock()))
 
     def register(_hass, entities, callback):
         assert c.garage_runtime is None

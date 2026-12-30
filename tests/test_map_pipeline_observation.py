@@ -87,7 +87,7 @@ def test_render_timer_rechecks_context(cleaning, monkeypatch, event):
                 await c.async_shutdown()
             assert timer.cancelled() and c._pending_render is None
             return
-        setattr(h.door, "_closing" if event == "closing" else "collecting_close_position", True)
+        setattr(h.door, "closing" if event == "closing" else "collecting_close_position", True)
         clock[0] = 5
         fire_timer(c)
         await asyncio.sleep(0)

@@ -34,7 +34,7 @@ T42 = (
         ("tests/test_garage_stage_service.py::test_invalid_stage_has_no_side_effects[missing]",),
     ),
     Mutation(
-        "skip_settings_before_short_exit", RUNTIME,
+        "skip_settings_before_short_exit", 'garage_exit.py',
         "await prepare(lambda: self._require_short_exit(epoch, floor))", "pass",
         ("tests/test_garage_stage_service.py::test_stage_settings_precede_short_departure[app_start]",),
     ),
@@ -92,7 +92,7 @@ T42 = (
 
 T43 = (
     Mutation(
-        "ignore_arrival_before_returning_poll", DOOR,
+        "ignore_arrival_before_returning_poll", 'garage_return_flow.py',
         "if self.arrived_after_resume(dispatch, direct):", "if False:",
         (VALID + "[charging-refresh]",),
     ),
@@ -102,12 +102,12 @@ T43 = (
         (VALID + "[washing_the_mop-lost]",),
     ),
     Mutation(
-        "arrival_accepts_active_return_flag", DOOR,
+        "arrival_accepts_active_return_flag", 'garage_return_flow.py',
         "and getattr(robot, 'in_returning', None) == 0", "",
         (INVALID + "[flag-charging-refresh]", INVALID + "[missing-charging-refresh]"),
     ),
     Mutation(
-        "arrival_accepts_another_floor", DOOR,
+        "arrival_accepts_another_floor", 'garage_return_flow.py',
         "and robot.sample_map_flag == robot.map_flag == self._pause_map", "",
         (INVALID + "[floor-charging-refresh]",),
     ),
@@ -117,25 +117,26 @@ T43 = (
         (INVALID + "[door-charging-lost]",),
     ),
     Mutation(
-        "arrival_accepts_another_resume", DOOR,
+        "arrival_accepts_another_resume", 'garage_return_flow.py',
         " and self._return_dispatch is dispatch", "",
         (INVALID + "[swapped-charging-refresh]",),
     ),
     Mutation(
-        "arrival_forgets_invalid_intermediate_status", DOOR,
+        "arrival_forgets_invalid_intermediate_status", 'garage_return_flow.py',
         "if self._unexpected_resume_sample:", "if False:",
         (INVALID + "[bad_flag-charging-refresh]",),
     ),
     Mutation(
-        "arrival_uses_sample_requested_before_resume", DOOR,
-        "and self._sample_after(*dispatch, resume_status=direct)", "",
+        "arrival_uses_sample_requested_before_resume", 'garage_return_flow.py',
+        "and self.sample_after(*dispatch, resume_status=direct)", "",
         (INVALID + "[stale-washing_the_mop-refresh]",),
     ),
     Mutation(
-        "arrival_accepts_robot_still_cleaning", DOOR,
-        "or self.robot_state() in DOCK_SERVICE_STATES)\n            and getattr(robot, 'in_returning'",
+        "arrival_accepts_robot_still_cleaning", 'garage_return_flow.py',
+        'or self.robot_state() in DOCK_SERVICE_STATES)\n'
+        "        and getattr(robot, 'in_returning'",
         "or self.robot_state() in DOCK_SERVICE_STATES or self.robot_state() == 'cleaning')\n"
-        "            and getattr(robot, 'in_returning'",
+        "        and getattr(robot, 'in_returning'",
         (ARRIVAL + "unexpected_movement_cannot_claim_arrival[refresh-cleaning]",),
     ),
 )
@@ -183,7 +184,7 @@ T44 = (
     ),
     Mutation(
         "reset_normal_dock_without_clearance", RUNTIME,
-        "c.require_docked_clearance(use_saved_sweep=self._uses_parked_center)", "pass",
+        "c.require_docked_clearance(use_saved_sweep=self.uses_parked_center)", "pass",
         (UNSAFE + "[missing_frame]",),
     ),
     Mutation(

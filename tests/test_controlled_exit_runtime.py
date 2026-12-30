@@ -710,3 +710,126 @@ def test_the_robot_observation_carries_a_usable_position():
     runtime.controller.refresh()
     assert runtime.controller.contained_position() is None, (
         'an untrusted sample must not be offered as a coordinate')
+
+
+@pytest.mark.parametrize('failure', [None, 'blocked', 'restart'])
+def test_controlled_exit_sequence_preserves_command_order(failure):
+    async def exercise():
+        runtime, co, _, services = build()
+        events = []
+
+        async def goto(name, params):
+            events.append((name, params))
+            co.observe(state='idle', x=WAYPOINT[0], y=WAYPOINT[1])
+
+        async def send():
+            events.append('clean')
+            if failure != 'restart':
+                co.observe(state='cleaning')
+
+        if failure == 'blocked':
+            runtime.controller.docked_clearance = lambda: 'dock_clearance_unverified'
+        runtime.async_control_command = goto
+        async def stop(_):
+            if failure == 'restart':
+                runtime.shutdown()
+            else:
+                runtime.controller.cancel_return()
+        runtime._sequence_sleep = stop
+        try:
+            await runtime.async_send('app_start', send)
+            monitor = runtime._sequence_task
+            try:
+                await monitor
+            except asyncio.CancelledError:
+                assert failure == 'restart'
+        except GarageControlError as exc:
+            assert failure == 'blocked' and exc.reason == 'dock_clearance_unverified'
+        await asyncio.sleep(0)
+        if failure == 'blocked':
+            assert services.calls == events == []
+        else:
+            assert services.calls == [('cover', 'open_cover')]
+            assert events == [('app_goto_target', list(WAYPOINT)), 'clean']
+
+    asyncio.run(exercise())
+
+
+def test_confirmed_departure_closes_only_after_goto_and_clean(monkeypatch):
+    from test_garage_departure_map import DepartureRig
+
+    real_sleep = asyncio.sleep
+
+    async def exercise():
+        rig = DepartureRig()
+        runtime = rig.runtime
+        runtime.controller.task_in_progress = False
+        runtime.binding.update(controlled_exit_enabled=True, controlled_exit_direction='north',
+                               controlled_exit_distance_mm=623, controlled_exit_timeout_seconds=10)
+        runtime.controller.docked_clearance = lambda: None
+        rig.state, rig.y = 'charging', 28439
+        rig.publish_sample()
+
+        async def goto(command, params):
+            rig.events.append((command, params))
+            rig.state, rig.y = 'idle', params[1]
+            rig.publish_sample(dt_seconds=1)
+
+        async def clean():
+            rig.events.append('clean')
+            rig.state, rig.y = 'cleaning', 25500
+            rig.publish_sample(dt_seconds=1)
+
+        async def poll(delay):
+            if delay > 0:
+                rig.publish_sample(dt_seconds=delay)
+            await real_sleep(0)
+
+        async def next_step(delay):
+            if 'cover:close_cover' in rig.events:
+                runtime.controller.cancel_return()
+            else:
+                rig.publish_sample(dt_seconds=5)
+            await real_sleep(0)
+
+        runtime._sequence_sleep = next_step
+        runtime.async_control_command = goto
+        monkeypatch.setattr(asyncio, 'sleep', poll)
+        await runtime.async_send('app_start', clean)
+        await asyncio.wait_for(runtime._sequence_task, timeout=2)
+        await real_sleep(0)
+        assert rig.events == [('app_goto_target', list(WAYPOINT)), 'clean', 'cover:close_cover']
+
+    asyncio.run(exercise())
+
+
+def test_failed_goto_releases_before_publishing_and_never_requests_close():
+    """A second interlock blocking a close must not hide an attempted close."""
+    runtime, coordinator, _, _ = build()
+    ownership = []
+
+    async def fail():
+        coordinator.observe(state='idle', x=WAYPOINT[0], y=WAYPOINT[1])
+        runtime.controller.refresh()
+        raise TimeoutError('goto response not received')
+
+    async def forbidden_close(*args, **kwargs):
+        raise AssertionError('failed GOTO must not try to close')
+
+    def on_publish():
+        if runtime.controller.last_error == 'controlled_exit_failed':
+            ownership.append(runtime.controller.task_in_progress)
+
+    runtime.async_control_command = _goto_then(fail)
+    runtime.controller.close_door = forbidden_close
+    runtime.add_listener(on_publish)
+    with pytest.raises(TimeoutError):
+        run(runtime.async_send('app_segment_clean', lambda: pytest.fail('unexpected clean')))
+    assert ownership and not any(ownership)
+
+
+def test_retired_coordinates_cannot_redirect_the_current_exit():
+    runtime, _, _, _ = build()
+    runtime.binding.update(controlled_exit_x=1, controlled_exit_y=2)
+    settings = runtime._controlled_exit_settings()
+    assert (settings['x'], settings['y']) == tuple(WAYPOINT)

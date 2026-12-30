@@ -360,15 +360,10 @@ def _entity(value: Any, domains: tuple[str, ...], field: str) -> None:
 def _validate_supplied_fields(binding: Mapping[str, Any]) -> None:
     """Validate supplied values independently of whether a draft is complete."""
     validate_door_parameters(binding)
-    if binding.get("exit_clearance_mode", "legacy") not in ("legacy", "sweep"):
-        raise GarageConfigError("invalid_exit_mode")
-    for key in ("enabled", "allow_estimated", "handover_confirmed", "controlled_exit_enabled",
-                "exit_auto_close", "exit_verification_pending"):
+    for key in ("enabled", "allow_estimated", "handover_confirmed", "controlled_exit_enabled"):
         if key in binding and not isinstance(binding[key], bool):
             raise GarageConfigError("invalid_boolean_value", key)
     for key, (minimum, maximum) in {**NUMERIC_RANGES, "open_position": (0, 100), "close_position": (0, 100)}.items():
-        if key == "controlled_exit_distance_mm" and binding.get("exit_clearance_mode") == "sweep":
-            continue  # Revalidate the retained value on explicit rollback.
         if key in binding:
             _number(binding, key, minimum, maximum)
     if "open_position" in binding and "close_position" in binding and binding["close_position"] >= binding["open_position"]:
@@ -396,6 +391,19 @@ def _validate_supplied_fields(binding: Mapping[str, Any]) -> None:
         raise GarageConfigError("duplicate_endpoint", "close_contact")
 
 
+def requires_exit_reconfirmation(binding: Mapping[str, Any]) -> bool:
+    """Even a disabled draft must not silently discard an old movement lock."""
+    return (binding.get("exit_clearance_mode", "legacy") != "legacy"
+            or binding.get("exit_verification_pending", False) is not False)
+
+
+def without_retired_exit_fields(binding: Mapping[str, Any]) -> dict[str, Any]:
+    """Clean a copy only. Loading a historical entry never rewrites it."""
+    return {k: v for k, v in binding.items() if k not in (
+        "exit_clearance_mode", "exit_verification_pending", "exit_auto_close", "exit_review_generation"
+    )}
+
+
 def validate_binding(binding: Mapping[str, Any], *, supported: bool = True) -> dict[str, Any]:
     """Validate enabled settings without coercion or optimistic safety defaults.
 
@@ -404,7 +412,9 @@ def validate_binding(binding: Mapping[str, Any], *, supported: bool = True) -> d
     """
     if not isinstance(binding, Mapping):
         raise GarageConfigError("invalid_binding")
-    result = dict(binding)
+    if requires_exit_reconfirmation(binding):
+        raise GarageConfigError("exit_mode_reconfirmation_required")
+    result = without_retired_exit_fields(binding)
     result.setdefault("enabled", False)
     _validate_supplied_fields(result)
     if not result["enabled"]:
@@ -451,7 +461,7 @@ def validate_binding(binding: Mapping[str, Any], *, supported: bool = True) -> d
         _entity(permission, ("input_boolean", "binary_sensor"), "close_permission_entity")
     if not result.get("handover_confirmed", False):
         raise GarageConfigError("handover_required", "handover_confirmed")
-    if result.get("controlled_exit_enabled") and result.get("exit_clearance_mode", "legacy") == "legacy":
+    if result.get("controlled_exit_enabled"):
         direction = result.get("controlled_exit_direction", "auto")
         if direction not in EXIT_DIRECTIONS:
             raise GarageConfigError(
@@ -461,7 +471,6 @@ def validate_binding(binding: Mapping[str, Any], *, supported: bool = True) -> d
                 "missing_controlled_exit_target", "controlled_exit_distance_mm")
         _number(result, "controlled_exit_distance_mm",
                 *NUMERIC_RANGES["controlled_exit_distance_mm"])
-    if result.get("controlled_exit_enabled", False):
         if "controlled_exit_timeout_seconds" not in result:
             raise GarageConfigError("missing_controlled_exit_target",
                                     "controlled_exit_timeout_seconds")

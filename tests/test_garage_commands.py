@@ -165,6 +165,26 @@ def test_a_clean_command_never_reaches_the_device_without_a_door(command):
     assert issues[-1][1]['reason'] == 'feedback_unavailable'
 
 
+@pytest.mark.parametrize("method,args", [
+    ("async_clean_spot", ()),
+    ("async_set_vacuum_goto_position", (100, 200)),
+])
+def test_entity_movement_cannot_bypass_missing_garage_owner(monkeypatch, method, args):
+    from unittest.mock import AsyncMock
+    from homeassistant.exceptions import ServiceValidationError
+    from custom_components.roborock_plus import vacuum
+
+    device = object.__new__(vacuum.RoborockVacuum)
+    device.coordinator = NS(duid="robot", garage_runtime=None,
+                            config_entry=NS(options={"garage_bindings": {"robot": _binding()}}))
+    send = AsyncMock()
+    monkeypatch.setattr(vacuum.RoborockCoordinatedEntityV1, 'send', send)
+    monkeypatch.setattr(device, '_watch_clean_command', lambda command: None)
+    with pytest.raises(ServiceValidationError):
+        asyncio.run(getattr(device, method)(*args))
+    send.assert_not_awaited()
+
+
 def test_app_charge_while_docked_is_a_noop():
     """An already docked robot needs no passage through the door."""
     device = []

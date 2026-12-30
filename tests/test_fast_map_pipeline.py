@@ -159,7 +159,7 @@ def test_return_guard_reserves_new_read_through_pause(cleaning, phase):
     c.properties_api.home = NS(discover_home=AsyncMock(), refresh=AsyncMock())
     if phase == "manual":
         h.door.task_in_progress = False
-        c.garage_runtime._manual_return_pending = True
+        c.garage_runtime.manual_return_pending = True
         h.status.state = "idle"
     else:
         h.door.return_in_progress = phase == "paused"
@@ -173,7 +173,7 @@ def test_return_guard_reserves_new_read_through_pause(cleaning, phase):
         c.properties_api.home.discover_home.assert_not_awaited()
         h.trait._rpc_channel.send_command.assert_not_awaited()
         h.status.state = "charging"
-        c.garage_runtime._manual_return_pending = False
+        c.garage_runtime.manual_return_pending = False
         assert not c.position_poll_owns_map
 
     asyncio.run(run())
@@ -259,7 +259,7 @@ def test_renderer_cannot_resurrect_or_revoke_a_position(cleaning, monkeypatch, e
             h.door.collecting_close_position = True
         elif event == "settle":
             h.door.open_confirmed = lambda: True
-            h.door._window = NS(first_end=0)
+            h.door.departure_settling = True
         elif event == "shutdown":
             monkeypatch.setattr(type(c).__base__, "async_shutdown", AsyncMock())
             await c.async_shutdown()

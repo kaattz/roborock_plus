@@ -1473,17 +1473,6 @@
           "equal_door_leaves": "Select and submit to suggest half the door span for missing widths; saved widths are never overwritten. Review on site."
         }
       },
-      "garage_exit": {
-        "title": "Exit review and permissions",
-        "description": "{robot} · Current mode {mode} · Supervision {supervision}\n\nTarget {target} · Valid geometry {geometry} · Permission {permission}\n\nDiagnostic {reason}\n\nPreview revision {revision}\n\nIn legacy mode the target is for comparison only. Check the corridor and exit direction in Zones. Check external door automations and automatic unlocking separately. Authorizing a supervised exit starts no cleaning and blocks all automatic closing for that run. Sweep mode requires a supervised check. Automatic closing needs separate approval.\n\nChanging an enabled garage binding reloads the integration immediately. Save only while the robot is docked with no active task.",
-        "data": {
-          "action": "Requested change",
-          "physical_checked": "I checked the installation and confirm this change"
-        },
-        "data_description": {
-          "physical_checked": "Check docking, door feedback and conflicting automations. Verify the actual route, stopping point and clearance before switching. Saving reloads the integration and rechecks the review."
-        }
-      },
       "init": {
         "title": "Configure Roborock Plus",
         "menu_options": {
@@ -1497,8 +1486,15 @@
         "menu_options": {
           "garage_geometry": "Door dimensions and parked gap",
           "garage": "Cover, feedback and timing",
-          "garage_timing": "Timing and controlled exit",
-          "garage_exit": "Review exit target and mode"
+          "garage_timing": "Timing and controlled exit"
+        }
+      },
+      "garage_reconfirm": {
+        "title": "Confirm garage door control",
+        "description": "Movement is blocked for {robot} because the previous exit mode has been retired. Disabling garage control immediately saves the change and removes garage protection. For ordinary door control, review and save the settings on the following pages. Save only while the robot is docked, idle and the door is stationary. Saving reloads the integration.",
+        "data": {
+          "exit_decision": "Replace the retired exit mode",
+          "confirm_exit_mode": "I confirm my choice and removal of the previous exit mode and permissions"
         }
       }
     },
@@ -1556,35 +1552,19 @@
       "invalid_door_placement": "The exit direction or door-center offset is invalid. Select and review it again.",
       "geometry_calibration_update_required": "Update the old geometry by measuring the parked-body gap and confirming it on the map.",
       "parked_candidate_required": "Read a valid raw parked robot position first.",
-      "invalid_exit_mode": "Invalid exit mode. Check the configuration.",
-      "exit_preview_expired": "Preview expired. Check the new revision before submitting again.",
-      "exit_confirmation_required": "Select a change and confirm the on-site checks.",
-      "exit_change_refused": "No mode or permission changed. Check the diagnostic and review again.",
-      "fixed_review_required": "Review and save the independent candidate in Zones first.",
-      "exit_bounds_unverified": "Verify docking, travel and stopping error bounds first.",
       "garage_busy": "Wait for cleaning, door control and protective actions to finish before saving.",
       "garage_dock_unverified": "Check that all robots in this entry have fresh status, are docked and have no active cleaning or return.",
       "garage_motion_unverified": "The door may be moving. Check both the existing and new door states.",
       "garage_write_failed": "The garage settings could not be saved. Review the configuration.",
-      "exit_not_idle": "Check that the task ended, the robot docked and the door is at a confirmed endpoint.",
-      "exit_external_conflict": "Resolve external door and automatic unlocking conflicts.",
-      "exit_supervision_required": "Complete a supervised exit first.",
-      "exit_observation_only": "For comparison only. No permission granted.",
-      "exit_verification_locked": "Verification locked. Check the installation before releasing the lock.",
-      "exit_save_failed": "Settings could not be written. Check configuration and other active robots.",
-      "exit_reload_required": "Waiting for reload and review.",
-      "exit_review_required": "Review the corridor and runtime permissions again.",
-      "exit_legacy_invalid": "The legacy configuration or zone could not be verified.",
       "missing_controlled_exit_target": "Enter the controlled exit timeout and the exit distance if shown.",
       "invalid_controlled_exit_direction": "Select a valid exit direction.",
       "options_changed": "The settings changed after this form was opened. Reopen the form to see the latest settings.",
-      "unsupported_cover_stop": "Automatic closing requires a cover that supports stopping. Select a compatible cover or keep the door open during the task."
+      "unsupported_cover_stop": "Automatic closing requires a cover that supports stopping. Select a compatible cover or keep the door open during the task.",
+      "exit_mode_reconfirmation_required": "Choose whether to enable garage door control, then confirm your choice."
     },
     "abort": {
       "no_supported_v1": "No loaded V1 robot is available in this entry. Restore the integration connection first.",
-      "options_changed": "The settings changed after this form was opened. Reopen the form to see the latest settings.",
-      "exit_unavailable": "Exit preview unavailable. Enable garage control and review the map in Zones.",
-      "exit_review_required": "Manage verification locks and mode changes in the exit review."
+      "options_changed": "The settings changed after this form was opened. Reopen the form to see the latest settings."
     }
   },
   "selector": {
@@ -1653,14 +1633,10 @@
         "right": "Right facing out"
       }
     },
-    "garage_exit_action": {
+    "garage_control_decision": {
       "options": {
-        "arm": "Authorize one supervised exit",
-        "release": "Cancel verification and release lock",
-        "sweep": "Confirm field results and enable sweep mode",
-        "legacy": "Validate and return to legacy mode",
-        "enable_close": "Approve automatic closing separately",
-        "disable_close": "Revoke automatic closing permission"
+        "disable": "Disable garage control",
+        "ordinary": "Switch to ordinary door control"
       }
     }
   },
@@ -1828,10 +1804,6 @@
         },
         "image_snapshot_id": {
           "name": "Reviewed immutable map snapshot"
-        },
-        "strategy": {
-          "name": "Independent candidate",
-          "description": "Use parked_20_v1 to review a separate candidate without a legacy zone. Existing calibration is retained. This grants no control permission."
         }
       }
     },
@@ -1853,10 +1825,6 @@
         },
         "image_snapshot_id": {
           "name": "Reviewed immutable map snapshot"
-        },
-        "strategy": {
-          "name": "Independent candidate",
-          "description": "Use parked_20_v1 to review a separate candidate without a legacy zone. Existing calibration is retained. This grants no control permission."
         }
       }
     }

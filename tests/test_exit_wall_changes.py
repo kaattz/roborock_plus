@@ -12,7 +12,7 @@ from test_cabinet_sweep_exit import cabinet
 from test_door_sweep_map_reference import WALLS
 from test_garage_post_pause_map import response_frame
 from _garage_pkg.garage_door import GarageControlError
-from _garage_pkg.exit_permission import frame_id
+from _garage_pkg.v1_map_access import frame_id
 
 
 CHANGED_WALLS = (WALLS - {(-12, y) for y in range(4)}) | {(-11, 1), (-11, 2)}

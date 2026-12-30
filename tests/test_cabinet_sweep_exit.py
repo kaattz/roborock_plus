@@ -7,7 +7,7 @@ import pytest
 
 from garage_verified import GaragePositionSample, publish_frame
 from _garage_pkg.door_sweep_store import STORAGE_KEY
-from _garage_pkg.exit_permission import frame_id
+from _garage_pkg.v1_map_access import frame_id
 from _garage_pkg.garage_door import GarageControlError
 from test_garage_post_pause_map import setup
 
@@ -43,7 +43,7 @@ def test_reviewed_heading_and_expanded_edge_replace_rectangle(monkeypatch):
         assert rt.departure_distance_mm() == pytest.approx(100)
     assert rt._docked_clearance() == 'dock_clearance_unverified'
     with pytest.raises(GarageControlError, match='close_protection_unverified'):
-        rt.controller._protection_age()
+        rt.controller.protection_age()
 
 
 @pytest.mark.parametrize('point,outside', [
@@ -105,7 +105,7 @@ def test_reuse_only_geometry_not_permission(monkeypatch):
 
 
 def test_recompute_on_physical_change():
-    from test_exit_sweep import door
+    from test_cabinet_projection import door
     sweep = door()
     assert door() is sweep
     assert door(heading=90).forward != sweep.forward

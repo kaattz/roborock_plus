@@ -59,11 +59,9 @@ def test_garage_services_register_on_vacuum_without_force_schema():
     scope["async_setup_services"](object())
     registered = {args[2]: kwargs for args, kwargs in calls}
     assert set(registered['confirm_door_sweep']['schema']) == {
-        'preview_revision', 'image_entity_id', 'candidate_id', 'physical_checked', 'draft_id', 'image_snapshot_id', 'strategy'}
+        'preview_revision', 'image_entity_id', 'candidate_id', 'physical_checked', 'draft_id', 'image_snapshot_id'}
     assert set(registered['preview_door_sweep']['schema']) == {
-        'candidate_id', 'heading_deg', 'lateral_offset_mm', 'alignment_confirmed', 'image_snapshot_id', 'strategy'}
-    for name in ('preview_door_sweep', 'confirm_door_sweep'):
-        assert registered[name]['schema']['strategy'] == ['parked_20_v1']
+        'candidate_id', 'heading_deg', 'lateral_offset_mm', 'alignment_confirmed', 'image_snapshot_id'}
     assert registered['preview_door_sweep']['supports_response'] == 'only'
     assert registered['preview_door_sweep']['func'] == 'async_preview_door_sweep'
     for name in ("request_garage_close", "request_garage_open", "reset_garage_control"):
@@ -72,6 +70,30 @@ def test_garage_services_register_on_vacuum_without_force_schema():
         assert registered[name]["schema"] is None
         assert registered[name]["func"] == f"async_{name}"
         assert registered[name]["supports_response"] == "none"
+
+
+@pytest.mark.parametrize("name", ["preview_door_sweep", "confirm_door_sweep"])
+def test_retired_strategy_rejected_by_native_schema(monkeypatch, name):
+    import voluptuous as vol
+    from custom_components.roborock_plus import services
+
+    schemas = {}
+
+    def register(hass, domain, service_name, **kwargs):
+        schemas[service_name] = kwargs["schema"]
+
+    monkeypatch.setattr(services.service, "async_register_platform_entity_service", register)
+    services.async_setup_services(object())
+    data = {"entity_id": "vacuum.test", "candidate_id": "candidate"}
+    if name == "preview_door_sweep":
+        data.update(heading_deg=0, lateral_offset_mm=0, alignment_confirmed=True)
+    else:
+        data.update(preview_revision="rev", image_entity_id="image.test", physical_checked=True)
+    assert schemas[name](data)["candidate_id"] == "candidate"
+    with pytest.raises(vol.Invalid):
+        schemas[name](dict(data, strategy="parked_20_v1"))
+    fields = yaml.safe_load((COMPONENT / "services.yaml").read_text(encoding="utf-8"))[name]["fields"]
+    assert "strategy" not in fields
 
 
 def test_the_open_request_is_registered_beside_the_close_request():

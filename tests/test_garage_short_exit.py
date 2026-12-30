@@ -20,7 +20,7 @@ def short_exit(monkeypatch, *, opened=True, point=(0, 0), charger=(0, 0), stable
     c.properties_api.status = NS(current_map=0, state='charging', in_cleaning=0, in_returning=0)
     c.garage_status_sample['map_flag'] = 0
     rt.controller.refresh()
-    assert rt._exit.matches()
+    assert rt.binding_matches()
     if stable:
         charging_polls(rig)
     rig.steps = iter(['manual_mode', 'idle', 'idle'])
@@ -45,7 +45,6 @@ def short_exit(monkeypatch, *, opened=True, point=(0, 0), charger=(0, 0), stable
 
     c.async_send_garage_rc_start = start
     rt.controller.sleep = sleep
-    rt._exit_sleep = robot.advance
     return rig
 
 

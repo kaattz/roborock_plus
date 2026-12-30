@@ -11,6 +11,7 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import EntityCategory
 
 from .entity import RoborockEntity
+from .garage_config import requires_exit_reconfirmation
 
 
 GARAGE_PHASES = (
@@ -31,7 +32,8 @@ _BINARY_ATTRIBUTES = (
 def _configured_binding(coordinator: Any) -> Mapping[str, Any] | None:
     bindings = coordinator.config_entry.options.get("garage_bindings", {})
     binding = bindings.get(coordinator.duid) if isinstance(bindings, Mapping) else None
-    if isinstance(binding, Mapping) and binding.get("enabled") is True:
+    if isinstance(binding, Mapping) and (
+            binding.get("enabled") is True or requires_exit_reconfirmation(binding)):
         return binding
     return None
 

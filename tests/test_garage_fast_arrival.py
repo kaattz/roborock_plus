@@ -61,7 +61,7 @@ async def arrive(state, route="refresh", fault=None):
         elif fault == "swapped":
             ctl._return_dispatch = tuple(list(ctl._return_dispatch))
         elif fault == "binding":
-            runtime._exit.matches = lambda: False
+            runtime.entry.options = {'garage_bindings': {}}
         runtime.observe_status()
         runtime.observe_live_status(state, c.properties_api.status.current_map)
         return sample

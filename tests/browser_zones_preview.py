@@ -327,10 +327,8 @@ def exit_preview(page: Page) -> None:
     mount(page, "saved")
     page.evaluate("""() => {
         editor._context.exit_clearance = {
-            mode:'legacy', revision:'1'.repeat(64), review_revision:'2'.repeat(64),
-            geometry_valid:true, permitted:false, reason:'exit_bounds_unverified',
-            target:{x:500,y:-488}, legacy_target:{x:500,y:-500},
-            buffer_mm:205, supervision:'none'
+            revision:'1'.repeat(64), cabinet_configured:true,
+            legacy_target:{x:500,y:-488}, reason:null
         };
         editor._hass.states[editor._vacuumEntityId].attributes.exit_clearance = structuredClone(editor._context.exit_clearance);
         editor.hass = {...editor._hass};
@@ -356,18 +354,18 @@ def exit_preview(page: Page) -> None:
 
     page.locator("#exit-clearance > summary").press("Enter")
     page.evaluate("editor.hass = {...editor._hass}")
-    assert page.get_by_text("无框候选仅供比较", exact=False).is_visible()
-    assert "相差 12 mm" in page.locator("#exit-clearance").inner_text()
+    assert "X 500 · Y -488 mm" in page.locator("#exit-clearance").inner_text()
     assert page.locator("#exit-clearance a").get_attribute("href") == "/config/integrations/integration/roborock_plus"
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.evaluate("""() => {
-        editor._context.exit_clearance.mode = 'sweep';
-        editor._context.exit_clearance.supervision = 'locked';
+        editor._context.exit_clearance.controlled_exit_method = 'app_rc_start';
+        editor._context.exit_clearance.legacy_target = null;
         editor._hass.states[editor._vacuumEntityId].attributes.exit_clearance = structuredClone(editor._context.exit_clearance);
         editor.hass = {...editor._hass};
     }""")
-    assert not page.locator("#legacy-zone-tools, #preview-door-sweep").count()
-    assert page.get_by_text("监督验证已锁定", exact=False).is_visible()
+    assert not marker.count()
+    assert page.get_by_text("出柜方式：遥控离座").is_visible()
+    assert not page.locator("#exit-clearance").count()
     page.evaluate("""() => {
         editor._hass.states[editor._vacuumEntityId] = {attributes: {
             exit_clearance:{...editor._context.exit_clearance,revision:'changed'}
@@ -378,21 +376,20 @@ def exit_preview(page: Page) -> None:
     assert page.get_by_text("出柜预览已过期", exact=False).is_visible()
 
 
-def fixed_review(page: Page) -> None:
-    """No saved rectangle. Exercise the actual preview button and confirmation."""
+def ordinary_review(page: Page) -> None:
+    """Confirm a normal parked-body preview without a saved rectangle."""
     mount(page, "draft")
     page.evaluate("""() => {
         const c = editor._context;
         delete c.safe_zone;
-        c.exit_clearance = {mode:'legacy',revision:null,supervision:'none',
-            reason:'fixed_review_invalid',geometry_valid:false,permitted:false};
+        c.exit_clearance = {revision:null, reason:null, cabinet_configured:true, legacy_target:null};
         const sample = structuredClone(c.door_sweep);
         const read = editor._hass.callWS;
         editor._hass.callWS = async msg => {
             if (msg.service !== 'preview_door_sweep') return read(msg);
             window.preview = msg.service_data;
             return {response:{[editor._vacuumEntityId]:{door_sweep:{
-                ...sample, strategy:'parked_20_v1', preview_revision:'fixed-3'
+                ...sample, preview_revision:'ordinary-3'
             }}}};
         };
         window.writes = [];
@@ -400,17 +397,17 @@ def fixed_review(page: Page) -> None:
         editor._render();
     }""")
     page.locator("#alignment-checked").check()
-    page.locator("#preview-fixed-sweep").click()
-    assert page.evaluate("window.preview.strategy") == "parked_20_v1"
-    save = page.get_by_role("button", name="保存无框候选")
+    page.locator("#preview-door-sweep").click()
+    assert "strategy" not in page.evaluate("window.preview")
+    save = page.get_by_role("button", name="保存防撞设置")
     assert save.is_disabled()
     page.locator("#physical-checked").check()
     save.click()
     page.wait_for_function("writes.length === 1")
     domain, service, payload = page.evaluate("writes[0]")
     assert (domain, service) == ("roborock_plus", "confirm_door_sweep")
-    assert payload["strategy"] == "parked_20_v1"
-    assert payload["preview_revision"] == "fixed-3"
+    assert "strategy" not in payload
+    assert payload["preview_revision"] == "ordinary-3"
     assert payload["candidate_id"] == "candidate"
     assert "exit_clearance_mode" not in payload
 
@@ -471,7 +468,7 @@ def main() -> None:
         invalidation(page)
         overview_stability(page)
         exit_preview(page)
-        fixed_review(page)
+        ordinary_review(page)
         live_updates(page)
         assert not errors, errors
         browser.close()

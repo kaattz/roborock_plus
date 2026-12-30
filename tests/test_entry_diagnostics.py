@@ -33,7 +33,7 @@ def test_diagnostics_only_export_safe_cached_values():
     stats = {"rpc_ms": {"last": 3, "p95": 8, "max": 12}, "counts": {"accepted": 54}}
     robot = NS(
         device=device, duid=duid, garage_setup_error=None, is_official_cloud=False,
-        garage_runtime=NS(controller=controller, _safety=NS(issue="door_not_open")),
+        garage_runtime=NS(controller=controller, safety_issue="door_not_open"),
         map_pipeline_stats=stats, is_stuck=True, stuck_seconds=95,
         is_stuck_detection_enabled=True, stuck_is_backstop=False,
     )

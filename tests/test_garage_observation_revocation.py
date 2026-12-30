@@ -63,7 +63,7 @@ def wire_live_status(rig, clock=None, *, direct_queries=False):
 def test_return_with_status_request_crossing_pause(monkeypatch, reader, after, point, expected):
     from _garage_pkg.door_sweep_candidate import async_read_entity_status
     from _garage_pkg.door_sweep_store import STORAGE_KEY
-    from _garage_pkg.exit_permission import frame_id
+    from _garage_pkg.v1_map_access import frame_id
 
     rig = setup(monkeypatch, point=point)
     rig.runtime.controller.docked_clearance = rig.runtime._docked_clearance
@@ -371,7 +371,7 @@ def test_missing_binding_field_cannot_reuse_old_runtime_value(monkeypatch, field
     # Check the configuration boundary separately from the source hash, which
     # independently rejects the changed binding later in the complete flow.
     with pytest.raises(GarageControlError, match='geometry_confirmation_changed'):
-        rig.runtime._passage_bindings()
+        rig.runtime.passage_bindings()
     asyncio.run(rig.runtime._handle_return())
     assert rig.robot.events == ['robot:app_pause']
     assert rig.runtime.controller.held_at_door

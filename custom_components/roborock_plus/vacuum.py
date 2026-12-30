@@ -266,7 +266,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
             runtime = getattr(self.coordinator, 'garage_runtime', None)
             error = getattr(self.coordinator, 'garage_setup_error', None)
             if error or is_garage_configured(self.coordinator) or runtime is not None:
-                if error or runtime is None or getattr(runtime, '_closed', False):
+                if error or runtime is None or getattr(runtime, 'closed', False):
                     if command_name(command) in ('app_stop', 'app_pause'):
                         return await dispatch()
                     raise GarageControlError(error or 'session_recovery_required')
@@ -293,7 +293,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         """
         runtime = getattr(self.coordinator, 'garage_runtime', None)
         try:
-            if runtime is None or getattr(self.coordinator, 'garage_setup_error', None) or getattr(runtime, '_closed', False):
+            if runtime is None or getattr(self.coordinator, 'garage_setup_error', None) or getattr(runtime, 'closed', False):
                 raise GarageControlError(getattr(self.coordinator, 'garage_setup_error', None) or 'garage_not_configured')
             effective = dict(stage)
             if timeout_minutes is not None:
@@ -320,7 +320,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         """Request closure through the same robot and household safety gates."""
         runtime = getattr(self.coordinator, 'garage_runtime', None)
         try:
-            if runtime is None or getattr(self.coordinator, 'garage_setup_error', None) or getattr(runtime, '_closed', False):
+            if runtime is None or getattr(self.coordinator, 'garage_setup_error', None) or getattr(runtime, 'closed', False):
                 raise GarageControlError(getattr(self.coordinator, 'garage_setup_error', None) or 'garage_not_configured')
             await runtime.async_request_close()
         except GarageControlError as err:
@@ -333,7 +333,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         """Request passage through the same robot and door evidence gates."""
         runtime = getattr(self.coordinator, 'garage_runtime', None)
         try:
-            if runtime is None or getattr(self.coordinator, 'garage_setup_error', None) or getattr(runtime, '_closed', False):
+            if runtime is None or getattr(self.coordinator, 'garage_setup_error', None) or getattr(runtime, 'closed', False):
                 raise GarageControlError(getattr(self.coordinator, 'garage_setup_error', None) or 'garage_not_configured')
             await runtime.async_request_open()
         except GarageControlError as err:
@@ -346,7 +346,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         """Reconcile controller facts without issuing a hardware action."""
         runtime = getattr(self.coordinator, 'garage_runtime', None)
         try:
-            if runtime is None or getattr(self.coordinator, 'garage_setup_error', None) or getattr(runtime, '_closed', False):
+            if runtime is None or getattr(self.coordinator, 'garage_setup_error', None) or getattr(runtime, 'closed', False):
                 raise GarageControlError(getattr(self.coordinator, 'garage_setup_error', None) or 'garage_not_configured')
             runtime.reset(recover=True)
         except GarageControlError as err:
@@ -855,13 +855,9 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
             image_url = image_state.attributes.get("entity_picture")
 
         binding = self.coordinator.config_entry.options.get('garage_bindings', {}).get(self.coordinator.duid, {})
-        fixed = binding.get('exit_clearance_mode') == 'sweep'
-        if fixed:
-            stored_zone = None
-        else:
-            stored_zone = await get_safe_zone_store(self.hass).async_get(self.coordinator.duid)
-            store = get_door_sweep_store(self.hass)
-            await store.async_load()
+        stored_zone = await get_safe_zone_store(self.hass).async_get(self.coordinator.duid)
+        store = get_door_sweep_store(self.hass)
+        await store.async_load()
         current_position = None
         calibration = None
         image_meta = None
@@ -918,18 +914,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
             and image_url and raw is not None and home_content is not None
             and getattr(home_content, 'raw_api_response', None) == raw
         )
-        invalid_review = False
-        if fixed:
-            from .door_sweep_fixed import fixed_confirmation
-            runtime = getattr(self.coordinator, 'garage_runtime', None)
-            review = runtime.fixed_review if runtime is not None else None
-            try:
-                confirmation = fixed_confirmation(review) if review is not None else None
-            except ValueError:
-                invalid_review = True
-                confirmation = None
-        else:
-            confirmation = store.get_loaded(self.coordinator.duid)
+        confirmation = store.get_loaded(self.coordinator.duid)
         result['door_sweep'] = build_preview(
             binding=binding, duid=self.coordinator.duid, map_flag=current_map.map_flag,
             map_data=frame_data, image_entity_id=exact_image_entity_id,
@@ -982,43 +967,29 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
                 )
             result['zone_editor_snapshot'] = issue_zone_snapshot(self, result, zone_png)
         result['exit_clearance'] = exit_clearance_for(self.coordinator)
-        if invalid_review:
-            result['door_sweep'].update(status='invalid', reason='fixed_reference_invalid')
-            result['exit_clearance'] = {
-                **result['exit_clearance'], 'permitted': False, 'geometry_valid': False,
-                'target': None, 'reason': 'fixed_reference_invalid',
-            }
+        if result['exit_clearance']['reason'] == 'exit_mode_reconfirmation_required':
+            result['door_sweep'].update(status='invalid', reason='exit_mode_reconfirmation_required',
+                                        can_confirm=False, confirmed=False, preview_revision=None)
+            result['zone_editor_snapshot'] = None
         _LOGGER.debug("Safe-zone editor context prepared for %s", self.entity_id)
         return result
 
     async def async_preview_door_sweep(
         self, candidate_id: str, heading_deg: float, lateral_offset_mm: float,
         alignment_confirmed: bool, image_snapshot_id: str | None = None,
-        strategy: str | None = None,
     ) -> ServiceResponse:
         """Preview a placement using the current parked candidate, without actions."""
         from .door_sweep_candidate import get_candidates, prepare_preview
         try:
             context = await self.get_safe_zone_editor_context(prepare_candidate=False)
             candidates = get_candidates(self.coordinator)
-            lease = candidates.require(candidate_id)
-            # A placement shown under another strategy is no longer the latest preview.
             candidates.last_preview = None
-            lease.pop('fixed_preview', None)
-            if strategy == 'parked_20_v1':
-                from .door_sweep_fixed import prepare_fixed_preview
-                preview = prepare_fixed_preview(self, candidate_id, context, placement={
-                    'heading_deg': heading_deg, 'lateral_offset_mm': lateral_offset_mm,
-                    'alignment_confirmed': alignment_confirmed,
-                })
-                return {'door_sweep': preview}
-            if strategy is not None or context.get('exit_clearance', {}).get('mode') == 'sweep':
-                raise ValueError('invalid_review_strategy')
+            if context.get('exit_clearance', {}).get('reason') == 'exit_mode_reconfirmation_required':
+                raise ValueError('exit_mode_reconfirmation_required')
             preview = prepare_preview(
                 self, candidate_id, context, heading_deg=heading_deg,
                 lateral_offset_mm=lateral_offset_mm, alignment_confirmed=alignment_confirmed,
             )
-            preview['strategy'] = None
             return {'door_sweep': preview}
         except ValueError as err:
             raise ServiceValidationError(str(err)) from err
@@ -1027,23 +998,15 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         self, preview_revision: str, image_entity_id: str,
         candidate_id: str, physical_checked: bool,
         draft_id: str | None = None, image_snapshot_id: str | None = None,
-        strategy: str | None = None,
     ) -> None:
         """Confirm manually checked physical geometry; never move a device or reload HA."""
         from .door_sweep_candidate import get_candidates, validate_preview_for_confirm
         from .return_wall_shadow import build_reference
         candidates = get_candidates(self.coordinator)
         try:
-            if strategy == 'parked_20_v1':
-                from .safe_zone_editor import save_fixed_review
-                await save_fixed_review(
-                    self, candidate_id=candidate_id, image_entity_id=image_entity_id,
-                    preview_revision=preview_revision, physical_checked=physical_checked,
-                )
-                return
             context = await self.get_safe_zone_editor_context(prepare_candidate=False)
-            if strategy is not None or context.get('exit_clearance', {}).get('mode') == 'sweep':
-                raise ValueError('invalid_review_strategy')
+            if context.get('exit_clearance', {}).get('reason') == 'exit_mode_reconfirmation_required':
+                raise ValueError('exit_mode_reconfirmation_required')
             saved = validate_preview_for_confirm(self, candidate_id, context)
             preview = saved['preview']
             point = saved['parked_position']
@@ -1309,7 +1272,6 @@ class RoborockQ7Vacuum(
     async def async_preview_door_sweep(
         self, candidate_id: str, heading_deg: float, lateral_offset_mm: float,
         alignment_confirmed: bool, image_snapshot_id: str | None = None,
-        strategy: str | None = None,
     ) -> ServiceResponse:
         """Geometry calibration is available only for V1 map devices."""
         raise ServiceNotSupported(DOMAIN, "preview_door_sweep", self.entity_id)
@@ -1318,7 +1280,6 @@ class RoborockQ7Vacuum(
         self, preview_revision: str, image_entity_id: str,
         candidate_id: str, physical_checked: bool,
         draft_id: str | None = None, image_snapshot_id: str | None = None,
-        strategy: str | None = None,
     ) -> None:
         """Geometry calibration is available only for V1 map devices."""
         raise ServiceNotSupported(DOMAIN, "confirm_door_sweep", self.entity_id)
@@ -1558,7 +1519,6 @@ class RoborockQ10Vacuum(
     async def async_preview_door_sweep(
         self, candidate_id: str, heading_deg: float, lateral_offset_mm: float,
         alignment_confirmed: bool, image_snapshot_id: str | None = None,
-        strategy: str | None = None,
     ) -> ServiceResponse:
         """Geometry calibration is available only for V1 map devices."""
         raise ServiceNotSupported(DOMAIN, "preview_door_sweep", self.entity_id)
@@ -1567,7 +1527,6 @@ class RoborockQ10Vacuum(
         self, preview_revision: str, image_entity_id: str,
         candidate_id: str, physical_checked: bool,
         draft_id: str | None = None, image_snapshot_id: str | None = None,
-        strategy: str | None = None,
     ) -> None:
         """Geometry calibration is available only for V1 map devices."""
         raise ServiceNotSupported(DOMAIN, "confirm_door_sweep", self.entity_id)

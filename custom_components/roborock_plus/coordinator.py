@@ -551,11 +551,11 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         garage = getattr(runtime, "controller", None)
         if garage is None:
             return False
-        if getattr(runtime, "_manual_return_pending", False) is True:
+        if getattr(runtime, "manual_return_pending", False) is True:
             return True
         if (getattr(garage, "task_in_progress", False) is not True
                 or getattr(garage, "held_at_door", False) is True
-                or getattr(garage, "_return_dispatch", None) is not None):
+                or getattr(garage, "return_dispatch", None) is not None):
             return False
         from .garage_door import RETURNING_STATES
 
@@ -567,10 +567,10 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
     def _render_frozen(self) -> bool:
         """Freeze only while collecting actual clearance or moving the door."""
         garage = getattr(getattr(self, "garage_runtime", None), "controller", None)
-        return (getattr(garage, "_closing", False) is True
+        return (getattr(garage, "closing", False) is True
                 or getattr(garage, "collecting_close_position", False) is True
                 or (self._observing_departure()
-                    and getattr(getattr(garage, "_window", None), "first_end", None) is not None))
+                    and getattr(garage, "departure_settling", False) is True))
 
     @cached_property
     def _map_stats(self) -> MapPipelineStats:
@@ -815,7 +815,7 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
             or self._observing_departure()
             or (getattr(garage, "task_in_progress", False) is True
                 and not self.is_official_cloud and not garage.held_at_door
-                and getattr(runtime, "_dock_wait_started", None) is not None)
+                and getattr(runtime, "waiting_for_dock", False) is True)
         )
 
     async def _async_update_data(self) -> DeviceState | None:
@@ -897,6 +897,41 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
             await self.update_map()
         except HomeAssistantError as err:
             _LOGGER.debug("Failed to update map: %s", err)
+
+    @property
+    def position_saved_at(self) -> int | None:
+        """Map generation observed with the accepted position sample."""
+        return self._position_saved_at
+
+    async def async_join_guard_position(self, runtime: Any) -> bool:
+        """Join the ordinary position slot without taking ownership of its task."""
+        from .door_sweep_context import saved_map_added_at
+
+        api = self.properties_api
+        if (runtime.closed or self.garage_runtime is not runtime or self.is_official_cloud
+                or not self.position_poll_owns_map):
+            return False
+        epoch = self._position_epoch
+        floor = api.status.current_map
+        if type(floor) is not int:
+            return False
+        if self.garage_position_sample is None:
+            self._schedule_map_position_update(api.status)
+            task = self._map_position_task
+            if task is None:
+                return False
+            await asyncio.shield(task)
+        if (runtime.closed or self.garage_runtime is not runtime or self._position_epoch != epoch
+                or self.garage_position_sample is None):
+            return False
+        if saved_map_added_at(api, floor) is None:
+            # GET_MULTI_MAPS_LIST only. No floor selection or full map discovery.
+            await api.maps.refresh()
+        if runtime.closed or self.garage_runtime is not runtime or self._position_epoch != epoch:
+            return False
+        if self._position_saved_at is None:
+            self._position_saved_at = saved_map_added_at(api, floor)
+        return True
 
     def _schedule_map_position_update(self, status: Any) -> None:
         """Sample the vacuum position in the background when it is due.
@@ -1083,7 +1118,6 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
         if fast and getattr(self, "_last_map_position_attempt", None) is not None:
             self._last_map_position_attempt = requested
         context = self._position_identity(requested)
-        observer = getattr(getattr(self, 'garage_runtime', None), '_exit_shadow', None)
         self._position_requested_at = requested
         start = perf_counter()
         received = None
@@ -1120,7 +1154,6 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
             # A failed sample leaves the previous position in place; the age
             # check in `is_map_position_fresh` stops trusting it in time.
             _LOGGER.debug("Failed to refresh map position (%s)", type(err).__name__)
-            self._observe_exit_map(observer, None)
         else:
             completed = dt_util.utcnow()
             if self._position_requested_at == requested:
@@ -1145,7 +1178,6 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
                               read.sequence, rpc_ms, coordinates_ms, self._position_result)
                 if self._position_result not in ("accepted", "duplicate"):
                     self._position_view = PositionContent(None, None, None)
-                    self._observe_exit_map(observer, None)
                     return
                 self._position_view = content
                 if self._position_result == "accepted":
@@ -1155,8 +1187,6 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
                 self._position_view = None
                 self.last_map_position_update = completed
                 self._publish_live_map(read, trait, completed)
-            if frame is None or frame.request_id == read.sequence:
-                self._observe_exit_map(observer, frame)
             if frame is not None and frame.request_id == read.sequence:
                 runtime = getattr(self, "garage_runtime", None)
                 if (observe := getattr(runtime, "observe_guard_position", None)) is not None:
@@ -1197,15 +1227,6 @@ class RoborockDataUpdateCoordinator(DataUpdateCoordinator[DeviceState | None]):
             reason, (now - self._position_sample.requested_at).total_seconds(), self._position_result,
             requested is not None, round((now - requested).total_seconds(), 3) if requested else None,
             round(age, 3) if age is not None else None)
-
-    def _observe_exit_map(self, observer: Any, sample: GaragePositionSample | None) -> None:
-        """Only forward the result of an existing map poll to a running comparison."""
-        runtime = getattr(self, 'garage_runtime', None)
-        if observer is not None and getattr(runtime, '_exit_shadow', None) is observer:
-            try:
-                runtime._shadow('map', frame=sample)
-            except Exception:
-                _LOGGER.warning('Exit map observation failed', exc_info=True)
 
     def _position_max_age(self) -> timedelta:
         active, _ = resolve_map_position_intervals(

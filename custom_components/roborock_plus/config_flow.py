@@ -89,10 +89,13 @@ from .garage_config import (
     NUMERIC_RANGES,
     GarageConfigError,
     longest_endpoint_wait,
+    requires_exit_reconfirmation,
+    without_retired_exit_fields,
     visible_timing_fields,
     suggested_timing_values,
     validate_binding,
     validate_binding_ownership,
+    validate_door_parameters,
 )
 from .server_url import (
     is_official_cloud_url,
@@ -373,7 +376,7 @@ class RoborockOptionsFlowHandler(OptionsFlow):
         })
         self._garage_duid: str | None = None
         self._garage_draft: dict[str, Any] | None = None
-        self._exit_preview: tuple[Any, str] | None = None
+        self._exit_decision: tuple[str, str] | None = None
         self._drawables_input: dict[str, Any] | None = None
 
     async def async_step_init(
@@ -633,7 +636,7 @@ class RoborockOptionsFlowHandler(OptionsFlow):
                 self._garage_duid = user_input["duid"]
                 self._garage_draft = None
                 self._garage_equal_leaves = False
-                self._exit_preview = None
+                self._exit_decision = None
                 return await self.async_step_garage_menu()
         return self.async_show_form(
             step_id="garage_select",
@@ -649,128 +652,69 @@ class RoborockOptionsFlowHandler(OptionsFlow):
     async def async_step_garage_menu(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Only advertise actionable reviews. The review itself rechecks consent."""
+        """Require an explicit decision for retired exit permissions before editing."""
         devices = self._garage_devices()
         if self._garage_duid not in devices:
             return self.async_abort(reason="unsupported_robot")
         choices = ["garage_geometry", "garage"]
         saved = self.options.get(CONF_GARAGE_BINDINGS, {}).get(self._garage_duid, {})
-        if saved.get("enabled"):
+        if requires_exit_reconfirmation(saved) and self._exit_decision != (self._garage_duid, "ordinary"):
+            return await self.async_step_garage_reconfirm()
+        if self._garage_values().get("enabled"):
             choices.append("garage_timing")
-        special_mode = saved.get("exit_clearance_mode") == "sweep" or saved.get("exit_verification_pending")
-        runtime = getattr(self._garage_coordinator(), "garage_runtime", None)
-        preview = {}
-        if not special_mode and runtime is not None and getattr(runtime, "fixed_review", None):
-            preview = runtime.diagnostic_exit_clearance()
-        if special_mode or (preview.get("review_revision") and preview.get("revision") and preview.get("target")):
-            choices.append("garage_exit")
         return self.async_show_menu(
             step_id="garage_menu", menu_options=choices,
             description_placeholders={"robot": devices[self._garage_duid]},
         )
 
-    async def async_step_garage_exit(
+    async def async_step_garage_reconfirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Review the server's immutable preview and explicitly request one transition."""
-        runtime = getattr(self._garage_coordinator(), "garage_runtime", None)
-        if runtime is None:
-            return self.async_abort(reason="exit_unavailable")
-        preview = runtime.exit_clearance()
-        revision = preview.get("revision")
-        if not isinstance(revision, str) or not revision:
-            return self.async_abort(reason="exit_unavailable")
-        if preview["supervision"] != "none":
-            actions = ["release"]
-        elif preview["mode"] == "sweep":
-            approved = self._garage_values().get("exit_auto_close", False)
-            actions = ["arm", "sweep", "disable_close" if approved else "enable_close", "legacy"]
-        else:
-            actions = ["arm", "sweep"]
+        """Keep the lock until this robot is explicitly disabled or saved normally."""
+        devices = self._garage_devices()
+        duid = self._garage_duid
+        if duid not in devices:
+            return self.async_abort(reason="unsupported_robot")
+        saved = self.options.get(CONF_GARAGE_BINDINGS, {}).get(duid, {})
+        if not requires_exit_reconfirmation(saved):
+            return await self.async_step_garage_menu()
         errors = {}
-        reason = preview.get("reason") or "—"
         if user_input is not None:
-            action = user_input.get("action")
-            if (not self._exit_preview or self._exit_preview[0] is not runtime
-                    or self._exit_preview[1] != revision):
-                errors["base"] = "exit_preview_expired"
-            elif action not in actions or user_input.get("physical_checked") is not True:
-                errors["base"] = "exit_confirmation_required"
+            action = user_input.get("exit_decision")
+            if user_input.get("confirm_exit_mode") is not True or action not in ("disable", "ordinary"):
+                errors["base"] = "exit_mode_reconfirmation_required"
             else:
+                self._exit_decision = (duid, action)
+                if action == "ordinary":
+                    self._garage_values()["enabled"] = True
+                    return await self.async_step_garage_menu()
+                # Disabling must also work for an incomplete or invalid old draft.
+                # Use only the original settings and an explicit off switch.
                 try:
-                    await runtime.async_exit_options(
-                        action, revision, lambda binding: self._write_exit_options(runtime, binding)
-                    )
-                except GarageConfigError as exc:
-                    errors["base"] = "exit_change_refused"
-                    reason = exc.reason
-                else:
-                    # The mutation already ran synchronously under the task lock.
-                    # HA's OptionsFlowManager skips its second write for data=None.
-                    return self.async_create_entry(title="", data=None)
-        self._exit_preview = (runtime, revision)
-        target = preview.get("target")
-        if reason != "—":
-            translations = await async_get_translations(
-                self.hass, self.hass.config.language, "options", {DOMAIN}
-            )
-            reason = translations.get(f"component.{DOMAIN}.options.error.{reason}", reason)
+                    return self._finish_options(dict(without_retired_exit_fields(saved), enabled=False))
+                except GarageConfigError as error:
+                    errors["base"] = error.reason
+        return self._garage_reconfirm_form(errors)
+
+    def _garage_reconfirm_form(self, errors: dict[str, str]) -> ConfigFlowResult:
+        """Changing the decision invalidates the previous one-time confirmation."""
+        self._exit_decision = None
+        devices = self._garage_devices()
+        duid = self._garage_duid
+        if duid not in devices:
+            return self.async_abort(reason="unsupported_robot")
         return self.async_show_form(
-            step_id="garage_exit",
+            step_id="garage_reconfirm",
             data_schema=vol.Schema({
-                vol.Required("action"): SelectSelector(SelectSelectorConfig(
-                    options=actions, mode=SelectSelectorMode.DROPDOWN,
-                    translation_key="garage_exit_action",
+                vol.Required("exit_decision"): SelectSelector(SelectSelectorConfig(
+                    options=["disable", "ordinary"], mode=SelectSelectorMode.DROPDOWN,
+                    translation_key="garage_control_decision",
                 )),
-                vol.Optional("physical_checked", default=False): bool,
+                vol.Required("confirm_exit_mode", default=False): bool,
             }),
-            description_placeholders={
-                "robot": self._garage_devices()[self._garage_duid],
-                "mode": preview["mode"], "supervision": preview["supervision"],
-                "geometry": "✓" if preview["geometry_valid"] else "✗",
-                "permission": "✓" if preview["permitted"] else "✗",
-                "revision": revision, "reason": reason,
-                "target": f"({target['x']}, {target['y']}) mm" if target else "—",
-            },
+            description_placeholders={"robot": devices[duid]},
             errors=errors,
         )
-
-    def _write_exit_options(self, runtime: Any, binding: dict[str, Any]) -> None:
-        """No await between final ownership check, registration and synchronous write."""
-        entry = self.config_entry
-        duid = self._garage_duid
-        current = {k: v for k, v in entry.options.items() if k != INITIALIZED_KEY}
-        if (current != self._original_options
-                or getattr(self._garage_coordinator(), "garage_runtime", None) is not runtime):
-            raise GarageConfigError("options_changed")
-        validated = validate_binding(binding)
-        self._validate_garage_ownership(validated)
-        options = deepcopy(self.options)
-        options[CONF_GARAGE_BINDINGS][duid] = validated
-        if reason := binding_blocker(self.hass, entry, options[CONF_GARAGE_BINDINGS], reviewed=runtime):
-            raise GarageConfigError(reason)
-        # A fresh on-site review can keep identical settings. Force exactly one
-        # listener reload without storing the live permission in the binding.
-        options["exit_review_generation"] = current.get("exit_review_generation", 0) + 1
-        options.pop(INITIALIZED_KEY, None)
-        pending = self.hass.data.setdefault("roborock_plus_exit_reload", {})
-        if entry.entry_id in pending:
-            raise GarageConfigError("garage_busy")
-        if INITIALIZED_KEY in entry.options:
-            options[INITIALIZED_KEY] = deepcopy(entry.options[INITIALIZED_KEY])
-        # HA starts listeners eagerly, even before async_update_entry returns.
-        # Never allow a handoff until that synchronous write actually succeeded.
-        committed = self.hass.loop.create_future()
-        expected = {k: v for k, v in options.items() if k != INITIALIZED_KEY}
-        pending[entry.entry_id] = (duid, runtime, deepcopy(expected), committed)
-        try:
-            if not self.hass.config_entries.async_update_entry(entry, options=options):
-                raise GarageConfigError("exit_save_failed")
-        except Exception as exc:
-            committed.set_result(False)
-            pending.pop(entry.entry_id, None)
-            raise GarageConfigError("exit_save_failed") from exc
-        committed.set_result(True)
 
     def _garage_ownership_entries(self) -> list[tuple[str, Mapping[str, Any], tuple[str, ...]]]:
         """Use pending options for this entry and stored options for all others."""
@@ -803,9 +747,9 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             try:
                 if not isinstance(values.get("enabled", False), bool):
                     raise GarageConfigError("invalid_boolean_value", "enabled")
-                validate_binding({**values, "enabled": False})
                 if not values.get("enabled", False):
                     return self._save_garage_binding()
+                validate_binding({**values, "enabled": False})
                 if not values.get("cover_entity_id"):
                     raise GarageConfigError("missing_safety_configuration", "cover_entity_id")
                 if not isinstance(values["cover_entity_id"], str) or not values["cover_entity_id"].startswith("cover."):
@@ -828,10 +772,12 @@ class RoborockOptionsFlowHandler(OptionsFlow):
     def _garage_values(self) -> dict[str, Any]:
         """Keep inactive hardware values while a user changes evidence sources."""
         if self._garage_draft is None:
-            self._garage_draft = deepcopy(dict(
-                self.options.get(CONF_GARAGE_BINDINGS, {}).get(self._garage_duid, {})
-            ))
-            self._garage_draft.setdefault('task_door_mode', 'after_exit')
+            saved = self.options.get(CONF_GARAGE_BINDINGS, {}).get(self._garage_duid, {})
+            self._garage_draft = without_retired_exit_fields(saved)
+            # A retired permission never implies permission to close after departure.
+            self._garage_draft.setdefault(
+                "task_door_mode", "hold_open" if requires_exit_reconfirmation(saved) else "after_exit"
+            )
         return self._garage_draft
 
     async def async_step_garage_geometry(
@@ -916,10 +862,8 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             if was_enabled is False and values.get("controlled_exit_enabled") is True:
                 # The previous schema hid these fields. Let the user review
                 # suggestions before the normal validation and save.
-                if "controlled_exit_timeout_seconds" not in values or (
-                    values.get("exit_clearance_mode", "legacy") == "legacy"
-                    and "controlled_exit_distance_mm" not in values
-                ):
+                if ("controlled_exit_timeout_seconds" not in values
+                        or "controlled_exit_distance_mm" not in values):
                     return self._garage_form("garage_timing")
             try:
                 return self._save_garage_binding()
@@ -929,18 +873,15 @@ class RoborockOptionsFlowHandler(OptionsFlow):
 
     def _save_garage_binding(self) -> ConfigFlowResult:
         values = self._garage_values()
+        saved = self.options.get(CONF_GARAGE_BINDINGS, {}).get(self._garage_duid, {})
+        if values.get("enabled") is False and requires_exit_reconfirmation(saved):
+            return self._garage_reconfirm_form({})
         if values.get("enabled") and "contact" in (values.get("open_source"), values.get("close_source")):
             values.setdefault("contact_settle_seconds", 0)
         binding = validate_binding(values, supported=self._garage_duid in self._garage_devices())
-        saved = self.options.get(CONF_GARAGE_BINDINGS, {}).get(self._garage_duid, {})
-        if saved.get("exit_verification_pending") or any(
-            binding.get(key) != saved.get(key)
-            for key in ("exit_clearance_mode", "exit_verification_pending", "exit_auto_close")
-        ):
-            return self.async_abort(reason="exit_review_required")
-        if binding != saved and saved.get("exit_auto_close"):
-            binding["exit_auto_close"] = False
         if binding["enabled"]:
+            if requires_exit_reconfirmation(saved) and binding.get("door_type", "unconfigured") != "unconfigured":
+                validate_door_parameters(binding, complete=True)
             state = self.hass.states.get(binding["cover_entity_id"])
             # Command capabilities never stand in for physical feedback.
             if state is not None and state.state not in ("unknown", "unavailable"):
@@ -961,17 +902,28 @@ class RoborockOptionsFlowHandler(OptionsFlow):
         """Protect settings saved after another editor opened this form."""
         current = self.config_entry.options
         current_settings = {key: value for key, value in current.items() if key != INITIALIZED_KEY}
-        if current_settings != self._original_options:
+        previous = current.get(CONF_GARAGE_BINDINGS, {})
+        if current_settings != self._original_options or binding_changes_control(
+            self._original_options.get(CONF_GARAGE_BINDINGS, {}), previous
+        ):
             return self.async_abort(reason="options_changed")
         result = dict(self.options)
         result.pop(INITIALIZED_KEY, None)
         if INITIALIZED_KEY in current:
             result[INITIALIZED_KEY] = deepcopy(current[INITIALIZED_KEY])
-        if binding is None:
-            return self.async_create_entry(title="", data=result)
-        previous = current.get(CONF_GARAGE_BINDINGS, {})
-        bindings = {**previous, self._garage_duid: binding}
-        result[CONF_GARAGE_BINDINGS] = bindings
+        bindings = previous
+        if binding is not None:
+            action = "ordinary" if binding["enabled"] else "disable"
+            if (requires_exit_reconfirmation(previous.get(self._garage_duid, {}))
+                    and self._exit_decision != (self._garage_duid, action)):
+                raise GarageConfigError("exit_mode_reconfirmation_required")
+            bindings = {**previous, self._garage_duid: binding}
+            result[CONF_GARAGE_BINDINGS] = bindings
+        # The historical generation belongs to the whole entry. Keep it until
+        # every retired authorization on this account has been dealt with.
+        if "exit_review_generation" in result and not any(
+                requires_exit_reconfirmation(saved) for saved in bindings.values()):
+            result.pop("exit_review_generation")
         if bindings == previous:
             return self.async_create_entry(title="", data=result)
         entry = self.config_entry
@@ -1023,11 +975,9 @@ class RoborockOptionsFlowHandler(OptionsFlow):
         if values.get("controlled_exit_enabled"):
             # Only ask for the waypoint once the feature is switched on: an
             # off feature should not demand numbers nobody will use.
-            if values.get("exit_clearance_mode", "legacy") == "legacy":
-                if values.get("door_type", "unconfigured") == "unconfigured":
-                    fields.append("controlled_exit_direction")
-                fields.append("controlled_exit_distance_mm")
-            fields.append("controlled_exit_timeout_seconds")
+            if values.get("door_type", "unconfigured") == "unconfigured":
+                fields.append("controlled_exit_direction")
+            fields.extend(("controlled_exit_distance_mm", "controlled_exit_timeout_seconds"))
         return tuple(fields)
 
     def _garage_coordinator(self) -> Any:
@@ -1227,7 +1177,6 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             placeholders["exit_from_dock"] = (
                 self._exit_distance_placeholder()
                 if values.get("controlled_exit_enabled")
-                and values.get("exit_clearance_mode", "legacy") == "legacy"
                 else ""
             )
         if errors and "operation_timeout_too_short" in errors.values():

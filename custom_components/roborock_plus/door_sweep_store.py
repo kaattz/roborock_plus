@@ -16,7 +16,6 @@ from homeassistant.util.json import SerializationError
 from .door_sweep_context import PASSAGE_REFERENCE_VERSION
 
 STORAGE_KEY = 'roborock_plus_door_sweep_confirmation'
-FIXED_REVIEW_KEY = 'roborock_plus_fixed_window_review'
 STORAGE_VERSION = 1
 PAYLOAD_FORMAT = 2
 
@@ -37,32 +36,6 @@ class Store(HAStore):
             await super()._async_write_data(data)
         except (WriteError, SerializationError) as err:
             raise OSError('confirmation storage write failed') from err
-
-
-class FixedReviewStore:
-    """Draft-only data in a separate file; never consulted by the motion controller."""
-
-    def __init__(self, hass: Any) -> None:
-        self._store = Store(hass, STORAGE_VERSION, FIXED_REVIEW_KEY)
-        self._lock = hass.data.setdefault(FIXED_REVIEW_KEY, asyncio.Lock())
-
-    async def _read(self) -> dict:
-        stored = await self._store.async_load()
-        if stored is None:
-            return {}
-        if not isinstance(stored, dict) or not all(isinstance(v, dict) for v in stored.values()):
-            raise ValueError('fixed_review_store_invalid')
-        return stored
-
-    async def async_get(self, duid: str) -> dict | None:
-        async with self._lock:
-            return copy.deepcopy((await self._read()).get(duid))
-
-    async def async_save(self, duid: str, review: dict, *, validate: Callable[[], None]) -> None:
-        async with self._lock:
-            records = await self._read()
-            validate()
-            await self._store.async_save({**records, duid: copy.deepcopy(review)})
 
 
 class DoorSweepStore:

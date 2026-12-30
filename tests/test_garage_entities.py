@@ -23,6 +23,7 @@ import pytest
 
 import garage_pkg_loader  # noqa: F401
 from _garage_pkg.garage_runtime import GarageRuntime
+from _garage_pkg.garage_config import requires_exit_reconfirmation
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,6 +62,7 @@ def entities():
         "SensorDeviceClass": SimpleNamespace(ENUM="enum"),
         "EntityCategory": SimpleNamespace(DIAGNOSTIC="diagnostic"),
         "Mapping": Mapping,
+        "requires_exit_reconfirmation": requires_exit_reconfirmation,
         "deepcopy": deepcopy,
         "callback": lambda fn: fn,
     }

@@ -20,11 +20,11 @@ _SETTINGS = {
     "v1_local_status_poll_interval", "v1_map_position_poll_interval",
     "clean_command_watch_timeout", "v1_stuck_detection_enabled", "v1_stuck_window",
     "v1_stuck_radius", "show_background", "show_rooms", "show_walls",
-    "garage_control_version", "exit_review_generation",
+    "garage_control_version",
 }
 _BINDING_SETTINGS = {
     *NUMERIC_RANGES, "enabled", "allow_estimated", "handover_confirmed",
-    "controlled_exit_enabled", "exit_verification_pending", "exit_auto_close",
+    "controlled_exit_enabled",
     "geometry_schema", "open_position", "close_position",
 }
 _BINDING_CHOICES = {
@@ -33,7 +33,6 @@ _BINDING_CHOICES = {
     "close_source": EVIDENCE_SOURCES,
     "position_kind": ("measured", "estimated"),
     "task_door_mode": ("hold_open", "after_exit"),
-    "exit_clearance_mode": ("legacy", "sweep"),
 }
 
 
@@ -70,7 +69,7 @@ def _garage(coordinator: Any) -> dict[str, Any]:
     controller = getattr(runtime, "controller", None)
     state = getattr(controller, "state", None)
     error = getattr(coordinator, "garage_setup_error", None)
-    issue = getattr(getattr(runtime, "_safety", None), "issue", None)
+    issue = getattr(runtime, "safety_issue", None)
     phase = getattr(controller, "phase", None)
     timing = getattr(controller, "return_pause_timing", None)
     result = {

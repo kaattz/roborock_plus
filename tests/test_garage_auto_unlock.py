@@ -25,6 +25,7 @@ OPEN_AFTER_CLOSE = 6.259437
     pytest.param("cover.other", None, [[DOOR]], id="different-door"),
     pytest.param(None, None, [[DOOR]], id="normal-close"),
     pytest.param(None, "unavailable", [], id="contact-reconnect"),
+    pytest.param(None, "unknown", [], id="contact-still-lost"),
     pytest.param(DOOR, "on", [], id="new-close-after-cancellation"),
 ])
 def test_unlock_is_bound_to_one_closed_cycle(tmp_path, monkeypatch, target, contact_change, expected):
@@ -36,6 +37,12 @@ def test_unlock_is_bound_to_one_closed_cycle(tmp_path, monkeypatch, target, cont
         hass.config_entries = ConfigEntries(hass, {})
         assert await async_load_base_functionality(hass)
         stopped = []
+        alerts = []
+
+        @callback
+        def warn(call):
+            alerts.append(call.data["level"])
+
 
         @callback
         def stop(call):
@@ -47,7 +54,8 @@ def test_unlock_is_bound_to_one_closed_cycle(tmp_path, monkeypatch, target, cont
 
         hass.services.async_register("cover", "stop_cover", stop)
         hass.services.async_register("cover", "open_cover", noop)
-        hass.services.async_register("script", "alert_notify", noop)
+        hass.services.async_register("script", "alert_notify", warn)
+        hass.services.async_register("script", "no_notification", noop)
         assert await async_setup_component(hass, "automation", {"automation": [config]})
         await hass.async_start()
         await hass.async_block_till_done()
@@ -80,12 +88,14 @@ def test_unlock_is_bound_to_one_closed_cycle(tmp_path, monkeypatch, target, cont
                 await advance(7)
                 hass.states.async_set(CONTACT, contact_change)
                 await advance(8)
-                hass.states.async_set(CONTACT, "off")
+                if contact_change != "unknown":
+                    hass.states.async_set(CONTACT, "off")
                 await advance(8)
             await advance(9.9)
             assert stopped == []
             await advance(10.05)
             assert stopped == expected
+            assert alerts == (["warning"] if contact_change in ("unknown", "unavailable") else [])
             if contact_change is not None:
                 await advance(17.9)
                 assert stopped == []

@@ -38,7 +38,7 @@ def test_no_cabinet_exemption_from_unverified_position(monkeypatch, change):
     elif change == "revoked":
         rig.record["revision"] = "changed"
     elif change == "generation":
-        rt.coordinator._position_saved_at = rt.coordinator.properties_api.maps.current_map_info.add_time
+        rt.coordinator.position_saved_at = rt.coordinator.properties_api.maps.current_map_info.add_time
         rt.coordinator.properties_api.maps.current_map_info.add_time += 1
     elif change == "older":
         rt.coordinator.properties_api.maps.current_map_info.add_time -= 1
@@ -55,7 +55,7 @@ def unmanaged(h):
     c = h.coordinator
     c.config_entry.options["garage_bindings"] = {c.duid: {"enabled": True}}
     rt = c.garage_runtime
-    rt._closed = False
+    rt.closed = False
     rt.coordinator = c
     rt.controller.task_in_progress = False
     c.properties_api.maps = NS(current_map_info=NS(map_flag=0, add_time=123), refresh=AsyncMock())
@@ -100,6 +100,31 @@ def test_startup_sampling_shares_slot_and_limits(cleaning, monkeypatch, case):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("change", ["epoch", "closed", "replaced"])
+def test_startup_refresh_rechecks_owner_and_epoch(cleaning, monkeypatch, change):
+    h, c = cleaning, cleaning.coordinator
+    rt = unmanaged(h)
+    maps = c.properties_api.maps
+    maps.current_map_info = None
+
+    async def refresh():
+        if change == "closed":
+            rt.closed = True
+        elif change == "replaced":
+            c.garage_runtime = None
+        else:
+            c._position_epoch += 1
+        maps.current_map_info = NS(map_flag=0, add_time=123)
+
+    maps.refresh.side_effect = refresh
+    monkeypatch.setattr("_garage_pkg.garage_guard_position.outside",
+                        lambda *_: pytest.fail("stale position reached geometry"))
+    assert asyncio.run(async_read_once(rt)) is None
+    assert c.position_saved_at is None
+    maps.refresh.assert_awaited_once()
+    assert h.trait._rpc_channel.send_command.await_count == 1
+
+
 def test_cancelled_startup_probe_does_not_cancel_shared_poll(cleaning):
     h, c = cleaning, cleaning.coordinator
     rt = unmanaged(h)
@@ -129,6 +154,6 @@ def test_new_frame_notifies_guard_before_next_status(cleaning):
     h, c = cleaning, cleaning.coordinator
     rt = unmanaged(h)
     seen = []
-    rt.observe_guard_position = lambda: seen.append((c.garage_position_sample.x, c._position_saved_at))
+    rt.observe_guard_position = lambda: seen.append((c.garage_position_sample.x, c.position_saved_at))
     asyncio.run(h.poll())
     assert seen == [(150, 123)]

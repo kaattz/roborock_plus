@@ -69,7 +69,7 @@ def test_dec29_close_map_stream(live, monkeypatch, caplog):
             return reply(150 + number)
 
         monkeypatch.setattr(h.trait._rpc_channel, "send_command", request)
-        c.garage_runtime.controller._window = NS(first_end=0)
+        c.garage_runtime.controller.departure_settling = True
         await h.poll()
         assert c.garage_position_sample is not None
 
@@ -117,7 +117,7 @@ def test_departure_blocks_on_missed_read_before_expiry(live, monkeypatch, loss):
         return reply(150 + tick)
 
     monkeypatch.setattr(h.trait._rpc_channel, "send_command", request)
-    c.garage_runtime.controller._window = NS(first_end=0)
+    c.garage_runtime.controller.departure_settling = True
     for tick in range(19):
         h.now = h.start + timedelta(seconds=tick)
         c.garage_status_sample.update(request_started_at=h.now, sampled_at=h.now)
@@ -613,7 +613,7 @@ def test_close_map_deadline(live, monkeypatch, case):
         departing(h, controller)
     if case == "repeat_departure":
         controller.return_in_progress = controller.return_completed = True
-    controller._window = NS(first_end=0)  # protection interval, no UI rendering
+    controller.departure_settling = True  # protection interval, no UI rendering
     calls = []
 
     async def request(_command):
@@ -754,7 +754,7 @@ def test_close_defers_slow_traits(live, case):
     if case == "dock_wait":
         controller.collecting_close_position = controller.held_at_door = False
         controller.task_in_progress = True
-        c.garage_runtime._dock_wait_started = 10.0
+        c.garage_runtime.waiting_for_dock = True
 
     def first_refresh():
         if case == "mid_refresh" and first.await_count == 1:
@@ -787,7 +787,7 @@ def test_close_defers_slow_traits(live, case):
         assert h.now == h.start
         controller.collecting_close_position = False
         controller.task_in_progress = False
-        c.garage_runtime._dock_wait_started = None
+        c.garage_runtime.waiting_for_dock = False
         h.now += timedelta(seconds=1)
         next_poll = h.now
         await c._async_update_data()
@@ -882,18 +882,17 @@ def test_due_home_discovery_during_close(live, case):
 
 @pytest.mark.parametrize("failed", [False, True])
 def test_prior_poll_never_belongs_to_a_later_exit(live, failed):
-    events = []
-    runtime = NS(_exit_shadow=object(), _shadow=lambda *a, **kw: events.append(a))
-    live.coordinator.garage_runtime = runtime
+    coordinator = live.coordinator
 
     async def replace_trip():
-        runtime._exit_shadow = object()
+        coordinator.observe_live_status("cleaning", from_push=True)
+        coordinator.observe_live_status("idle", from_push=True)
         if failed:
             raise ValueError("failed earlier poll")
 
     live.on_request = replace_trip
     asyncio.run(live.poll())
-    assert not events
+    assert coordinator.garage_position_sample is None
 
 
 def test_interleaved_read_cannot_promote_older_response(live):

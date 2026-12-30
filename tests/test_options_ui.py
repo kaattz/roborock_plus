@@ -115,9 +115,8 @@ def _options_handler(options=None, robots=("robot-a",)):
         module = module_from_spec(spec)
         spec.loader.exec_module(module)
         scope.update(vars(module))
-    spec = spec_from_file_location("binding_guard", CONFIG_FLOW.parent / "garage_binding_guard.py")
-    guard = module_from_spec(spec)
-    spec.loader.exec_module(guard)
+    import garage_pkg_loader  # noqa: F401
+    from _garage_pkg import garage_binding_guard as guard
     scope["binding_blocker"] = guard.binding_blocker
     scope["binding_changes_control"] = guard.binding_changes_control
     class Marker:
@@ -466,7 +465,7 @@ def test_safety_configuration_fields_and_errors_are_translated():
         assert data["error"]["unsupported_cover_stop"]
         for step, choices in {
             "init": {"drawables", "garage_select"},
-            "garage_menu": {"garage_geometry", "garage", "garage_timing", "garage_exit"},
+            "garage_menu": {"garage_geometry", "garage", "garage_timing"},
         }.items():
             menu = data["step"][step]["menu_options"]
             assert set(menu) == choices and all(menu.values())

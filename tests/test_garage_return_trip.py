@@ -268,9 +268,13 @@ def test_the_pause_is_waited_for_rather_than_read_once():
 
     c.refresh = refresh_and_age
 
-    asyncio.run(c.update_returning(pause=pause, resume=resume))
+    failure = None
+    try:
+        asyncio.run(c.update_returning(pause=pause, resume=resume))
+    except GarageControlError as exc:
+        failure = exc.reason
 
-    assert order == ["pause", "resume"]
+    assert (order, failure) == (["pause", "resume"], None)
     assert box["calls"] == ["open"], "the door opens between pause and resume"
     assert c.phase == "resuming_return"
 

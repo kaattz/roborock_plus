@@ -61,6 +61,26 @@ def main() -> int:
         print(f"\n=== FAILED: {target} ===")
         print(tb)
 
+    # Discovery tracks added and retired modules automatically. Also check that
+    # the four flows are actually wired to their original owners.
+    try:
+        from roborock_plus import garage_close_flow, garage_exit, garage_geometry, garage_return_flow
+        from roborock_plus.garage_door import GarageController
+        from roborock_plus.garage_runtime import GarageRuntime
+
+        for method, implementation in (
+            (GarageController.close_door, garage_close_flow.close_door),
+            (GarageController.brake_robot, garage_return_flow.brake_robot),
+            (GarageRuntime.cabinet_frame, garage_geometry.cabinet_frame),
+            (GarageRuntime.diagnostic_exit_clearance, garage_exit.diagnostic_exit_clearance),
+        ):
+            if method is not implementation:
+                raise RuntimeError(f"Unexpected garage flow binding: {method}")
+        print("garage flows: 4/4")
+    except Exception:  # noqa: BLE001
+        failures.append(("garage flows", traceback.format_exc()))
+        print(traceback.format_exc())
+
     # The entity descriptions are built at import time; surface their size.
     try:
         sensor = importlib.import_module("roborock_plus.sensor")

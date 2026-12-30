@@ -423,15 +423,12 @@ anchored._selectingDoorDirection = true;
 const selecting = anchored._doorMapView().viewport;
 assert.ok(Math.abs(selecting.left + selecting.size / 2 - 37.5) < 0.001, 'select around the current candidate');
 
-function clearanceEditor(mode = 'legacy') {
+function clearanceEditor() {
   const e = editor();
   e._loadedSources = true;
   e._context.door_sweep.parameters = completeParameters;
   e._context.exit_clearance = {
-    mode, revision: 'preview-1', review_revision: 'candidate-1',
-    target: { x: 55, y: 60 }, legacy_target: { x: 52, y: 56 },
-    reason: 'exit_bounds_unverified', permitted: false, geometry_valid: true,
-    buffer_mm: 215, supervision: 'none',
+    revision: 'preview-1', legacy_target: { x: 52, y: 56 }, reason: null, cabinet_configured: false,
   };
   return e;
 }
@@ -439,17 +436,12 @@ function clearanceEditor(mode = 'legacy') {
 {
   const e = clearanceEditor();
   const panel = e._doorSweepPanel();
-  assert.match(panel, /候选仅供比较/, 'never confuse a candidate with an active target');
-  assert.match(panel, /相差 5 mm/);
-  assert.match(panel, /preview-1/);
-  assert.match(panel, /candidate-1/);
-  assert.match(panel, /核对出库目标和模式/);
-  assert.match(panel, /原标定/);
-  assert.match(panel, /误差/);
+  assert.doesNotMatch(panel, /无框|监督验证|已授权|未授权|运行许可|preview-fixed-sweep/);
+  assert.match(panel, /红框模式/);
   assert.match(panel, /legacy-zone-tools/);
-  assert.match(e._doorSweepSvg(), /data-layer="exit-target" cx="70" cy="75"/, 'project the backend target on the selected map');
-  assert.match(e._doorLegend(), /候选停车点/);
-  e._context.exit_clearance.target = null;
+  assert.match(e._doorSweepSvg(), /data-layer="exit-target" cx="66" cy="72"/, 'project the backend target on the selected map');
+  assert.match(e._doorLegend(), /出柜停车点/);
+  e._context.exit_clearance.legacy_target = null;
   assert.doesNotMatch(e._doorSweepSvg(), /exit-target/, 'never infer a target from the old distance');
   e._context.exit_clearance.reason = '<script>';
   assert.doesNotMatch(e._doorSweepPanel(), /<script>/);
@@ -466,19 +458,20 @@ function clearanceEditor(mode = 'legacy') {
 }
 {
   const e = clearanceEditor();
-  e.hass = {...e._hass, states:{...e._hass.states,
-    'vacuum.test':{attributes:{exit_clearance:{...e._context.exit_clearance,legacy_target:null}}}}};
-  assert.doesNotMatch(e._doorSweepPanel(), /相差 5 mm/, 'a changed legacy target invalidates the displayed comparison');
+  Object.assign(e._context.exit_clearance, {controlled_exit_method: 'app_rc_start', cabinet_configured: true});
+  assert.match(e._exitPanel(), /遥控离座/);
+  assert.doesNotMatch(e._exitPanel(), /停车点|授权|监督|无框/);
+  assert.doesNotMatch(e._doorSweepSvg(), /exit-target/, 'short exit cannot show a waypoint');
 }
 {
   const {e, calls, drag} = zoneEditor();
   drag();
-  e._context.exit_clearance = clearanceEditor('sweep')._context.exit_clearance;
-  assert.doesNotMatch(e._doorSweepPanel(), /legacy-zone-tools|preview-door-sweep|preview-fixed-sweep/);
-  assert.match(e._doorSweepPanel(), /无框模式/);
+  e._context.exit_clearance = {reason: 'exit_mode_reconfirmation_required'};
+  assert.doesNotMatch(e._doorSweepPanel(), /legacy-zone-tools|preview-door-sweep/);
+  assert.match(e._doorSweepPanel(), /重新确认并保存绑定/);
   await e._clearZone();
   await e._saveDraft();
-  assert.equal(calls.length, 0, 'sweep mode refuses latent manual zone handlers');
+  assert.equal(calls.length, 0, 'locked configuration refuses latent manual zone handlers');
 }
 {
   const e = clearanceEditor();
@@ -492,66 +485,56 @@ function clearanceEditor(mode = 'legacy') {
 {
   const e = clearanceEditor(), previews = [], saves = [];
   delete e._context.safe_zone;
-  assert.match(e._doorSweepPanel(), /preview-fixed-sweep/);
+  assert.match(e._doorSweepPanel(), /preview-door-sweep/);
   e._callService = async (...args) => {
     previews.push(args);
-    const result = previewResponse('fixed-preview');
-    result.response['vacuum.test'].door_sweep.strategy = 'parked_20_v1';
-    return result;
+    return previewResponse('ordinary-preview');
   };
   e._hass.callService = async (...args) => saves.push(args);
   e._loadContext = async () => {};
-  await e._previewDoorSweep(true);
-  assert.equal(previews[0][3].strategy, 'parked_20_v1');
-  assert.match(e._doorSweepPanel(), /保存无框候选/);
+  await e._previewDoorSweep();
+  assert.equal('strategy' in previews[0][3], false);
+  assert.match(e._doorSweepPanel(), /保存防撞设置/);
   assert.doesNotMatch(e._doorSweepSvg(), /exit-target/, 'a new placement must not inherit an older target');
   await e._confirmDoorSweep();
   assert.equal(saves.length, 0);
   e._physicalChecked = true;
   await e._confirmDoorSweep();
   assert.equal(saves[0][1], 'confirm_door_sweep');
-  assert.equal(saves[0][2].strategy, 'parked_20_v1', 'save the fixed review separately from legacy geometry');
-  assert.equal(saves[0][2].preview_revision, 'fixed-preview');
+  assert.equal('strategy' in saves[0][2], false);
+  assert.equal(saves[0][2].preview_revision, 'ordinary-preview');
   assert.equal(saves[0][2].candidate_id, 'candidate-a');
   assert.equal('exit_clearance_mode' in saves[0][2], false);
 }
 {
   const e = clearanceEditor();
-  e._callService = async () => previewResponse('legacy-preview');
-  await e._previewDoorSweep(true);
-  assert.equal(e._context.door_sweep.preview_revision, null, 'a fixed request must reject a legacy reply');
+  e._callService = async () => {
+    const result = previewResponse('unrecognized');
+    result.response['vacuum.test'].door_sweep.strategy = 'obsolete';
+    return result;
+  };
+  await e._previewDoorSweep();
+  assert.equal(e._context.door_sweep.preview_revision, null, 'unexpected preview type cannot be saved');
   assert.equal(e._canConfirmDoorSweep(), false);
 }
-for (const mode of ['sweep', 'armed', 'locked']) {
-  const e = clearanceEditor(mode === 'sweep' ? 'sweep' : 'legacy');
-  if (mode !== 'sweep') e._context.exit_clearance.supervision = mode;
-  assert.doesNotMatch(e._doorSweepPanel(), /id="preview-fixed-sweep"|id="confirm-door-sweep"/);
-  e._context.door_sweep.strategy = 'parked_20_v1';
-  assert.equal(e._canConfirmDoorSweep(), false, 'active modes lock the fixed candidate');
+{
+  const e = clearanceEditor();
+  e._context.exit_clearance.reason = 'exit_mode_reconfirmation_required';
+  assert.doesNotMatch(e._doorSweepPanel(), /id="preview-door-sweep"|id="confirm-door-sweep"/);
+  assert.equal(e._canConfirmDoorSweep(), false, 'legacy lock also prevents physical confirmation');
   assert.equal(e._canPlaceDoor(), false);
-  if (mode === 'armed') assert.match(e._doorSweepPanel(), /5 分钟/);
-  if (mode === 'sweep') assert.match(e._doorSweepPanel(), /自动关门未授权/);
-  if (mode !== 'sweep') assert.doesNotMatch(e._doorSweepPanel(), /候选仅供比较/);
 }
 {
-  const e = clearanceEditor('sweep');
-  e._context.exit_clearance.auto_close = true;
-  e._context.exit_clearance.permitted = true;
-  e._context.exit_clearance.reason = null;
-  assert.match(e._doorSweepPanel(), /自动关门已单独授权/);
+  const e = clearanceEditor();
   e.hass = {...e._hass, states:{...e._hass.states,
-    'vacuum.test':{attributes:{exit_clearance:{...e._context.exit_clearance,target:null}}}}};
+    'vacuum.test':{attributes:{exit_clearance:{...e._context.exit_clearance,legacy_target:null}}}}};
   assert.doesNotMatch(e._doorSweepSvg(), /exit-target/, 'live removal of a target revokes its marker');
   assert.match(e._doorSweepPanel(), /已过期/);
 }
 {
   const e = clearanceEditor();
-  e._callService = async () => {
-    const result = previewResponse('fixed-preview');
-    result.response['vacuum.test'].door_sweep.strategy = 'parked_20_v1';
-    return result;
-  };
-  await e._previewDoorSweep(true);
+  e._callService = async () => previewResponse('ordinary-preview');
+  await e._previewDoorSweep();
   e._physicalChecked = true;
   e._hass.callService = async () => {
     e.hass = {...e._hass, states:{...e._hass.states,
@@ -670,7 +653,7 @@ for (const change of ['exit', 'image.test', 'vacuum.test']) {
   e._physicalChecked = true;
   get('image-select').focus();
   if (change === 'exit') {
-    const exit = { ...e._context.exit_clearance, permitted: true };
+    const exit = { ...e._context.exit_clearance, legacy_target: null };
     push({ 'vacuum.test': { state: 'docked', attributes: { exit_clearance: exit } } });
   } else {
     const states = { ...e._hass.states };

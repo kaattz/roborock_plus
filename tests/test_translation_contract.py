@@ -16,7 +16,7 @@ def test_options_form_messages(file):
     data = json.loads((ROOT / file).read_text(encoding="utf-8"))
     assert data["config"]["abort"]["already_configured"]
     options = data["options"]
-    assert {"missing_controlled_exit_target", "exit_save_failed", "options_changed",
+    assert {"missing_controlled_exit_target", "exit_mode_reconfirmation_required", "options_changed",
             "invalid_controlled_exit_direction"} <= options["error"].keys()
     assert "exit_write_failed" not in options["error"]
     assert "error" not in options["step"]["drawables"]

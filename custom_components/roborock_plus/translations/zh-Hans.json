@@ -1467,17 +1467,6 @@
           "equal_door_leaves": "勾选并提交后，缺失扇宽按门宽一半预填；已有扇宽不覆盖。仍须现场核对。"
         }
       },
-      "garage_exit": {
-        "title": "出库核对与授权",
-        "description": "{robot} · 当前模式 {mode} · 监督状态 {supervision}\n\n目标 {target} · 几何有效 {geometry} · 运行许可 {permission}\n\n诊断 {reason}\n\n预览版本 {revision}\n\n旧模式（legacy）下的目标仅供对照。请在 Zones 核对通道和出柜方向。绕过集成的开关门联动、自动解锁需另行排查。授权不会发起清扫，监督期间全程禁止自动关门。正式模式（sweep）须先完成监督验证，自动关门需单独批准。\n\n更改已启用的车库绑定会立即重载集成。请在机器人已停靠且无任务时保存。",
-        "data": {
-          "action": "本次操作",
-          "physical_checked": "已现场核对并确认本次操作"
-        },
-        "data_description": {
-          "physical_checked": "请确认扫地机已安全停靠、门状态明确、外部联动无冲突。切换前还须现场核实路线、停位和净空。保存后重载集成并复核。"
-        }
-      },
       "init": {
         "title": "配置 Roborock Plus",
         "menu_options": {
@@ -1491,8 +1480,15 @@
         "menu_options": {
           "garage_geometry": "门扇尺寸与停靠间隙",
           "garage": "门实体、反馈与时间",
-          "garage_timing": "时间与受控出库",
-          "garage_exit": "核对出库目标和模式"
+          "garage_timing": "时间与受控出库"
+        }
+      },
+      "garage_reconfirm": {
+        "title": "重新确认车库门控制",
+        "description": "「{robot}」的旧出库模式已停用，移动指令已锁定。禁用车库控制会立即保存并取消车库保护。改用普通柜门控制需在下一步核对设置并保存。仅在机器人已停靠、无任务且门静止时操作。保存会重载集成。",
+        "data": {
+          "exit_decision": "如何处理旧出库模式",
+          "confirm_exit_mode": "我已核对上述选择，确认清除旧出库模式和授权"
         }
       }
     },
@@ -1550,35 +1546,19 @@
       "invalid_door_placement": "出库方向或门中心偏移无效，请重新选择和核对。",
       "geometry_calibration_update_required": "旧几何须重新测量停靠机身间隙并在地图确认。",
       "parked_candidate_required": "请先读取有效的原始停靠机器人坐标。",
-      "invalid_exit_mode": "出库模式无效，请核实配置。",
-      "exit_preview_expired": "原预览已过期。请重新核对当前版本后再提交。",
-      "exit_confirmation_required": "请明确选择操作并完成现场核对。",
-      "exit_change_refused": "未更改模式或许可。请查看诊断并重新核对。",
-      "fixed_review_required": "请先在 Zones 核对并保存无框候选。",
-      "exit_bounds_unverified": "停靠、行驶和停车的误差上限尚未核实。",
       "garage_busy": "柜门控制、清扫或保护操作进行中，请结束后再保存。",
       "garage_dock_unverified": "请确认此账户下的扫地机均已停靠充电，状态已更新且没有清扫或返航。",
       "garage_motion_unverified": "无法确认柜门已静止。请检查原柜门及新柜门的状态。",
       "garage_write_failed": "柜门配置未能保存，请重新检查配置。",
-      "exit_not_idle": "请确认任务已结束、扫地机已停靠、柜门状态明确。",
-      "exit_external_conflict": "请先排除外部开关门和自动解锁联动冲突。",
-      "exit_supervision_required": "请先完成一次受监督的出库验证。",
-      "exit_observation_only": "当前仅供对照，尚未授予运行许可。",
-      "exit_verification_locked": "验证已锁定，请核对现场后解除。",
-      "exit_save_failed": "写入未完成，请检查配置或其他设备是否正在运行。",
-      "exit_reload_required": "等待集成重载并重新核对。",
-      "exit_review_required": "请重新核对通道和运行许可。",
-      "exit_legacy_invalid": "普通模式的出柜目标或停靠位置尚未通过核验。",
       "missing_controlled_exit_target": "请填写受控出库所需的超时时间和表单中显示的出库距离。",
       "invalid_controlled_exit_direction": "请选择有效的出库方向。",
       "options_changed": "打开表单后设置已更新。请重新打开表单查看最新设置，再修改。",
-      "unsupported_cover_stop": "自动关门要求柜门支持停止动作。请选择支持停止的柜门，或将任务期间的门设置为保持打开。"
+      "unsupported_cover_stop": "自动关门要求柜门支持停止动作。请选择支持停止的柜门，或将任务期间的门设置为保持打开。",
+      "exit_mode_reconfirmation_required": "请明确选择是否启用车库门控制，并勾选确认。"
     },
     "abort": {
       "no_supported_v1": "本条目尚无已加载的 V1 扫地机，请先恢复集成连接。",
-      "options_changed": "打开表单后设置已更新。请重新打开表单查看最新设置，再修改。",
-      "exit_unavailable": "出库预览不可用。请先启用车库控制，并在 Zones 核对地图。",
-      "exit_review_required": "请在出库核对页处理监督锁定和模式切换。"
+      "options_changed": "打开表单后设置已更新。请重新打开表单查看最新设置，再修改。"
     }
   },
   "selector": {
@@ -1647,14 +1627,10 @@
         "right": "面朝出库方向的右侧"
       }
     },
-    "garage_exit_action": {
+    "garage_control_decision": {
       "options": {
-        "arm": "仅授权下一次受监督的出库",
-        "release": "取消验证并解除锁定",
-        "sweep": "确认实测结果并启用门扇防撞模式",
-        "legacy": "核验配置并回到普通模式",
-        "enable_close": "单独批准自动关门",
-        "disable_close": "撤销自动关门许可"
+        "disable": "明确禁用车库控制",
+        "ordinary": "改用普通柜门控制"
       }
     }
   },
@@ -1778,10 +1754,6 @@
         },
         "image_snapshot_id": {
           "name": "本次核对的底图快照"
-        },
-        "strategy": {
-          "name": "无框候选",
-          "description": "指定 parked_20_v1 时只核对无框候选，保留现有标定，不授予控制权。"
         }
       }
     },
@@ -1803,10 +1775,6 @@
         },
         "image_snapshot_id": {
           "name": "本次核对的底图快照"
-        },
-        "strategy": {
-          "name": "无框候选",
-          "description": "指定 parked_20_v1 时只核对无框候选，保留现有标定，不授予控制权。"
         }
       }
     },

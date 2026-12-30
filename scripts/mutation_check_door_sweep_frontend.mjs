@@ -59,9 +59,9 @@ const mutations = [
   ['unreviewed_alignment', 'this._confirming || !this._canPlaceDoor() || !this._alignmentChecked || !Number.isFinite(this._placement.heading_deg)', 'this._confirming || !this._canPlaceDoor() || !Number.isFinite(this._placement.heading_deg)', 'alignment must be reviewed before any preview'],
   ['skip_physical_check', 'if (!this._canConfirmDoorSweep() || !this._physicalChecked) {', 'if (!this._canConfirmDoorSweep()) {', 'physical review is required'],
   ['stale_exit_revision', 'live.revision !== exit.revision ||', '', 'a replaced exit revision invalidates the pending physical review'],
-  ['legacy_reply_for_fixed', 'fixed ? preview.strategy !== "parked_20_v1" :', 'fixed ? false :', 'a fixed request must reject a legacy reply'],
-  ['edit_zone_after_switch', 'this._legacyAvailable() && this._legacyZoneExpanded &&', 'this._legacyZoneExpanded &&', 'sweep mode refuses latent manual zone handlers'],
-  ['fixed_save_loses_strategy', 'physical_checked: true,\n        ...(fixed ? { strategy: "parked_20_v1" } : {}),', 'physical_checked: true,', 'save the fixed review separately from legacy geometry'],
+  ['unrecognized_preview', ' || preview.strategy)', ')', 'unexpected preview type cannot be saved'],
+  ['edit_zone_after_lock', 'this._editingAllowed() && this._legacyZoneExpanded &&', 'this._legacyZoneExpanded &&', 'locked configuration refuses latent manual zone handlers'],
+  ['short_exit_waypoint', 'exit?.controlled_exit_method !== "app_rc_start" && ', '', 'short exit cannot show a waypoint'],
 ];
 
 for (const [name, find, replacement, expected] of mutations) {

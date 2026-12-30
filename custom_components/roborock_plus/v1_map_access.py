@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Any
 
 
@@ -73,3 +74,12 @@ async def service_map_slot(coordinator: Any) -> AsyncIterator[bool]:
         return
     async with map_slot(coordinator):
         yield not map_reserved(coordinator)
+
+
+def frame_id(raw):
+    """V1 index and sequence in the header do not make a second observation."""
+    if not isinstance(raw, bytes) or len(raw) < 20:
+        from .garage_types import GarageControlError
+
+        raise GarageControlError('position_unverifiable')
+    return sha256(memoryview(raw)[int.from_bytes(raw[2:4], 'little'):]).hexdigest()

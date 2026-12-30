@@ -95,13 +95,6 @@ preview_door_sweep:
       integration: roborock_plus
       domain: vacuum
   fields:
-    strategy: &review_strategy
-      name: Independent fixed-window review
-      description: Set parked_20_v1 for a separate candidate. This does not replace the active calibration or grant permission to move.
-      required: false
-      selector:
-        select:
-          options: [parked_20_v1]
     image_snapshot_id:
       name: Candidate map snapshot
       description: Optional compatibility field. The server validates the current candidate and preview independently.
@@ -145,7 +138,6 @@ confirm_door_sweep:
       integration: roborock_plus
       domain: vacuum
   fields:
-    strategy: *review_strategy
     image_snapshot_id:
       name: Candidate map snapshot
       description: Optional compatibility field. The server validates the current candidate and preview independently.

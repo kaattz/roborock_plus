@@ -26,7 +26,9 @@ import xml.etree.ElementTree as ET
 REPO = Path(__file__).resolve().parents[1]
 COMPONENT = Path('custom_components/roborock_plus')
 PYTHON = REPO / '.analysis/venvha314/Scripts/python.exe'
-TIMEOUT_SECONDS = 60
+# Includes a cold HA import and the full baseline collection. A timeout is
+# always a runner error, never evidence that a mutant was caught.
+TIMEOUT_SECONDS = 300
 GATE = 'tests/test_garage_door_sweep_gate.py'
 GEOMETRY = 'tests/test_door_sweep_geometry.py'
 SERVICES = 'tests/test_door_sweep_services.py'
@@ -53,7 +55,54 @@ class Mutation:
     also: tuple[tuple[str, str], ...] = ()
 
 
+# The public HA replay loads the fixture when the isolated copy has no
+# household automations directory. Mutate exactly that fixture.
+UNLOCK = 'tests/fixtures/garage_automations/vacuum_garage_door_auto_unlock.yaml'
+CYCLE = 'tests/test_garage_auto_unlock.py::test_unlock_is_bound_to_one_closed_cycle'
+COMMAND = 'tests/test_garage_commands.py::test_'
+CABINET = 'tests/test_cabinet_sweep_exit.py::test_'
+SUPPORT_FILES = (UNLOCK,)
+
 MUTATIONS = (
+    Mutation('allow_duplicate_wall_window', 'door_sweep_map_reference.py',
+             'raise ValueError("wall_pattern_ambiguous")', 'pass',
+             ('tests/test_door_sweep_map_reference.py::test_invalid_fixed_wall_window',)),
+    Mutation('cabinet_tangency', 'door_sweep.py', '> self.outside_clearance_mm + EPSILON_MM',
+             '>= self.outside_clearance_mm', (CABINET + 'whole_body_must_pass_outer_edge',)),
+    Mutation('cabinet_unexpanded_distance', 'garage_geometry.py',
+             'sweep.distance_mm(robot.x, robot.y) - sweep.radius_mm', 'sweep.distance_mm(robot.x, robot.y)',
+             (CABINET + 'reviewed_heading_and_expanded_edge_replace_rectangle',)),
+    Mutation('cabinet_buffer_lost', 'door_sweep.py', 'sweep.outside_clearance_mm + buffer_mm',
+             'sweep.outside_clearance_mm', (CABINET + 'reviewed_heading_and_expanded_edge_replace_rectangle',)),
+    Mutation('unlock_from_cover_echo', UNLOCK,
+             '  id: closed\n  entity_id: binary_sensor.vacuum_garage_door_close_state',
+             '  id: closed\n  entity_id: cover.vacuum_garage_door', (CYCLE + '[normal-close]',)),
+    Mutation('unlock_without_settle', UNLOCK, 'seconds: 10', 'seconds: 0', (CYCLE + '[normal-close]',)),
+    Mutation('unlock_after_dropout', UNLOCK, "  from: 'on'\n", '', (CYCLE + '[contact-reconnect]',)),
+    Mutation('unlock_unknown', UNLOCK, "    state: 'off'", "    state: ['off', 'unknown']",
+             (CYCLE + '[contact-still-lost]',), also=(
+                 ('== trigger.to_state.last_changed }}', '== trigger.to_state.last_changed or true }}'),)),
+    Mutation('unlock_changed_cycle', UNLOCK, '== trigger.to_state.last_changed }}',
+             '== trigger.to_state.last_changed or true }}', (CYCLE + '[contact-reconnect]',)),
+    Mutation('unlock_no_alert', UNLOCK, 'script.alert_notify', 'script.no_notification',
+             (CYCLE + '[contact-reconnect]',)),
+    Mutation('spot_bypasses_guard', 'vacuum.py', 'await self.send(RoborockCommand.APP_SPOT)',
+             'await super().send(RoborockCommand.APP_SPOT)',
+             (COMMAND + 'entity_movement_cannot_bypass_missing_garage_owner',)),
+    Mutation('goto_bypasses_guard', 'vacuum.py', 'await self.send(RoborockCommand.APP_GOTO_TARGET, [x, y])',
+             'await super().send(RoborockCommand.APP_GOTO_TARGET, [x, y])',
+             (COMMAND + 'entity_movement_cannot_bypass_missing_garage_owner',)),
+    Mutation('spot_not_guarded', 'garage_commands.py', '    "app_spot",', '',
+             (COMMAND + 'clean_commands_are_guarded',)),
+    Mutation('charge_replaces_resume', 'resume_logic.py', 'APP_RESUME_COMMAND = "app_resume"',
+             'APP_RESUME_COMMAND = "app_charge"',
+             ('tests/test_resume_logic.py::test_resume_transport_command_keeps_the_original_task',)),
+    Mutation('user_stop_leaves_pending_movement', 'garage_runtime.py',
+             "if name in ('app_stop', 'app_pause'):", "if name == 'app_pause':",
+             ('tests/test_garage_charge_command.py::test_stop_revokes_manual_close_even_after_dock_was_seen',)),
+    Mutation('ignore_household_permission', 'garage_runtime.py',
+             "entity_id = self.binding.get('close_permission_entity')",
+             "entity_id = None", ('tests/test_garage_runtime_behaviour.py::test_the_permission_blocks_closing',)),
     Mutation(
         'legacy_confirmation_invents_snapshot_evidence', 'door_sweep_context.py',
         "    snapshot_id = confirmation.get('image_snapshot_id')\n",
@@ -132,10 +181,12 @@ MUTATIONS = (
         (GEOMETRY_ANCHOR + '::test_margin_never_moves_the_door',),
     ),
     Mutation(
-        'current_position_replaces_fixed_parked_anchor', 'garage_runtime.py',
-        '\n            sweep = self._confirmed_return_sweep(confirmation)\n',
-        '\n            from .door_sweep import build_parked_door_sweep\n'
-        "            sweep = build_parked_door_sweep(self.binding, snapshot['position'], confirmation['placement'])\n",
+        'current_position_replaces_fixed_parked_anchor', 'garage_geometry.py',
+        '\n'
+        '        sweep = self._confirmed_return_sweep(confirmation)\n',
+        '\n'
+        '        from .door_sweep import build_parked_door_sweep\n'
+        "        sweep = build_parked_door_sweep(self.binding, snapshot['position'], confirmation['placement'])\n",
         (ANCHOR + '::test_return_collision_uses_reviewed_center_not_charger',),
     ),
     Mutation(
@@ -162,9 +213,9 @@ MUTATIONS = (
         (OBSERVATION + '::test_map_aba_permanently_revokes_owned_or_pending_pause',),
     ),
     Mutation(
-        'deleted_binding_field_uses_runtime_value', 'garage_runtime.py',
-        '            normalized = validate_binding(configured)\n',
-        '            normalized = validate_binding({**self.binding, **configured})\n',
+        'deleted_binding_field_uses_runtime_value', 'garage_geometry.py',
+        '        normalized = validate_binding(configured)\n',
+        '        normalized = validate_binding({**self.binding, **configured})\n',
         (OBSERVATION + '::test_missing_binding_field_cannot_reuse_old_runtime_value',),
     ),
     Mutation(
@@ -174,29 +225,33 @@ MUTATIONS = (
         (OBSERVATION + '::test_options_aba_revokes_before_awaiting_reload',),
     ),
     Mutation(
-        'skip_active_return_status_recheck', 'garage_door.py',
-        '        if self.read_return_status is not None:\n            await self.read_return_status()\n        self.require_passage_clearance()',
-        '        self.require_passage_clearance()',
+        'skip_active_return_status_recheck', 'garage_return_flow.py',
+        '    if self.read_return_status is not None:\n'
+        '        await self.read_return_status()\n'
+        '    self.require_passage_clearance()',
+        '    self.require_passage_clearance()',
         ('tests/test_garage_return_status_checks.py::test_return_checks_pause_around_three_second_map',),
     ),
     Mutation(
-        'remove_position_gate', 'garage_door.py',
-        '            reason = self.passage_clearance()\n',
-        '            reason = None\n',
+        'remove_position_gate', 'garage_return_flow.py',
+        '        reason = self.passage_clearance()\n',
+        '        reason = None\n',
         (GATE + '::test_unsafe_or_unknown_position_never_moves_door',),
     ),
     Mutation(
-        'missing_post_pause_snapshot_allowed', 'garage_runtime.py',
-        "        if snapshot is None:\n            return 'position_unverifiable'\n",
-        '        if snapshot is None:\n            return None\n',
+        'missing_post_pause_snapshot_allowed', 'garage_geometry.py',
+        '    if snapshot is None:\n'
+        "        return 'position_unverifiable'\n",
+        '    if snapshot is None:\n'
+        '        return None\n',
         (GATE + '::test_current_v1_read_timestamp_is_never_a_source_timestamp',),
     ),
     Mutation(
-        'reuse_cached_map_without_new_request', 'garage_runtime.py',
-        '                response = await trait.rpc_channel.send_command(RoborockCommand.GET_MAP_V1)\n'
-        '                position = read_return_position(response)\n',
-        '                response = trait.raw_api_response\n'
-        '                position = read_return_position(response)\n',
+        'reuse_cached_map_without_new_request', 'garage_geometry.py',
+        '            response = await trait.rpc_channel.send_command(RoborockCommand.GET_MAP_V1)\n'
+        '            position = read_return_position(response)\n',
+        '            response = trait.raw_api_response\n'
+        '            position = read_return_position(response)\n',
         (POST_PAUSE + '::test_safe_response_automatically_resumes_even_when_cached_bytes_are_equal',),
     ),
     Mutation(
@@ -212,16 +267,18 @@ MUTATIONS = (
         ('tests/test_door_sweep_display_return.py::test_return_verifies_positions_in_its_own_raw_frame',),
     ),
     Mutation(
-        'background_position_replaces_own_response', 'garage_runtime.py',
-        "            if sweep.hits(*snapshot['position'], uncertainty_mm=snapshot['frame_padding_mm']):\n",
-        "            point = self.coordinator.properties_api.map_content.map_data.vacuum_position\n"
-        "            if sweep.hits(point.x, point.y, uncertainty_mm=snapshot['frame_padding_mm']):\n",
+        'background_position_replaces_own_response', 'garage_geometry.py',
+        "        if sweep.hits(*snapshot['position'], uncertainty_mm=snapshot['frame_padding_mm']):\n",
+        '        point = self.coordinator.properties_api.map_content.map_data.vacuum_position\n'
+        "        if sweep.hits(point.x, point.y, uncertainty_mm=snapshot['frame_padding_mm']):\n",
         (POST_PAUSE + '::test_inflight_background_overwrite_cannot_replace_response_position',),
     ),
     Mutation(
-        'skip_post_pause_map_preparation', 'garage_door.py',
-        '            if self.prepare_passage_clearance is not None:\n                await self.prepare_passage_clearance()\n',
-        '            if self.prepare_passage_clearance is not None:\n                pass\n',
+        'skip_post_pause_map_preparation', 'garage_return_flow.py',
+        '        if self.prepare_passage_clearance is not None:\n'
+        '            await self.prepare_passage_clearance()\n',
+        '        if self.prepare_passage_clearance is not None:\n'
+        '            pass\n',
         (POST_PAUSE + '::test_safe_response_automatically_resumes_even_when_cached_bytes_are_equal',),
     ),
     Mutation(
@@ -231,17 +288,17 @@ MUTATIONS = (
         (POST_PAUSE + '::test_observed_motion_then_pause_cannot_revive_position_permission',),
     ),
     Mutation(
-        'ignore_complete_binding_change', 'garage_runtime.py',
-        "            if self._passage_bindings() != snapshot['bindings']:\n",
-        '            if False:\n',
+        'ignore_complete_binding_change', 'garage_geometry.py',
+        "        if self.passage_bindings() != snapshot['bindings']:\n",
+        '        if False:\n',
         (POST_PAUSE + '::test_complete_binding_change_revokes_permission',),
     ),
     Mutation(
-        'accept_old_status_sample', 'garage_door.py',
-        "            if (self.robot_state() == 'paused'\n"
-        '                    and (self._pause_started is None or self._sample_after(\n'
-        '                        self._pause_before, self._pause_started))):',
-        "            if self.robot_state() == 'paused':",
+        'accept_old_status_sample', 'garage_return_flow.py',
+        "        if (self.robot_state() == 'paused'\n"
+        '                and (self._pause_started is None or self.sample_after(\n'
+        '                    self._pause_before, self._pause_started))):',
+        "        if self.robot_state() == 'paused':",
         (GATE + '::test_stale_paused_response_cannot_authorize_open',),
     ),
     Mutation(
@@ -264,30 +321,32 @@ MUTATIONS = (
         (GEOMETRY + '::test_robot_radius_not_diameter_or_square_diagonal',),
     ),
     Mutation(
-        'held_tick_automatically_retries', 'garage_door.py',
-        '        if self.held_at_door or not self.is_returning():\n            return\n',
-        '        if self.held_at_door:\n'
-        '            await self._finish_return(resume)\n'
-        '            return\n'
-        '        if not self.is_returning():\n            return\n',
+        'held_tick_automatically_retries', 'garage_return_flow.py',
+        '    if self.held_at_door or not self.is_returning():\n'
+        '        return\n',
+        '    if self.held_at_door:\n'
+        '        await self._finish_return(resume)\n'
+        '        return\n'
+        '    if not self.is_returning():\n'
+        '        return\n',
         (GATE + '::test_repeat_ticks_and_coordinate_change_do_not_release_hold',),
     ),
     Mutation(
-        'held_close_bypass', 'garage_door.py',
+        'held_close_bypass', 'garage_close_flow.py',
         "if self.held_at_door or self.manual_return_waiting() or self._closing:",
         "if self.manual_return_waiting() or self._closing:",
         (GATE + '::test_held_robot_cannot_be_closed_out_by_old_reactive_paths[close_door]',),
     ),
     Mutation(
         'manual_return_closes_on_old_dock_sample', 'garage_door.py',
-        '        if self.robot_docked() and self._sample_after(previous, sent_at):\n',
+        '        if self.robot_docked() and self.sample_after(previous, sent_at):\n',
         '        if self.robot_docked():\n',
         ('tests/test_garage_charge_command.py::test_manual_return_takes_over_a_held_return_until_a_new_dock_observation',),
     ),
     Mutation(
-        'skip_reviewed_walls_in_post_pause_response', 'garage_runtime.py',
-        '                    self._require_passage_map_reference(confirmation, response, expected_added_at=map_added_at)\n',
-        '                    pass\n',
+        'skip_reviewed_walls_in_post_pause_response', 'garage_geometry.py',
+        '                self._require_passage_map_reference(confirmation, response, expected_added_at=map_added_at)\n',
+        '                pass\n',
         ('tests/test_door_sweep_reference_flow.py::test_return_uses_walls_from_post_pause_response[automatic-response_walls]',),
     ),
     Mutation(
@@ -303,9 +362,9 @@ MUTATIONS = (
         ('tests/test_return_wall_shadow.py::test_v3_without_extended_reference_checks_dock_even_when_walls_change',),
     ),
     Mutation(
-        'omit_map_alignment_error_at_door', 'garage_runtime.py',
-        "            if sweep.hits(*snapshot['position'], uncertainty_mm=snapshot['frame_padding_mm']):\n",
-        "            if sweep.hits(*snapshot['position']):\n",
+        'omit_map_alignment_error_at_door', 'garage_geometry.py',
+        "        if sweep.hits(*snapshot['position'], uncertainty_mm=snapshot['frame_padding_mm']):\n",
+        "        if sweep.hits(*snapshot['position']):\n",
         ('tests/test_return_wall_shadow.py::test_boundary_uses_reviewed_walls_and_path_on_both_return_entries',),
     ),
     Mutation(
@@ -363,11 +422,12 @@ MUTATIONS = (
         ('tests/test_garage_parked_anchor.py::test_return_collision_uses_reviewed_center_not_charger',),
     ),
     Mutation(
-        'let_cached_walls_block_a_valid_return', 'garage_runtime.py',
-        "        except GarageControlError as err:\n"
-        "            snapshot['cached_map_mismatch_logged'] = True\n"
-        "            _LOGGER.warning('Ignoring cached return map for %s: %s', self.coordinator.duid, err.reason)\n",
-        '        except GarageControlError:\n            raise\n',
+        'let_cached_walls_block_a_valid_return', 'garage_geometry.py',
+        '    except GarageControlError as err:\n'
+        "        snapshot['cached_map_mismatch_logged'] = True\n"
+        "        _LOGGER.warning('Ignoring cached return map for %s: %s', self.coordinator.duid, err.reason)\n",
+        '    except GarageControlError:\n'
+        '        raise\n',
         ('tests/test_door_sweep_reference_flow.py::test_return_uses_walls_from_post_pause_response[automatic-opening_cache]',),
     ),
     Mutation(
@@ -405,7 +465,7 @@ MUTATIONS = (
     ),
     Mutation(
         'late_old_poll_restores_docked_exemption', 'garage_door.py',
-        '                and self._sample_after(None, self._dock_revoked_at)):\n',
+        '                and self.sample_after(None, self._dock_revoked_at)):\n',
         '                and True):\n',
         (OBSERVATION + '::test_only_post_departure_poll_can_restore_docked_exemption',),
     ),
@@ -416,28 +476,31 @@ MUTATIONS = (
         (SERVICES + '::test_confirmation_cannot_accept_wrong_preview_or_image',),
     ),
     Mutation(
-        'failed_pause_still_opens_door', 'garage_door.py',
-        "            if not confirmed:\n                self.hold_at_door('pause_not_observed')\n",
-        "            if not confirmed:\n                await self.move_door('open')\n"
-        "                self.hold_at_door('pause_not_observed')\n",
+        'failed_pause_still_opens_door', 'garage_return_flow.py',
+        '        if not confirmed:\n'
+        "            self.hold_at_door('pause_not_observed')\n",
+        '        if not confirmed:\n'
+        "            await self.move_door('open')\n"
+        "            self.hold_at_door('pause_not_observed')\n",
         (GATE + '::test_explicit_charge_failed_pause_never_moves_the_door',),
     ),
     Mutation(
-        'unknown_geometry_treated_as_clear', 'garage_door.py',
-        '            reason = self.passage_clearance()\n',
-        "            reason = self.passage_clearance()\n"
-        "            if reason == 'geometry_unconfirmed':\n                reason = None\n",
+        'unknown_geometry_treated_as_clear', 'garage_return_flow.py',
+        '        reason = self.passage_clearance()\n',
+        '        reason = self.passage_clearance()\n'
+        "        if reason == 'geometry_unconfirmed':\n"
+        '            reason = None\n',
         (GATE + '::test_unsafe_or_unknown_position_never_moves_door[geometry_unconfirmed]',),
     ),
     Mutation(
-        'departure_ignores_hold_open_mode', 'garage_door.py',
+        'departure_ignores_hold_open_mode', 'garage_close_flow.py',
         "if (self.binding.get('task_door_mode') == 'hold_open' or self.held_at_door",
         "if (self.held_at_door",
         ('tests/test_garage_departure_map.py::test_hold_open_mode_never_closes_after_departure',),
         also=(("or self.binding.get('task_door_mode') == 'hold_open'", "or False"),),
     ),
     Mutation(
-        'departure_ignores_1500mm_distance', 'garage_door.py',
+        'departure_ignores_1500mm_distance', 'garage_close_flow.py',
         "return moving or distance >= DEPARTURE_CLOSE_MIN_DISTANCE_MM",
         "return True",
         ('tests/test_garage_departure_map.py::test_distance_below_1500mm_never_closes_and_resets_timer',),
@@ -457,29 +520,36 @@ MUTATIONS = (
         also=(('self.seen.add(sample.content_id)', 'self.seen.add(sample.request_id)'),),
     ),
     Mutation(
-        'departure_close_ignores_approaching_robot', 'garage_door.py',
+        'departure_close_ignores_approaching_robot', 'garage_close_flow.py',
         "if moving and (self.is_on_the_way_back()",
         "if False and (self.is_on_the_way_back()",
         ('tests/test_garage_departure_map.py::test_robot_approaching_during_close_stops_door_pauses_robot_and_holds',),
     ),
     Mutation(
-        'departure_close_abort_skips_stop_door', 'garage_door.py',
-        "\n                        await self.stop_door()",
-        "\n                        pass",
+        'departure_close_abort_skips_stop_door', 'garage_close_flow.py',
+        '\n'
+        '                    await self.stop_door()',
+        '\n'
+        '                    pass',
         ('tests/test_garage_departure_map.py::test_robot_approaching_during_close_stops_door_pauses_robot_and_holds',
          GATE + '::test_stop_during_departure_close_stops_door_and_holds'),
-        also=(("\n                    await self.stop_door()", "\n                    pass"),),
+        also=(('\n'
+               '                await self.stop_door()', '\n'
+                                                               '                pass'),),
     ),
     Mutation(
-        'departure_close_clears_task_in_progress', 'garage_door.py',
-        "        self.phase = 'closed_outside'\n        return True\n",
-        "        self.task_in_progress = False\n        self.phase = 'closed_outside'\n        return True\n",
+        'departure_close_clears_task_in_progress', 'garage_close_flow.py',
+        "    self.phase = 'closed_outside'\n"
+        '    return True\n',
+        '    self.task_in_progress = False\n'
+        "    self.phase = 'closed_outside'\n"
+        '    return True\n',
         ('tests/test_garage_departure_map.py::test_departure_closes_without_pausing_after_15s_at_1500mm',),
     ),
     Mutation(
-        'departure_distance_ignores_floor_mismatch', 'garage_runtime.py',
-        "self._require_passage_map_reference(confirmation, raw)",
-        "pass",
+        'departure_distance_ignores_floor_mismatch', 'garage_geometry.py',
+        "generation = self._require_passage_map_reference(confirmation, raw)",
+        "generation = None",
         ('tests/test_garage_departure_map.py::test_confirmed_door_sweep_distance_is_used_and_wrong_floor_refuses_close',),
     ),
 )
@@ -588,4 +658,4 @@ def main(mutations=MUTATIONS, *, support_files: tuple[str, ...] = ()) -> int:
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    raise SystemExit(main(support_files=SUPPORT_FILES))

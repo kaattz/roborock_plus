@@ -269,3 +269,16 @@ def _parked_sweep(physical: tuple, anchor: tuple[float, float], heading: float,
     )
     sweep = build_door_sweep(geometry, anchor, y_down=y_down)
     return replace(sweep, _parameters=parameters, parked_position=anchor)
+
+
+def project_exit(sweep: Sweep, buffer_mm: float) -> tuple[tuple[int, int], float]:
+    """Project a waypoint from the parked centre. This grants no motion permission."""
+    p = sweep.parked_position
+    if p is None:
+        raise ValueError("exit_anchor_mismatch")
+    if type(buffer_mm) not in (int, float) or not math.isfinite(buffer_mm) or buffer_mm < 0:
+        raise ValueError("exit_buffer_invalid")
+    travel = -sweep.local_mm(*p)[1] + sweep.outside_clearance_mm + buffer_mm
+    nx, ny = sweep.forward
+    target = round(p[0] + travel * nx), round(p[1] + travel * ny)
+    return target, travel

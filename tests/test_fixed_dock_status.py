@@ -8,7 +8,7 @@ import pytest
 
 from test_cabinet_sweep_exit import cabinet
 from test_garage_post_pause_map import confirm_map, response_frame
-from _garage_pkg.exit_permission import frame_id
+from _garage_pkg.v1_map_access import frame_id
 from _garage_pkg.garage_door import GarageControlError
 from _garage_pkg.v1_map_position import GaragePositionSample
 
@@ -329,3 +329,32 @@ def test_open_door_does_not_bypass_new_task_interlock(monkeypatch):
     poll(rig, in_cleaning=1)
     with pytest.raises(GarageControlError, match='garage_task_active'):
         asyncio.run(rt._dispatch_clean_locked('app_start', lambda: pytest.fail('clean during top-up')))
+
+
+@pytest.mark.parametrize('loss', ['raw', 'dock', 'generation', 'revision', 'version'])
+def test_dock_evidence_cannot_replace_a_reviewed_v3_record(monkeypatch, loss):
+    from copy import deepcopy
+
+    rig = dock(monkeypatch)
+    poll(rig)
+    rt = rig.runtime
+    before = deepcopy(rig.record)
+    rt._reviewed_sweep(use_saved_sweep=True, require_v3=True)
+    assert before == rig.record
+    if loss == 'raw':
+        rig.trait.raw_api_response = response_frame((3, 4))
+    elif loss == 'dock':
+        rt.coordinator.garage_dock_reference = None
+    elif loss == 'generation':
+        info = rt.coordinator.properties_api.maps.current_map_info
+        info.add_time += 1
+        rt._parked_geometry(rt.controller.robot, use_saved_sweep=True, diagnose=True)
+        with pytest.raises(GarageControlError, match='map_reference_generation_changed'):
+            rt.return_map_generation(rig.record, info.add_time - 1)
+        info.add_time -= 2
+    elif loss == 'revision':
+        rig.record['revision'] = 'obsolete'
+    else:
+        rig.record['passage_reference_version'] = 2
+    with pytest.raises(GarageControlError):
+        rt._parked_geometry(rt.controller.robot, use_saved_sweep=True, diagnose=True)

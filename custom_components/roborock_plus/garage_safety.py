@@ -68,7 +68,7 @@ class GarageSafety:
             return
         rt = self.runtime
         previous, self.issue = self.issue, reason
-        if reason or rt._last_issue == previous:
+        if reason or rt.last_issue == previous:
             rt.notify(reason or rt.controller.last_error)
         rt.publish()
 
@@ -94,7 +94,7 @@ class GarageSafety:
 
     def observe(self, *, closing=False):
         rt = self.runtime
-        if not self.enabled or rt._closed:
+        if not self.enabled or rt.closed:
             return
         c = rt.controller
         robot = c.robot
@@ -106,7 +106,7 @@ class GarageSafety:
         previous, self.previous = self.previous, state
         if self.issue == 'garage_status_unavailable':
             self._report(None)
-        opened = (not closing and c.open_confirmed() and not c._cover_moving and not c._cover_closed
+        opened = (not closing and c.open_confirmed() and not c.cover_moving and not c.cover_closed
                   and not c.door_blocked_reason() and c.state.open.source in ('contact', 'position'))
         if (state not in ACTIVE_CLEANING_STATES or opened or rt.managing_motion()
                 or self._outside_floor != robot.map_flag and self._outside_floor is not None):
@@ -121,8 +121,8 @@ class GarageSafety:
                     self._brake.cancel()
                 self._stop('unmanaged_departure')
             return
-        if (c._closing or c._pause_pending
-                or (c._protecting_return is not None and not c._protecting_return.done())):
+        if (c.closing or c.pause_pending
+                or c.return_protection_busy):
             return
         if state in DOCK_SERVICE_STATES or (state in _CHARGING and c.task_running()):
             if not opened:
@@ -131,7 +131,7 @@ class GarageSafety:
             else:
                 self._report(None)
             return
-        if c._return_dispatch is not None:
+        if c.return_dispatch is not None:
             return
         if c.held_at_door:
             if previous == 'paused' and state in _MOVING and not opened:
@@ -211,7 +211,7 @@ class GarageSafety:
         self._attempted = True
         c.cancel_return()
         c.hold_at_door(reason)
-        self._brake = asyncio.create_task(self._pause(c._command_epoch))
+        self._brake = asyncio.create_task(self._pause(c.command_epoch))
         self._report(reason)
 
     async def _pause(self, epoch):
@@ -223,8 +223,8 @@ class GarageSafety:
             self._report('garage_reload_blocked')
             return
         c.refresh()
-        confirmed = await c.brake_robot(rt._pause_return_robot, epoch)
-        if self.enabled and epoch == c._command_epoch:
+        confirmed = await c.brake_robot(rt.pause_return_robot, epoch)
+        if self.enabled and epoch == c.command_epoch:
             if confirmed:
                 self._saw_pause = True
                 self._dock_retry = False

@@ -22,7 +22,7 @@ DEPART = VISIT + "departure_after_unconfirmed_stop_brakes_only_once_more"
 MUTATIONS = (
     Mutation(
         "startup_position_accepts_changed_floor_generation", "garage_guard_position.py",
-        'confirmation, getattr(runtime.coordinator, "_position_saved_at", None)',
+        'confirmation, getattr(runtime.coordinator, "position_saved_at", None)',
         'confirmation, None',
         ("tests/test_garage_guard_position.py::test_no_cabinet_exemption_from_unverified_position[generation]",),
     ),
@@ -64,9 +64,9 @@ MUTATIONS = (
         (BINDING + "busy_sibling_rejects_before_write[protection]",),
     ),
     Mutation(
-        "static_hold_permanently_blocks_disable", BINDING_GUARD,
-        "runtime._closed or runtime._passage_lock.locked()",
-        "runtime._closed or controller.held_at_door or runtime._passage_lock.locked()",
+        "static_hold_permanently_blocks_disable", RUNTIME,
+        "self._closed or self._passage_lock.locked()",
+        "self._closed or controller.held_at_door or self._passage_lock.locked()",
         (BINDING + "static_fault_allows_repair_or_disable_without_contacts[True-held_at_door]",),
     ),
     Mutation(
@@ -82,7 +82,7 @@ MUTATIONS = (
     ),
     Mutation(
         "disabled_draft_interrupts_sibling", BINDING_GUARD,
-        "if not old_enabled and not new_enabled:", "if False:",
+        'if not old.get("enabled") and not new.get("enabled") and not was_locked:', "if False:",
         (BINDING + "disabled_draft_does_not_interrupt_busy_sibling",),
     ),
     Mutation(
@@ -155,9 +155,11 @@ MUTATIONS = (
         (EXTERNAL + "outside_gap[timeout]",),
     ),
     Mutation(
-        "discard_last_status_before_pause_deadline", DOOR,
-        "await read()\n                        if (confirmed := check_sample()) is not None:",
-        "await read()\n                        if False:",
+        "discard_last_status_before_pause_deadline", 'garage_return_flow.py',
+        'await read()\n'
+        '                    if (confirmed := check_sample()) is not None:',
+        'await read()\n'
+        '                    if False:',
         (CONCURRENCY + "final_brake_read_is_checked_before_sleep[confirmed]",),
     ),
     Mutation(
@@ -166,34 +168,37 @@ MUTATIONS = (
         (CONCURRENCY + "external_cover_does_not_cancel_locked_brake[open_cover]",),
     ),
     Mutation(
-        "protective_pause_accepts_precommand_status", DOOR,
-        "if self.robot_state() == 'paused' and self._sample_after(before, sent):\n"
-        "                        return (type(floor)",
-        "if self.robot_state() == 'paused':\n                        return (type(floor)",
+        "protective_pause_accepts_precommand_status", 'garage_return_flow.py',
+        "if self.robot_state() == 'paused' and self.sample_after(before, sent):\n"
+        '                    return (type(floor)',
+        "if self.robot_state() == 'paused':\n"
+        '                    return (type(floor)',
         (BRAKE + "[old]",),
     ),
     Mutation(
-        "protective_pause_accepts_another_floor", DOOR,
+        "protective_pause_accepts_another_floor", 'garage_return_flow.py',
         "return (type(floor) is int and self.robot.map_flag == floor",
         "return (type(floor) is int",
         (BRAKE + "[floor]",),
     ),
     Mutation(
-        "close_alarm_masks_unconfirmed_pause", DOOR,
-        "if not paused:\n            self.hold_at_door('pause_not_confirmed')",
-        "if stopped and not paused:\n            self.hold_at_door('pause_not_confirmed')",
+        "close_alarm_masks_unconfirmed_pause", 'garage_close_flow.py',
+        'if not paused:\n'
+        "        self.hold_at_door('pause_not_confirmed')",
+        'if stopped and not paused:\n'
+        "        self.hold_at_door('pause_not_confirmed')",
         ("tests/test_garage_close_protection.py::test_protective_pause_requires_fresh_response_in_same_window[timeout]",),
     ),
     Mutation(
         "protective_pause_corrupts_passage_state", SAFETY,
-        "confirmed = await c.brake_robot(rt._pause_return_robot, epoch)",
-        "c._pause_epoch = epoch\n        confirmed = await c.brake_robot(rt._pause_return_robot, epoch)",
+        "confirmed = await c.brake_robot(rt.pause_return_robot, epoch)",
+        "c._pause_epoch = epoch\n        confirmed = await c.brake_robot(rt.pause_return_robot, epoch)",
         (EXTERNAL + "external_trip_is_observed_without_ownership[False-docking]",),
     ),
     Mutation(
         "protective_pause_grants_automatic_resume", SAFETY,
-        "confirmed = await c.brake_robot(rt._pause_return_robot, epoch)",
-        "confirmed = await c.brake_robot(rt._pause_return_robot, epoch)\n"
+        "confirmed = await c.brake_robot(rt.pause_return_robot, epoch)",
+        "confirmed = await c.brake_robot(rt.pause_return_robot, epoch)\n"
         "        if confirmed:\n            await rt.async_control_command('app_resume', refresh=False)",
         (EXTERNAL + "external_trip_is_observed_without_ownership[False-docking]",),
     ),

@@ -42,7 +42,7 @@ def test_automatic_resume_requires_continuous_pause_then_fresh_confirmation(trav
         elif fault == "door":
             lose_door()
         elif fault == "binding":
-            runtime._exit.matches = lambda: False
+            runtime.entry.options = {'garage_bindings': {}}
 
     async def open_door(direction):
         nonlocal now
@@ -138,7 +138,7 @@ async def replay(failure, states, *, fault=None):
         if fault == "cancel":
             controller.cancel_return()
         if fault == "binding":
-            runtime._exit.matches = lambda: False
+            runtime.entry.options = {'garage_bindings': {}}
         if fault == "late":
             now += controller.PAUSE_CONFIRM_TIMEOUT_SECONDS + 1
         if fault == "aged":

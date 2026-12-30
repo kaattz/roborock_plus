@@ -463,7 +463,7 @@ def test_aged_or_invalid_storage_cannot_become_rectangle(monkeypatch):
     from _garage_pkg import door_sweep_store
     rig = DepartureRig()
     del rig.runtime._motion_geometry
-    rig.runtime._passage_bindings = lambda: ()
+    rig.runtime.passage_bindings = lambda: ()
     def unreadable(_):
         raise ValueError('invalid_geometry_confirmation_store')
     for read in (unreadable, lambda _: None, lambda _: {}):

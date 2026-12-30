@@ -18,6 +18,8 @@ run inside a Home Assistant container. Point it at a host with SSH access:
 
 Any mismatch means the offsets or the block stride are wrong and the image
 correction must not be trusted.
+
+Set ROBOROCK_HA_HOST and ROBOROCK_HA_PASSWORD in the environment before use.
 """
 
 from __future__ import annotations

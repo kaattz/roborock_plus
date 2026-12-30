@@ -58,7 +58,12 @@ class GarageDiagnosticEntity(RoborockEntity):
     def _phase(self) -> str:
         if self._setup_error:
             return "blocked"
-        return getattr(self._controller, "phase", "recovering")
+        phase = getattr(self._controller, "phase", "blocked")
+        return "blocked" if self._safety_issue and phase != "held_at_door" else phase
+
+    @property
+    def _safety_issue(self):
+        return getattr(getattr(self._runtime, "_safety", None), "issue", None)
 
     async def async_added_to_hass(self) -> None:
         """Dispose the runtime subscription along with the entity."""
@@ -85,7 +90,7 @@ class GarageDiagnosticEntity(RoborockEntity):
         attributes = {
             "operation_id": getattr(controller, "operation_id", None),
             "phase": self._phase,
-            "reason": self._setup_error or getattr(controller, "last_error", None),
+            "reason": self._setup_error or self._safety_issue or getattr(controller, "last_error", None),
             "cover_entity_id": binding.get("cover_entity_id"),
             "task_door_mode": binding.get("task_door_mode", "hold_open"),
         }
@@ -127,7 +132,7 @@ class GarageBinarySensor(GarageDiagnosticEntity, BinarySensorEntity):
         if self._attr_translation_key == "garage_problem":
             # "Problem" means the door evidence cannot be acted on, or a door command is
             # mid-flight. It is not a latch: the next usable sample clears it.
-            return bool(controller.last_error or controller.phase == "blocked")
+            return bool(self._safety_issue or controller.last_error or controller.phase == "blocked")
         if self._attr_translation_key == "garage_passage_allowed":
             return controller.passage_allowed
         state = controller.state

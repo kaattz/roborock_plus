@@ -933,13 +933,16 @@ def test_replaced_cleaning_stage_fails_even_if_manual_return_docks():
     async def exercise():
         started = asyncio.Event()
 
-        async def clean():
+        async def clean(command, params):
+            if command != "app_segment_clean":
+                return
             await rig.send("app_segment_clean")
             rig.state, rig.task_active = "segment_cleaning", True
             await runtime.coordinator.async_refresh()
             started.set()
 
-        stage = asyncio.create_task(runtime.async_start_stage({"command": "app_segment_clean"}, clean))
+        from test_garage_stage_service import stage as clean_stage
+        stage = asyncio.create_task(runtime.async_start_stage(clean_stage(), clean))
         await started.wait()
         await runtime.async_send("app_charge", lambda: rig.send("app_charge"))
         rig.state, rig.docked, rig.task_active = "charging", True, False

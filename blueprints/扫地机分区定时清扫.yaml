@@ -155,7 +155,7 @@ blueprint:
               filter:
               - domain:
                 - binary_sensor
-              device_class:
+                device_class:
                 - door
                 - opening
                 - garage_door
@@ -215,9 +215,9 @@ blueprint:
           name: 信息发送
           description: >-
             开始、跳过、完成、失败都会调一次。脚本需要接受 title / message / level
-            三个参数；level 是 info 或 warning，可以据此决定响不响铃。
+            三个参数。level 是 info、warning 或 critical，可以据此决定响不响铃。
             留空＝不发通知（不推荐：跳过的原因就看不到了）。
-          default: script.alert_notify
+          default: ""
           selector:
             entity:
               domain:
@@ -301,17 +301,23 @@ actions:
   - condition: template
     value_template: '{{ not status_entity or not task_active_entity or not mop_intensity_entity }}'
   then:
-  - action: '{{ notify_script }}'
-    data:
-      level: warning
-      title: 扫地机定时清扫：找不到设备实体
-      message: >-
-        从 {{ vacuum_entity }} 上无法推导出所需实体，清扫未执行。
-        设备状态：{{ status_entity or '未找到唯一状态传感器' }}；
-        任务进行中传感器：{{ task_active_entity or '未找到' }}；
-        拖地强度实体：{{ mop_intensity_entity or '未找到' }}。
-        设备上有这些 select：{{ device_entities_list | select('match', '^select\.') | list }}；
-        这些 binary_sensor：{{ device_entities_list | select('match', '^binary_sensor\.') | list }}。
+  - if:
+    - condition: template
+      value_template: >-
+        {{ notify_script | default('', true) | trim != '' }}
+    then:
+    - action: '{{ notify_script }}'
+      continue_on_error: true
+      data:
+        level: warning
+        title: 扫地机定时清扫：找不到设备实体
+        message: >-
+          从 {{ vacuum_entity }} 上无法推导出所需实体，清扫未执行。
+          设备状态：{{ status_entity or '未找到唯一状态传感器' }}；
+          任务进行中传感器：{{ task_active_entity or '未找到' }}；
+          拖地强度实体：{{ mop_intensity_entity or '未找到' }}。
+          设备上有这些 select：{{ device_entities_list | select('match', '^select\.') | list }}；
+          这些 binary_sensor：{{ device_entities_list | select('match', '^binary_sensor\.') | list }}。
   - stop: 推导失败
 - repeat:
     count: '{{ max_attempts }}'
@@ -414,9 +420,10 @@ actions:
         - if:
           - condition: template
             value_template: >-
-              {{ clean_started and notify_on_start and notify_script != '' }}
+              {{ clean_started and notify_on_start and notify_script | default('', true) | trim != '' }}
           then:
           - action: '{{ notify_script }}'
+            continue_on_error: true
             data:
               level: info
               title: '{{ area_label }}：已开始清扫'
@@ -424,9 +431,11 @@ actions:
         else:
         - if:
           - condition: template
-            value_template: '{{ notify_on_skip and notify_script != '''' }}'
+            value_template: >-
+              {{ notify_on_skip and notify_script | default('', true) | trim != '' }}
           then:
           - action: '{{ notify_script }}'
+            continue_on_error: true
             data:
               level: info
               title: '{{ area_label }}：本轮跳过'
@@ -492,25 +501,37 @@ actions:
       value_template: >-
         {{ is_state(vacuum_entity, 'unavailable') or is_state(vacuum_entity, 'error') }}
     then:
-    - action: '{{ notify_script }}'
-      data:
-        level: critical
-        title: '{{ area_label }}：清扫中断'
-        message: >-
-          清扫过程中扫地机离线或报错，状态：{{ states(vacuum_entity) }}。
-          已运行约 {{ clean_minutes }} 分钟。请检查扫地机。
+    - if:
+      - condition: template
+        value_template: >-
+          {{ notify_script | default('', true) | trim != '' }}
+      then:
+      - action: '{{ notify_script }}'
+        continue_on_error: true
+        data:
+          level: critical
+          title: '{{ area_label }}：清扫中断'
+          message: >-
+            清扫过程中扫地机离线或报错，状态：{{ states(vacuum_entity) }}。
+            已运行约 {{ clean_minutes }} 分钟。请检查扫地机。
     else:
     - if:
       - condition: template
         value_template: '{{ is_state(task_active_entity, ''on'') }}'
       then:
-      - action: '{{ notify_script }}'
-        data:
-          level: warning
-          title: '{{ area_label }}：清扫超时'
-          message: >-
-            清扫已运行 {{ clean_minutes }} 分钟仍未结束，状态：{{ states(vacuum_entity) }}。
-            已停止等待；请确认扫地机是否卡住。
+      - if:
+        - condition: template
+          value_template: >-
+            {{ notify_script | default('', true) | trim != '' }}
+        then:
+        - action: '{{ notify_script }}'
+          continue_on_error: true
+          data:
+            level: warning
+            title: '{{ area_label }}：清扫超时'
+            message: >-
+              清扫已运行 {{ clean_minutes }} 分钟仍未结束，状态：{{ states(vacuum_entity) }}。
+              已停止等待；请确认扫地机是否卡住。
       else:
       - if:
         - condition: template
@@ -523,27 +544,45 @@ actions:
               {{ garage_start | count == garage_fault_entities | count
                  and garage_end == garage_start }}
           then:
-          - action: '{{ notify_script }}'
-            data:
-              level: info
-              title: '{{ area_label }}：已完成'
-              message: '清扫结束，用时约 {{ clean_minutes }} 分钟。扫地机状态：{{ states(vacuum_entity) }}。'
+          - if:
+            - condition: template
+              value_template: >-
+                {{ notify_script | default('', true) | trim != '' }}
+            then:
+            - action: '{{ notify_script }}'
+              continue_on_error: true
+              data:
+                level: info
+                title: '{{ area_label }}：已完成'
+                message: '清扫结束，用时约 {{ clean_minutes }} 分钟。扫地机状态：{{ states(vacuum_entity) }}。'
           else:
+          - if:
+            - condition: template
+              value_template: >-
+                {{ notify_script | default('', true) | trim != '' }}
+            then:
+            - action: '{{ notify_script }}'
+              continue_on_error: true
+              data:
+                level: warning
+                title: '{{ area_label }}：清扫结果待确认'
+                message: >-
+                  扫地机已回站，但本轮柜门控制曾告警或状态不可用。
+                  请核对清扫记录，确认是否有遗漏区域。
+        else:
+        - if:
+          - condition: template
+            value_template: >-
+              {{ notify_script | default('', true) | trim != '' }}
+          then:
           - action: '{{ notify_script }}'
+            continue_on_error: true
             data:
               level: warning
-              title: '{{ area_label }}：清扫结果待确认'
+              title: '{{ area_label }}：清扫异常结束'
               message: >-
-                扫地机已回站，但本轮柜门控制曾告警或状态不可用。
-                请核对清扫记录，确认是否有遗漏区域。
-        else:
-        - action: '{{ notify_script }}'
-          data:
-            level: warning
-            title: '{{ area_label }}：清扫异常结束'
-            message: >-
-              清扫任务停了，但扫地机没有回到基站，状态：{{ states(vacuum_entity) }}。
-              已运行约 {{ clean_minutes }} 分钟。可能被卡住或中途取消，请检查。
+                清扫任务停了，但扫地机没有回到基站，状态：{{ states(vacuum_entity) }}。
+                已运行约 {{ clean_minutes }} 分钟。可能被卡住或中途取消，请检查。
 - if:
   - condition: template
     value_template: '{{ not clean_started }}'
@@ -551,26 +590,32 @@ actions:
   - variables:
       latest_mark: *dock_mark
       unconfirmed: '{{ attempt_mark != [] and attempt_mark != latest_mark }}'
-  - action: '{{ notify_script }}'
-    data:
-      level: warning
-      title: "{{ '扫地机定时清扫未确认启动' if unconfirmed else '扫地机定时清扫未执行' }}"
-      message: >-
-        {%- if unconfirmed -%}
-        {{ area_label }} 发起清扫后设备状态发生变化，未确认开始清扫。本轮不再重试。
-        当前状态：{{ states(status_entity) }}。请检查扫地机和柜门。
-        {%- else -%}
-        {{ retry_window }} 分钟内未能启动清扫。区域：{{ area_label }}。
-        扫地机状态：{{ states(vacuum_entity) }}。
-        {%- set sensors = presence_sensors | default([], true) %}
-        {%- if sensors | count > 0 %}
-        {%- set present = expand(sensors) | selectattr('state', 'eq', 'on')
-            | map(attribute='name') | list %}
-        区域内有人：{{ present | join('、') if present else '否' }}。
-        {%- else %} 未配置人体传感器。{%- endif %}
-        {%- set shut = expand(door_sensors | default([], true))
-            | rejectattr('state', 'eq', door_open_state | default('on'))
-            | map(attribute='name') | list %}
-        {%- if shut | count > 0 %} 门未开：{{ shut | join('、') }}。{%- endif %}
-        请手动处理，或调整重试窗口。
-        {%- endif -%}
+  - if:
+    - condition: template
+      value_template: >-
+        {{ notify_script | default('', true) | trim != '' }}
+    then:
+    - action: '{{ notify_script }}'
+      continue_on_error: true
+      data:
+        level: warning
+        title: "{{ '扫地机定时清扫未确认启动' if unconfirmed else '扫地机定时清扫未执行' }}"
+        message: >-
+          {%- if unconfirmed -%}
+          {{ area_label }} 发起清扫后设备状态发生变化，未确认开始清扫。本轮不再重试。
+          当前状态：{{ states(status_entity) }}。请检查扫地机和柜门。
+          {%- else -%}
+          {{ retry_window }} 分钟内未能启动清扫。区域：{{ area_label }}。
+          扫地机状态：{{ states(vacuum_entity) }}。
+          {%- set sensors = presence_sensors | default([], true) %}
+          {%- if sensors | count > 0 %}
+          {%- set present = expand(sensors) | selectattr('state', 'eq', 'on')
+              | map(attribute='name') | list %}
+          区域内有人：{{ present | join('、') if present else '否' }}。
+          {%- else %} 未配置人体传感器。{%- endif %}
+          {%- set shut = expand(door_sensors | default([], true))
+              | rejectattr('state', 'eq', door_open_state | default('on'))
+              | map(attribute='name') | list %}
+          {%- if shut | count > 0 %} 门未开：{{ shut | join('、') }}。{%- endif %}
+          请手动处理，或调整重试窗口。
+          {%- endif -%}

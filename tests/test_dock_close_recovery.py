@@ -39,14 +39,24 @@ async def interrupt_close(rig, *, fault='lost'):
             result.update(close_contact=contact, open_contact=contact)
         return result
 
+    sleep = ctl.sleep
+    async def advance(delay):
+        # This rig uses robot.now for both clocks. Advance the full confirmation
+        # window without a real five-second timeout for each replay.
+        rig.robot.now += delay
+        await asyncio.sleep(0)
+
+    ctl.sleep = advance
     ctl.move_door, ctl.door_observation, ctl.hold_at_door = close, in_transit, record_hold
     try:
         assert await rt._sequence_step(False)
     finally:
+        ctl.sleep = sleep
         ctl.move_door, ctl.door_observation, ctl.hold_at_door = move, observe, hold
     assert rig.robot.events[0] == 'close_cover'
     assert ctl.held_at_door and ctl.close_interrupted
-    assert ctl.last_error == 'close_stop_unverified'
+    expected = 'pause_not_confirmed' if fault == 'lost' else 'close_stop_unverified'
+    assert ctl.last_error == expected
     if fault == 'lost':
         assert reasons[0] == 'close_aborted_position_lost'
     else:
@@ -208,7 +218,8 @@ def test_old_stage_cannot_claim_dock_recovery(monkeypatch):
         settled(rig)
         rt.controller.move_door = AsyncMock(side_effect=AssertionError('old stage opened the door'))
         with pytest.raises(GarageControlError):
-            await rt.async_start_stage({'command': 'app_start'}, AsyncMock(), previous_receipt={})
+            from test_garage_stage_service import stage
+            await rt.async_start_stage(stage(), AsyncMock(), previous_receipt={})
         assert rt.controller.held_at_door and not rig.robot.events
 
     asyncio.run(run())

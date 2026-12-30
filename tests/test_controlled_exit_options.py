@@ -137,7 +137,7 @@ def exit_fixture():
 
     old = SimpleNamespace(
         exit_clearance=lambda: preview, async_exit_options=change, owns_garage_work=lambda: False,
-        shutdown=lambda: events.append('shutdown'), notify=events.append,
+        publish=lambda: None, shutdown=lambda: events.append('shutdown'), notify=events.append,
     )
     entry.runtime_data.v1[0].garage_runtime = old
     flow.hass.config_entries.async_update_entry = update
@@ -192,7 +192,8 @@ def test_exit_submit_does_not_overwrite_a_concurrent_change_or_interrupt_other_w
     elif failure == 'race':
         entry.options = {**entry.options, 'changed': True}
     elif failure == 'sibling':
-        busy = SimpleNamespace(owns_garage_work=lambda: True)
+        busy = SimpleNamespace(_closed=False, _passage_lock=SimpleNamespace(locked=lambda: True),
+                               controller=SimpleNamespace())
         entry.runtime_data.v1.append(SimpleNamespace(
             duid='b', garage_runtime=busy, device=SimpleNamespace(name='Robot B')))
     else:

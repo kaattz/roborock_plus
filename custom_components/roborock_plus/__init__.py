@@ -39,6 +39,7 @@ from .const import (
     MAP_SCALE,
     PLATFORMS,
 )
+from .garage_binding_guard import binding_changes_control
 from .garage_config import CONF_GARAGE_BINDINGS
 from .coordinator import (
     RoborockB01Q7UpdateCoordinator,
@@ -465,13 +466,22 @@ async def _async_options_updated(hass: HomeAssistant, entry: RoborockConfigEntry
     if previous == current:
         return
     coordinators = getattr(data, 'v1', ())
+    binding_changed = binding_changes_control(
+        (previous or {}).get(CONF_GARAGE_BINDINGS, {}), current.get(CONF_GARAGE_BINDINGS, {})
+    )
     transition = hass.data.get("roborock_plus_exit_reload", {}).pop(entry.entry_id, None)
     if transition is not None:
         duid, old, expected, committed = transition
         if not await committed:
             return
-    if (transition is None and previous is not None
-            and previous.get(CONF_GARAGE_BINDINGS) == current.get(CONF_GARAGE_BINDINGS)
+    elif previous is not None and not binding_changed:
+        # Draft-only edits do not require a reload, even if a sibling is busy.
+        # A simultaneous change to ordinary settings follows normal deferral.
+        if ({k: v for k, v in previous.items() if k != CONF_GARAGE_BINDINGS}
+                == {k: v for k, v in current.items() if k != CONF_GARAGE_BINDINGS}):
+            snapshots[entry.entry_id] = current
+            return
+    if (transition is None and previous is not None and not binding_changed
             and any(runtime.owns_garage_work() for c in coordinators
                     if (runtime := getattr(c, 'garage_runtime', None)) is not None)):
         data.options_reload_pending = True
@@ -480,12 +490,37 @@ async def _async_options_updated(hass: HomeAssistant, entry: RoborockConfigEntry
     # Revoke synchronously before reload yields: changing back cannot revive
     # coordinates or permissions belonging to the old configuration.
     for coordinator in coordinators:
+        external = (binding_changed and transition is None
+                    and getattr(coordinator, 'garage_setup_error', None) != 'garage_reload_blocked')
+        if binding_changed:
+            coordinator.garage_setup_error = 'garage_reload_blocked'
         if (candidates := getattr(coordinator, 'door_sweep_candidates', None)) is not None:
             candidates.begin()
         if (runtime := getattr(coordinator, 'garage_runtime', None)) is not None:
+            if binding_changed:
+                try:
+                    runtime.publish()
+                except Exception:
+                    _LOGGER.exception("Failed to publish garage reload block")
             runtime.shutdown()
+            if external:
+                runtime.notify('garage_reload_blocked')
     if transition is None:
-        await hass.config_entries.async_reload(entry.entry_id)
+        success = False
+        try:
+            success = await hass.config_entries.async_reload(entry.entry_id)
+        finally:
+            if binding_changed and success is not True:
+                for coordinator in coordinators:
+                    if (runtime := getattr(coordinator, 'garage_runtime', None)) is not None:
+                        runtime.notify('garage_reload_blocked')
+                    elif getattr(coordinator, 'duid', None) in current.get(CONF_GARAGE_BINDINGS, {}):
+                        hass.bus.async_fire('roborock_plus_garage_issue', {
+                            'reason': 'garage_reload_blocked', 'phase': 'blocked', 'active': True,
+                            'previous_phase': None,
+                            'cover_entity_id': current[CONF_GARAGE_BINDINGS][coordinator.duid].get('cover_entity_id'),
+                            'vacuum_entity_id': getattr(coordinator, 'garage_vacuum_entity_id', None),
+                        })
         return
 
     # Only this exact options change may hand off the in-memory review. A

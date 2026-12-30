@@ -378,10 +378,12 @@ def test_missing_binding_field_cannot_reuse_old_runtime_value(monkeypatch, field
 
 
 def options_listener(name='_async_options_updated'):
+    from _garage_pkg.garage_binding_guard import binding_changes_control
     path = Path(__file__).resolve().parents[1] / 'custom_components/roborock_plus/__init__.py'
     nodes = [n for n in ast.parse(path.read_text(encoding='utf-8')).body
              if getattr(n, 'name', '') in ('_async_options_updated', '_watch_deferred_options')]
     scope = {'HomeAssistant': object, 'RoborockConfigEntry': object, 'INITIALIZED_KEY': 'garage_initialized_duids',
+             'binding_changes_control': binding_changes_control,
              'CONF_GARAGE_BINDINGS': 'garage_bindings'}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), scope)
     return scope[name]

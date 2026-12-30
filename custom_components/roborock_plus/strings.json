@@ -3,7 +3,8 @@
     "abort": {
       "already_configured_account": "[%key:common::config_flow::abort::already_configured_account%]",
       "reauth_successful": "[%key:common::config_flow::abort::reauth_successful%]",
-      "wrong_account": "Wrong account: Please authenticate with the right account."
+      "wrong_account": "Wrong account: Please authenticate with the right account.",
+      "already_configured": "This device is already configured."
     },
     "error": {
       "invalid_code": "The code you entered was incorrect, please check it and try again.",
@@ -120,22 +121,17 @@
           "phase": {
             "name": "Garage phase",
             "state": {
-              "disabled": "Disabled",
-              "recovering": "Reconciling saved state",
               "idle": "Idle",
               "opening": "Opening door",
-              "awaiting_start": "Waiting for robot movement",
-              "task_open": "Task active, door held open",
-              "outside_closed": "Outside, door closed",
-              "returning": "Returning to dock",
-              "docked_intermission": "Docked during unfinished task",
+              "outside": "Door open, robot may pass",
               "closing": "Closing door",
-              "waiting_close_permission": "Waiting for household closing permission",
-              "blocked": "Blocked by fault",
-              "manual_hold": "Manual control hold",
-              "pausing_return": "Pausing return; waiting for confirmation",
-              "return_opening": "Return paused; opening door",
-              "resuming_return": "Door open; resuming the same return"
+              "closed_outside": "Robot outside, door closed",
+              "pausing_return": "Pausing the return to open the door",
+              "resuming_return": "Door open, resuming the return",
+              "pausing_exit": "Pausing before closing the door",
+              "controlled_exit": "Driving out of the cabinet",
+              "blocked": "Passage blocked",
+              "held_at_door": "Held at door, on-site handling required"
             }
           },
           "reason": {
@@ -203,22 +199,17 @@
           "phase": {
             "name": "Garage phase",
             "state": {
-              "disabled": "Disabled",
-              "recovering": "Reconciling saved state",
               "idle": "Idle",
               "opening": "Opening door",
-              "awaiting_start": "Waiting for robot movement",
-              "task_open": "Task active, door held open",
-              "outside_closed": "Outside, door closed",
-              "returning": "Returning to dock",
-              "docked_intermission": "Docked during unfinished task",
+              "outside": "Door open, robot may pass",
               "closing": "Closing door",
-              "waiting_close_permission": "Waiting for household closing permission",
-              "blocked": "Blocked by fault",
-              "manual_hold": "Manual control hold",
-              "pausing_return": "Pausing return; waiting for confirmation",
-              "return_opening": "Return paused; opening door",
-              "resuming_return": "Door open; resuming the same return"
+              "closed_outside": "Robot outside, door closed",
+              "pausing_return": "Pausing the return to open the door",
+              "resuming_return": "Door open, resuming the return",
+              "pausing_exit": "Pausing before closing the door",
+              "controlled_exit": "Driving out of the cabinet",
+              "blocked": "Passage blocked",
+              "held_at_door": "Held at door, on-site handling required"
             }
           },
           "reason": {
@@ -286,22 +277,17 @@
           "phase": {
             "name": "Garage phase",
             "state": {
-              "disabled": "Disabled",
-              "recovering": "Reconciling saved state",
               "idle": "Idle",
               "opening": "Opening door",
-              "awaiting_start": "Waiting for robot movement",
-              "task_open": "Task active, door held open",
-              "outside_closed": "Outside, door closed",
-              "returning": "Returning to dock",
-              "docked_intermission": "Docked during unfinished task",
+              "outside": "Door open, robot may pass",
               "closing": "Closing door",
-              "waiting_close_permission": "Waiting for household closing permission",
-              "blocked": "Blocked by fault",
-              "manual_hold": "Manual control hold",
-              "pausing_return": "Pausing return; waiting for confirmation",
-              "return_opening": "Return paused; opening door",
-              "resuming_return": "Door open; resuming the same return"
+              "closed_outside": "Robot outside, door closed",
+              "pausing_return": "Pausing the return to open the door",
+              "resuming_return": "Door open, resuming the return",
+              "pausing_exit": "Pausing before closing the door",
+              "controlled_exit": "Driving out of the cabinet",
+              "blocked": "Passage blocked",
+              "held_at_door": "Held at door, on-site handling required"
             }
           },
           "reason": {
@@ -369,23 +355,17 @@
           "phase": {
             "name": "Garage phase",
             "state": {
-              "disabled": "Disabled",
-              "recovering": "Reconciling saved state",
               "idle": "Idle",
               "opening": "Opening door",
-              "awaiting_start": "Waiting for robot movement",
-              "task_open": "Task active, door held open",
-              "outside_closed": "Outside, door closed",
-              "returning": "Returning to dock",
-              "docked_intermission": "Docked during unfinished task",
+              "outside": "Door open, robot may pass",
               "closing": "Closing door",
-              "waiting_close_permission": "Waiting for household closing permission",
-              "blocked": "Blocked by fault",
-              "manual_hold": "Manual control hold",
-              "pausing_return": "Pausing return; waiting for confirmation",
-              "return_opening": "Return paused; opening door",
-              "resuming_return": "Door open; resuming the same return",
-              "held_at_door": "Return held; on-site handling required"
+              "closed_outside": "Robot outside, door closed",
+              "pausing_return": "Pausing the return to open the door",
+              "resuming_return": "Door open, resuming the return",
+              "pausing_exit": "Pausing before closing the door",
+              "controlled_exit": "Driving out of the cabinet",
+              "blocked": "Passage blocked",
+              "held_at_door": "Held at door, on-site handling required"
             }
           },
           "reason": {
@@ -972,23 +952,17 @@
       "garage_phase": {
         "name": "Garage control phase",
         "state": {
-          "disabled": "Disabled",
-          "recovering": "Reconciling saved state",
           "idle": "Idle",
           "opening": "Opening door",
-          "awaiting_start": "Waiting for robot movement",
-          "task_open": "Task active, door held open",
-          "outside_closed": "Outside, door closed",
-          "returning": "Returning to dock",
-          "docked_intermission": "Docked during unfinished task",
+          "outside": "Door open, robot may pass",
           "closing": "Closing door",
-          "waiting_close_permission": "Waiting for household closing permission",
-          "blocked": "Blocked by fault",
-          "manual_hold": "Manual control hold",
-          "pausing_return": "Pausing return; waiting for confirmation",
-          "return_opening": "Return paused; opening door",
-          "resuming_return": "Door open; resuming the same return",
-          "held_at_door": "Return held; on-site handling required"
+          "closed_outside": "Robot outside, door closed",
+          "pausing_return": "Pausing the return to open the door",
+          "resuming_return": "Door open, resuming the return",
+          "pausing_exit": "Pausing before closing the door",
+          "controlled_exit": "Driving out of the cabinet",
+          "blocked": "Passage blocked",
+          "held_at_door": "Held at door, on-site handling required"
         },
         "state_attributes": {
           "session_id": {
@@ -1009,8 +983,8 @@
               "resuming_return": "Door open, resuming the return",
               "pausing_exit": "Pausing before closing the door",
               "controlled_exit": "Driving out of the cabinet",
-              "blocked": "Door feedback unusable",
-              "held_at_door": "Return held; on-site handling required"
+              "blocked": "Passage blocked",
+              "held_at_door": "Held at door, on-site handling required"
             }
           },
           "reason": {
@@ -1311,9 +1285,6 @@
           "do_configure_garage": "Continue to choose a V1 robot in this entry and configure its garage control. Changes on this page and the garage settings are saved together only at the end of the flow. The legacy guard is not migrated automatically."
         },
         "description": "Choose whether to continue to garage control. Other options are grouped into monitoring and map display. Numeric monitoring values are required; missing or invalid values are listed by name.\n\nCurrent status polling: {current_interval} seconds. Map-position polling: {current_map_interval} seconds.",
-        "error": {
-          "garage_guard_missing_config": "Select a garage door cover, or disable garage door guard."
-        },
         "title": "Roborock Plus options",
         "sections": {
           "monitoring": {
@@ -1442,7 +1413,7 @@
       },
       "garage_timing": {
         "title": "Timing and handover",
-        "description": "Usually only measured opening or closing travel needs entering. Auxiliary values are suggested and can be adjusted; existing values are preserved. Starred fields are required. Verify and manually select the two confirmations. Inactive-source values are retained; offline feedback cannot authorize passage. Return opening uses a new map request after pause is confirmed. Its position is assumed to be the final stopped position; this is a design assumption, not a verified firmware guarantee. A failed or invalid read (position_unverifiable), or a position inside the door sweep, keeps the robot paused.",
+        "description": "Usually only measured opening or closing travel needs entering. Auxiliary values are suggested and can be adjusted; existing values are preserved. Starred fields are required. Verify and manually select the two confirmations. Inactive-source values are retained; offline feedback cannot authorize passage. Return opening uses a new map request after pause is confirmed. Its position is assumed to be the final stopped position; this is a design assumption, not a verified firmware guarantee. A failed or invalid read (position_unverifiable), or a position inside the door sweep, keeps the robot paused.\n\n{exit_from_dock}",
         "data": {
           "open_travel_seconds": "Full opening travel time",
           "close_travel_seconds": "Full closing travel time",
@@ -1472,9 +1443,6 @@
           "controlled_exit_timeout_seconds": "How long to wait for the waypoint before giving up. Reaching it is judged by position, not by this timeout.",
           "controlled_exit_direction": "Which way the robot leaves the cabinet. \"Auto\" uses the direction from the charger toward the centre of the danger zone; pick an axis by hand if that answer looks wrong.",
           "controlled_exit_distance_mm": "For a configured door, measure from the outer edge of the sweep along the calibrated heading. The edge already includes the robot radius and safety margin. Unconfigured doors use the original zone edge."
-        },
-        "description_placeholders": {
-          "exit_from_dock": "Distance from the dock"
         }
       },
       "garage_geometry": {
@@ -1585,6 +1553,10 @@
       "exit_change_refused": "No mode or permission changed. Check the diagnostic and review again.",
       "fixed_review_required": "Review and save the independent candidate in Zones first.",
       "exit_bounds_unverified": "Verify docking, travel and stopping error bounds first.",
+      "garage_busy": "Wait for cleaning, door control and protective actions to finish before saving.",
+      "garage_dock_unverified": "Check that all robots in this entry have fresh status, are docked and have no active cleaning or return.",
+      "garage_motion_unverified": "The door may be moving. Check both the existing and new door states.",
+      "garage_write_failed": "The garage settings could not be saved. Review the configuration.",
       "exit_not_idle": "Check that the task ended, the robot docked and the door is at a confirmed endpoint.",
       "exit_external_conflict": "Resolve external door and automatic unlocking conflicts.",
       "exit_supervision_required": "Complete a supervised exit first.",
@@ -1593,7 +1565,10 @@
       "exit_save_failed": "Settings could not be written. Check configuration and other active robots.",
       "exit_reload_required": "Waiting for reload and review.",
       "exit_review_required": "Review the corridor and runtime permissions again.",
-      "exit_legacy_invalid": "The legacy configuration or zone could not be verified."
+      "exit_legacy_invalid": "The legacy configuration or zone could not be verified.",
+      "missing_controlled_exit_target": "Enter the controlled exit timeout and the exit distance if shown.",
+      "invalid_controlled_exit_direction": "Select a valid exit direction.",
+      "options_changed": "The settings changed after this form was opened. Reopen the form to see the latest settings."
     },
     "abort": {
       "no_supported_v1": "No loaded V1 robot is available in this entry. Restore the integration connection first.",
@@ -1794,15 +1769,19 @@
     },
     "start_garage_cleaning_stage": {
       "name": "Start protected cleaning stage",
-      "description": "Start one explicit stage through the garage interlock and return its task receipt. Wait for the same receipt to succeed before starting the next stage; interruption, reset or reload invalidates the old sequence.",
+      "description": "Runs one cleaning stage through the garage interlock. The call waits for confirmed startup, stable docking with no active task and successful closing of the garage door when required. Start the next stage only after this call succeeds.",
       "fields": {
         "stage": {
           "name": "Cleaning stage",
-          "description": "Explicit cleaning command, original parameters and complete fan, water and mop settings. Whole-home stages also require an explicit repeat setting."
+          "description": "Provide the cleaning command, original parameters and all fan, water and mop settings. Whole-home stages also require a repeat count. Unknown or incomplete stages are rejected before movement."
+        },
+        "timeout_minutes": {
+          "name": "Stage timeout",
+          "description": "Maximum wait in minutes. Defaults to the garage binding's configured timeout. If the stage times out, the call fails and the caller must stop the sequence."
         },
         "previous_receipt": {
-          "name": "Previous successful stage receipt",
-          "description": "Omit for the first stage. Pass the unchanged runtime_id, session_id and interruption_revision from the previous successful stage for all later stages."
+          "name": "Previous stage receipt (retired)",
+          "description": "Leave this field empty. It is accepted only for compatibility with existing scripts and has no effect."
         }
       }
     },
@@ -1816,7 +1795,7 @@
     },
     "reset_garage_control": {
       "name": "Recheck garage control",
-      "description": "Reobserve and clear recoverable faults or manual hold without moving the door or robot or erasing an active task. The next explicit request still passes all guards."
+      "description": "Explicitly clear a hold only after stable idle charging, verified calibration or dock clearance, and two valid contacts confirming a stationary fully open or closed door. Does not move the door or robot."
     },
     "confirm_door_sweep": {
       "name": "Confirm door geometry",

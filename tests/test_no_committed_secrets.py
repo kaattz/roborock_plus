@@ -1,88 +1,99 @@
-"""Fail the build if a credential is committed to this repository.
-
-This repository is public, and the HA SSH password was committed to it: three
-scripts under `scripts/` still carry it in the pushed history. Removing it from
-the working tree does not remove it from history, so the practical fix is to
-stop it spreading while the history is dealt with separately.
-
-A scan is used rather than a review habit because the leak was invisible in
-review -- the password looks like any other string literal in a script that is
-mostly connection boilerplate.
-
-The literal is assembled here from fragments on purpose. Writing it whole would
-make this test file itself match, and a test that cannot pass is worse than no
-test.
-"""
-
-from __future__ import annotations
-
+"""Offline SSH configuration checks. Never load a script that talks to a host."""
+import ast
+import os
 from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+from types import ModuleType
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-
-# Split so this file does not contain the value it searches for.
-SSH_PASSWORD = "gsd" + "jsj"
-
-# Known offenders, kept as an explicit list rather than a skip rule so the list
-# can only shrink. These are already in the pushed history; the fix for them is
-# a history rewrite or a credential rotation, not an edit.
-KNOWN_LEAKS = {
-    "scripts/garage_button_cycle/verify_deployed.py",
-    # `scripts/garage_state_machine/` was deleted on 2026-11-08. The entry stays:
-    # the password is still in the pushed history, and this list is the record of
-    # what has to be rotated. Removing the entry would not remove the leak.
-    "scripts/garage_state_machine/fetch_deployed.py",
-    "scripts/validate_map_block_against_library.py",
-}
-
-SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".analysis", ".venv"}
-SKIP_SUFFIXES = {".pyc", ".png", ".jpg", ".jpeg", ".gif", ".zip", ".whl"}
+HELPER = ROOT / "scripts/ha_ssh.py"
+CALLERS = ("garage_button_cycle/verify_deployed.py", "validate_map_block_against_library.py")
+FIELD = re.compile(
+    r"""(?im)\b(?:ROBOROCK_HA_PASSWORD|HA_PASSWORD|SSH_PASSWORD|SSH_PASS|HA_SSH_PASSWORD)"""
+    r"""["']?\s*[:=]\s*(?:\(\s*)?["'][^"'\r\n]+["']"""
+)
+ASSIGNMENT = re.compile(
+    r"""(?im)^(?:export\s+)?(?:ROBOROCK_HA_PASSWORD|HA_SSH_PASSWORD|SSH_PASSWORD)=[^\s$"']"""
+)
 
 
-def _tracked_text_files() -> list[Path]:
-    found = []
-    for path in ROOT.rglob("*"):
-        if not path.is_file():
+def script_leaks(source):
+    """Catch literals, including split strings and environment fallbacks."""
+    def literal(node):
+        return ((isinstance(node, ast.Constant) and isinstance(node.value, str) and bool(node.value))
+                or (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)
+                    and (literal(node.left) or literal(node.right))))
+
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.keyword) and node.arg == "password" and literal(node.value):
+            return True
+        if isinstance(node, ast.Assign) and literal(node.value):
+            if any(isinstance(t, ast.Name) and t.id.lower().endswith(("password", "passwd", "ssh_pass"))
+                   for t in node.targets):
+                return True
+        if isinstance(node, ast.Call) and len(node.args) >= 2:
+            if (isinstance(node.args[0], ast.Constant) and node.args[0].value == "ROBOROCK_HA_PASSWORD"
+                    and literal(node.args[1])):
+                return True
+    return False
+
+
+def test_no_embedded_ssh_credentials():
+    paths = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT
+    )
+    offenders = []
+    for raw in paths.split(b"\0"):
+        path = ROOT / os.fsdecode(raw)
+        if not path.is_file() or path.suffix.lower() in {".png", ".jpg", ".gif", ".zip", ".whl"}:
             continue
-        if any(part in SKIP_DIRS for part in path.parts):
+        try:
+            source = path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
             continue
-        if path.suffix.lower() in SKIP_SUFFIXES:
-            continue
-        if path.resolve() == Path(__file__).resolve():
-            continue
-        found.append(path)
-    return found
+        if (FIELD.search(source) or ASSIGNMENT.search(source)
+                or (path.suffix == ".py" and "scripts" in path.parts and script_leaks(source))):
+            offenders.append(path.relative_to(ROOT).as_posix())
+    assert not offenders, "Remove literal credentials from " + ", ".join(offenders)
 
 
-class TestNoNewCredentialLeaks:
-    def test_no_unexpected_file_contains_the_ssh_password(self) -> None:
-        offenders = []
-        for path in _tracked_text_files():
-            try:
-                text = path.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError):
-                continue
-            if SSH_PASSWORD in text:
-                offenders.append(str(path.relative_to(ROOT)).replace("\\", "/"))
+@pytest.mark.parametrize("relative", CALLERS)
+def test_script_uses_shared_ssh_helper(relative):
+    source = (ROOT / "scripts" / relative).read_text(encoding="utf8")
+    tree = ast.parse(source)
+    assert not script_leaks(source)
+    assert any(isinstance(n, ast.ImportFrom) and n.module == "ha_ssh"
+               and any(alias.name == "connect" for alias in n.names) for n in tree.body)
+    assert any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+               and n.func.id == "connect" and not n.args and not n.keywords for n in ast.walk(tree))
 
-        unexpected = sorted(set(offenders) - KNOWN_LEAKS)
-        assert not unexpected, (
-            "the HA SSH password appears in files that are not on the known-leak "
-            "list: " + ", ".join(unexpected) + ". Read it from the environment "
-            "instead (ROBOROCK_HA_PASSWORD)."
-        )
 
-    def test_the_known_leak_list_has_not_grown(self) -> None:
-        """A stale entry means the file was cleaned; remove it from the list."""
-        assert len(KNOWN_LEAKS) <= 3, (
-            "the known-leak list should only ever shrink"
-        )
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_ssh_configuration_is_required(monkeypatch, value):
+    monkeypatch.setitem(sys.modules, "paramiko", ModuleType("paramiko"))
+    helper = runpy.run_path(str(HELPER))
+    for name, accessor in [("ROBOROCK_HA_HOST", "host"), ("ROBOROCK_HA_PASSWORD", "password")]:
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+        with pytest.raises(SystemExit, match=name):
+            helper[accessor]()
+        monkeypatch.setenv(name, "offline.invalid")
+        assert helper[accessor]() == "offline.invalid"
 
-    @pytest.mark.parametrize("relative", sorted(KNOWN_LEAKS))
-    def test_known_leaks_still_exist_or_are_removed(self, relative: str) -> None:
-        """Documents that these are real, not hypothetical."""
-        path = ROOT / relative
-        if not path.exists():
-            pytest.skip(f"{relative} no longer exists; drop it from KNOWN_LEAKS")
+
+def test_detector_rejects_synthetic_credentials():
+    value = "offline.invalid"
+    sample = repr(value)
+    assert FIELD.search(f"SSH_PASSWORD = {sample}")
+    assert ASSIGNMENT.search(f"export ROBOROCK_HA_PASSWORD={value}")
+    assert script_leaks("client.connect(password=" + sample + ")")
+    assert script_leaks("passwd = " + sample + " + " + sample)
+    assert script_leaks('os.environ.get("ROBOROCK_HA_PASSWORD", ' + sample + ')')
+    assert not script_leaks("client.connect(password=password())")

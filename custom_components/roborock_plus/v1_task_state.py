@@ -26,6 +26,9 @@ _TASK_ACTIVE_STATE_NAMES = {
     "segment_cleaning",
     "emptying_the_bin",
     "washing_the_mop",
+    "washing_the_mop_2",
+    "attaching_the_mop",
+    "detaching_the_mop",
     "going_to_wash_the_mop",
 }
 

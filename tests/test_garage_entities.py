@@ -196,12 +196,15 @@ def test_every_controller_phase_is_a_valid_enum_value(entities, phase):
     assert phase in sensor._attr_options
 
 
-@pytest.mark.parametrize("name", ["zh-Hans", "en"])
-def test_entity_phases_and_quality_descriptions_are_translated(entities, name):
-    data = json.loads((COMPONENT / "translations" / f"{name}.json").read_text(encoding="utf-8"))
-    for key in ("garage_open_confirmed", "garage_closed_confirmed",
-                "garage_passage_allowed", "garage_problem"):
-        assert data["entity"]["binary_sensor"][key]["name"]
-    phase = data["entity"]["sensor"]["garage_phase"]["state_attributes"]["phase"]["state"]
-    for value in entities.GARAGE_PHASES:
-        assert phase.get(value), f'{name}: phase {value} has no label'
+@pytest.mark.parametrize("file", ["strings.json", "translations/zh-Hans.json", "translations/en.json"])
+def test_entity_phases_and_quality_descriptions_are_translated(entities, file):
+    data = json.loads((COMPONENT / file).read_text(encoding="utf-8"))["entity"]
+    sensor = data["sensor"]["garage_phase"]
+    labels = sensor["state"]
+    assert set(labels) == set(entities.GARAGE_PHASES)
+    assert all(value.strip() for value in labels.values())
+    assert sensor["state_attributes"]["phase"]["state"] == labels
+    for key in entities.BINARY_KEYS:
+        binary = data["binary_sensor"][key]
+        assert binary["name"]
+        assert binary["state_attributes"]["phase"]["state"] == labels

@@ -70,6 +70,7 @@ desktop.ini
 # component, and they go stale the moment the code moves.
 AGENTS.md
 lessons.md
+lessons/
 specs/
 
 # Automations that talk to this deployment's own entities.

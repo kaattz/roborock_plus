@@ -58,7 +58,8 @@ def test_double_doors_request_both_leaves_and_preserve_partial_draft():
     assert 'door_leaf_width_mm' not in visible
     result = asyncio.run(handler.async_step_garage_geometry({'door_width_mm': 700}))
     assert result['type'] == 'create_entry'
-    binding = result['data']['garage_bindings']['robot-a']
+    assert result['data'] is None
+    binding = handler.config_entry.options['garage_bindings']['robot-a']
     assert binding['door_width_mm'] == 700
     assert 'door_left_leaf_width_mm' not in binding
 

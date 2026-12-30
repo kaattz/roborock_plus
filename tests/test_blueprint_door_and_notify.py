@@ -72,23 +72,39 @@ def test_the_blueprint_offers_door_sensors_and_their_polarity():
 
 def test_the_door_sensor_picker_offers_doors_not_motion():
     selector = load()["blueprint"]["input"]["doors"]["input"]["door_sensors"]["selector"]
-    # Home Assistant puts `device_class` beside `filter`, not inside it.
-    classes = set(selector["entity"].get("device_class", []))
+    [entry] = selector["entity"]["filter"]
+    classes = set(entry.get("device_class", []))
     assert {"door", "opening", "garage_door"} <= classes, classes
     assert "motion" not in classes, "a motion sensor is not a door"
-    domains = {
-        domain
-        for entry in selector["entity"]["filter"]
-        for domain in entry.get("domain", [])
-    }
-    assert domains == {"binary_sensor"}, domains
+    assert entry["domain"] == ["binary_sensor"]
 
 
 def test_every_outcome_has_a_notification_switch():
     notify = load()["blueprint"]["input"]["notify"]["input"]
     for key in ("notify_script", "notify_on_start", "notify_on_skip"):
         assert key in notify, key
-    assert notify["notify_script"]["default"] == "script.alert_notify"
+    assert notify["notify_script"]["default"] == ""
+    for level in ("info", "warning", "critical"):
+        assert level in notify["notify_script"]["description"]
+
+
+def test_every_notification_is_optional_and_best_effort():
+    def notifications(node):
+        if isinstance(node, list):
+            for item in node:
+                yield from notifications(item)
+        elif isinstance(node, dict):
+            for action in node.get("then", []):
+                if action.get("action") == "{{ notify_script }}":
+                    yield node["if"], action
+            for value in node.values():
+                yield from notifications(value)
+
+    found = list(notifications(load()["actions"]))
+    assert len(found) == 9
+    for conditions, action in found:
+        assert "notify_script | default('', true) | trim != ''" in flat(conditions)
+        assert action.get("continue_on_error") is True
 
 
 def test_the_retry_window_covers_hours_of_waiting():

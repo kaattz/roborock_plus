@@ -2,7 +2,9 @@
 
 [![HACS](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz/)
 
-当前版本 **[v0.15.0](https://github.com/kaattz/roborock_plus/releases/tag/v0.15.0)** · [中文更新记录](CHANGELOG.md)
+当前版本 **[v0.16.0](https://github.com/kaattz/roborock_plus/releases/tag/v0.16.0)** · [中文更新记录](CHANGELOG.md)
+
+**从 v0.15.0 升级**　最低支持 Home Assistant 2026.8.0，无需迁移配置，已有有效 v3 标定可继续使用。启用柜门控制后，中途补电或基站服务期间失去全开确认，集成会请求暂停并告警，不会自动重开门。重启、重载或从 App 启动清扫后，若门未确认全开且无法确认机器人在柜外，也可能触发保护暂停。HACS 不会更新蓝图和本地告警自动化，请按需参照[升级说明](CHANGELOG.md)单独更新。
 
 **从 v0.14.x 升级**　自建服务器上的 V1 扫地机在清扫时可独立更新防撞坐标。已有有效标定可继续使用。使用分区定时清扫的用户请[单独更新蓝图](#配套蓝图)，以接收「清扫结果待确认」提醒。
 
@@ -108,7 +110,18 @@ Zones 根据门板、机身尺寸和实测间隙生成门扇活动范围。已�
 4. **关门途中继续检查。** 净空低于 0.8 米、机器人折返或位置失效会触发停门和暂停保护。全闭须由门磁确认。仅有停止命令回执无法证明门扇已停稳。
 5. **返航与收尾。** 回站需要开门时，先确认机器人暂停，再读取地图并核对通行条件。确认全开后才恢复返航。中途回站拆卸拖布后继续清扫会重新检查关门条件。任务结束回站后，至少稳定充电 30 秒并通过停靠净空检查才自动关门。
 
-门已确认全开且未处于人工保持时，无需重复开门。`resume_task` 只重试同一次受管返航的安全检查，不绕过位置限制；位置跳出危险区、恢复门磁或 reset 都不会自动解除 `held_at_door`。
+门已确认全开且未处于人工保持时，无需重复开门。`resume_task` 只重试同一次受管返航的安全检查，不绕过位置限制；恢复门磁或移动机器人不会自动解除 `held_at_door`。人工送回基座后，从故障与本次连续无任务充电两者中较晚的时间算起，等满 `dock_settle_seconds`，再显式调用 `reset_garage_control`。支持短出库的普通 v3 固定柜门只核验保存的标定，其他配置仍须核验停靠净空。后续出柜和关门继续执行原有检查。
+
+### 重启、外部任务和基站服务
+
+只有启用了柜门绑定的 V1 设备才有这项保护。未绑定设备仍可运行例程。绑定初始化失败时，清扫、例程和回座等移动入口会被拦截，请先处理配置告警。
+
+- 从 App 或机身启动的任务不会自动取得开门或恢复权限。门未确认全开时，可信坐标显示机器人在柜外清扫，集成只告警。无法证明在柜外时，集成会请求暂停。
+- 仅重启或重载后首次发现正在清扫且位置不明时，先告警并给一次 2.5 秒读图窗口。自建服务器复用快速坐标通道，按 v3 标定核对同帧相对位置。官方云仍受原采样限制。窗口到期仍无法核实就请求暂停。已确认柜外后，同层连续清扫短暂缺图时保持告警，最多等 6 秒。重复缺图不会延长等待。已确认进入危险区、刚离座或正在返航时不等待读图。
+- 回洗、集尘、拆装拖布或任务中补电时，门失去全开确认会触发保护暂停。若未确认停稳，首次再次运动且门未全开时会再尝试一次。不会自动重开或恢复。
+- 更改启用的绑定前，请确认涉及新旧启用绑定的设备均已静止停靠、无任务和在途控制，柜门未运动。旧门离线时可禁用绑定或换成正常静止的新门。仅保存禁用草稿或同条目下未绑定的设备无需停靠。禁用后该设备失去集成门控保护。
+
+**“请求暂停”不代表已经停稳。** HA 离线、设备失联或固件拒绝暂停时，机器人仍可能移动。请远离门口并核实现场。手机推送依赖配套的柜门告警自动化，集成自身提供问题实体和事件。
 
 ### 配置门扇碰撞区
 
@@ -172,10 +185,13 @@ Zones 根据门板、机身尺寸和实测间隙生成门扇活动范围。已�
 
 ### 相关实体
 
+启用柜门绑定后，设备页会增加四个二值传感器和一个阶段传感器。下表的实体 ID 仅为示例，实际名称以 HA 设备页为准。
+
 | 实体 | 用途 |
 | --- | --- |
 | `binary_sensor.<robot>_garage_fully_open_confirmed` | 门确认全开 |
 | `binary_sensor.<robot>_garage_fully_closed_confirmed` | 门确认全闭 |
+| `binary_sensor.<robot>_garage_passage_allowed` | 门的通行状态，仅供诊断，不授予运动权限 |
 | `binary_sensor.<robot>_garage_control_problem` | 有故障 |
 | `sensor.<robot>_garage_control_phase` | 当前阶段 |
 | `binary_sensor.<robot>_in_danger_zone` | 在危险区内 |
@@ -234,7 +250,11 @@ rm -rf tmp
 
 门控更依赖采样密度。判断「是否已出区」「是否已停止」都看状态采样；云端每 30 秒左右有一段约 1.2 秒的丢包，正好落在关键判断上时集成会保守处理（不关门、继续等），代价是延后，不是误动作。
 
-本地状态轮询间隔可配，1–60 秒，默认 1 秒。
+V1 本地状态轮询间隔可设为 1–60 秒，默认 5 秒。地图取图间隔单独设置。
+
+使用快速坐标通道时，普通清扫的首张地图立即开始绘制。同一楼层后续绘图至少间隔 5 秒，等待期间只保留最新一帧。坐标更新独立于绘图，因此地图上的图标可能比位置传感器稍晚更新。
+
+下载集成诊断可查看各设备最近 60 次地图请求的结果计数和分段耗时。`rpc_ms`、`coordinates_ms`、`render_ms` 分别表示取图、坐标解析和绘图耗时。各段只统计实际测得的值，未绘制的帧不会按 0 毫秒计算。诊断还包括柜门反馈、暂停时间、标定版本和卡困状态。
 
 使用自建服务器且由集成管理柜门时，V1 扫地机的防撞判断无需等待地图绘制。关门前连续检查净空以及柜门关闭期间，面板可能暂时显示上一张地图，位置检查仍在继续。若地图取图间隔设为 1 秒，位置从请求发起时起有效 2 秒。重复地图不会延长有效期，关门途中位置失效仍会触发保护。
 
@@ -251,7 +271,7 @@ rm -rf tmp
 | 参数 | 说明 |
 | --- | --- |
 | 地图可绘制元素 | 路径、充电座、禁区、障碍物、虚拟墙等图层开关 |
-| 本地状态轮询间隔 | 1–60 秒，默认 1 |
+| 本地状态轮询间隔 | 1–60 秒，默认 5 秒 |
 
 ### 门绑定
 
@@ -310,24 +330,38 @@ rm -rf tmp
 
 ## 实体
 
-以 `vacuum.g20s_ultra` 为例，前缀 `g20s_ultra`。
+在「设置 → 设备与服务 → Roborock Plus」中打开设备页查看实体。下表按平台和功能列出，括号内的键方便核对源码。实体 ID 会受语言、设备名和用户重命名影响，编写自动化时请从 HA 复制实际 ID。
 
-### 主要实体
+### V1 扫地机和基站
 
-| 实体 | 说明 |
+设备型号、启动时能读取的数据和可用功能决定实体清单。除下表标明默认禁用的项目外，集成默认启用已创建的实体。已有实体沿用 HA 中的启用设置。
+
+| 平台 | 实体与条件 |
 | --- | --- |
-| `vacuum.<robot>` | 扫地机主体 |
-| `binary_sensor.<robot>_task_active` | 任务是否还在进行（暂停也算） |
-| `binary_sensor.<robot>_in_cleaning` | 是否在清扫 |
-| `binary_sensor.<robot>_stuck` | 是否卡住 |
-| `binary_sensor.<robot>_in_danger_zone` | 在危险区内 |
-| `binary_sensor.<robot>_outside_danger_zone` | 在危险区外 |
-| `binary_sensor.<robot>_garage_fully_open_confirmed` | 门确认全开 |
-| `binary_sensor.<robot>_garage_fully_closed_confirmed` | 门确认全闭 |
-| `binary_sensor.<robot>_garage_control_problem` | 门控故障 |
-| `sensor.<robot>_garage_control_phase` | 门控阶段 |
-| `image.<robot>_map` | 地图 |
-| `select.*` / `switch.*` / `number.*` / `button.*` | 设置与动作 |
+| `vacuum` | 扫地机主体，例如 `vacuum.g20s_ultra` |
+| `sensor` 扫地机 | 状态（`status`）、电量、当前房间（`current_room`）、清扫进度、本次面积和时长、累计次数/面积/时长、上次清扫开始和结束时间、扫地机故障（`vacuum_error`） |
+| `sensor` 基站与维护 | 基站故障（`dock_error`）、拖布烘干剩余时间，以及主刷、边刷、滤网、维护刷、滤水器和传感器的剩余维护时间 |
+| `binary_sensor` 任务 | 任务进行中（`task_active`，含任务暂停期间）、清扫标志（`in_cleaning`）、充电、卡住（`stuck`） |
+| `binary_sensor` 水箱与拖布 | 拖布烘干、拖布安装、水箱安装、缺水、污水箱满、清水箱空、清洁液耗尽 |
+| `binary_sensor` 危险区 | 已配置矩形危险区（`has_danger_zone`）、在区内（`in_danger_zone`）、在区外（`outside_danger_zone`） |
+| `binary_sensor` / `sensor` 柜门 | 仅启用绑定后提供全开确认、全闭确认、通行状态、门控故障及门控阶段，见[相关实体](#相关实体)。初始化失败时保留故障提示 |
+| `image` | 每张已发现的地图一个图片实体，按地图名显示 |
+| `select` | 拖地强度（`mop_intensity`）、拖地模式（`mop_mode`）、集尘模式、当前地图（`selected_map`） |
+| `number` | 音量（`volume`） |
+| `switch` | 童锁、状态指示灯、勿扰模式。错峰充电开关默认禁用 |
+| `time` | 勿扰开始和结束时间。错峰充电开始和结束时间默认禁用 |
+| `button` | 每条例程一个按钮。主刷、边刷、空气滤网、传感器的四个耗材复位按钮默认禁用 |
+
+未设置矩形危险区时，区内和区外传感器均为 `off`。已设置但缺少可信位置时，两者都可能显示 `unknown`。不要据此推断关门安全。
+
+### 其他协议
+
+| 设备 | 可用实体 |
+| --- | --- |
+| B01 Q7 扫地机 | `vacuum` 主体，`select` 水量和清扫模式，`sensor` 状态、电量及主刷、边刷、滤网、传感器、拖布剩余时间 |
+| B01 Q10 扫地机 | `vacuum` 主体，`select` 清扫模式，`button` 集尘，`sensor` 状态、电量、进度、本次和累计面积与时长、累计次数，以及主刷、边刷、滤网、传感器已用时间 |
+| A01 Dyad 洗地机 | `sensor` 状态、电量、滤网和滚刷剩余寿命、故障、累计运行时间 |
+| A01 Zeo 洗衣机 | `sensor` 状态、倒计时、洗涤剩余时间、故障、清洗后次数，`binary_sensor` 洗涤剂和柔顺剂不足，`select` 程序、模式、温度、烘干、脱水、漂洗和两种添加剂类型，`switch` 声音，`button` 开始、暂停和关机 |
 
 ### 阶段取值
 
@@ -336,6 +370,7 @@ rm -rf tmp
 | `idle` | 空闲，门不归集成管 |
 | `opening` | 正在开门 |
 | `outside` | 机器人在门外 |
+| `pausing_exit` | 出库暂停阶段（预留枚举值） |
 | `controlled_exit` | 受控出库中 |
 | `closing` | 正在关门 |
 | `closed_outside` | 机器人在外，门已关 |
@@ -356,14 +391,16 @@ rm -rf tmp
 | `roborock_plus.get_dock_position` | 充电座坐标 |
 | `roborock_plus.set_vacuum_goto_position` | 指定 goto 目标 |
 | `roborock_plus.get_safe_zone` | 读取危险区 |
+| `roborock_plus.get_safe_zone_editor_context` | 读取 Zones 编辑器所需的地图、标定、当前位置和已保存的危险区 |
 | `roborock_plus.get_safe_zone_suggestion` | 推算建议危险区 |
 | `roborock_plus.set_safe_zone` | 写入危险区 |
 | `roborock_plus.clear_safe_zone` | 清除危险区 |
+| `roborock_plus.preview_door_sweep` | 根据停靠位置和已核对的方向预览防撞范围，不保存确认、不移动设备 |
 | `roborock_plus.confirm_door_sweep` | 校验并保存几何确认，不移动门或机器人 |
 | `roborock_plus.request_garage_open` | 请求开门 |
 | `roborock_plus.request_garage_close` | 请求关门 |
-| `roborock_plus.reset_garage_control` | 重查门控状态；不解除回程安全保持、不发动作 |
-| `roborock_plus.start_garage_cleaning_stage` | 多阶段清扫的段启动 |
+| `roborock_plus.reset_garage_control` | 仅在无任务且稳定充电、双门磁确认门静止全开或全闭、通过标定或净空核验后解除保持，不发动作 |
+| `roborock_plus.start_garage_cleaning_stage` | 按序应用本段设置，等待真实开扫、稳定回座及必要的关门完成后返回结果 |
 
 在 Roborock Plus Zones 里编辑红框时，请选择当前机器人的地图并加载底图。切换地图或另一页面已经保存过红框时，请重新加载并框选。直接调用 `set_safe_zone` 或 `clear_safe_zone` 的脚本，需在服务数据里增加 `coordinate_space: vacuum`，表示按机器人原始地图坐标管理该区域。已有红框会原样保留。若曾在其他底图上框选，请切回正确地图核对。
 
@@ -391,16 +428,14 @@ https://raw.githubusercontent.com/kaattz/roborock_plus/main/blueprints/%E6%89%AB
 https://raw.githubusercontent.com/kaattz/roborock_plus/main/blueprints/%E5%A4%9A%E9%98%B6%E6%AE%B5%E6%B8%85%E6%89%AB.yaml
 ```
 
-导入后 HA 会把它存在 `blueprints/automation/` 下的一个子目录里，子目录名取自导入地址的
-GitHub 账号（`kaattz`）。这个名字不影响使用，蓝图按文件名区分。界面上能直接看到。
+导入时使用上面的原始 YAML 地址。两份蓝图类型不同，HA 会分别存放。若 HA 无法访问外网，请手动将文件放入对应目录的子目录，再重载蓝图。
 
-地址用的是 `raw.githubusercontent.com`，不是 GitHub 的文件页面。文件页面的 HTML 不是蓝图，导入会失败。
+| 蓝图文件 | HA 存放目录 | 使用入口 |
+| --- | --- | --- |
+| [扫地机分区定时清扫.yaml](blueprints/扫地机分区定时清扫.yaml) | `blueprints/automation/` | 创建自动化 |
+| [多阶段清扫.yaml](blueprints/多阶段清扫.yaml) | `blueprints/script/` | 创建脚本 |
 
-若 HA 无法访问外网，改成手动放置：把这两个文件放进 `blueprints/automation/` 下的任意子目录，
-再重载蓝图。放好后的相对路径要写进自动化的 `use_blueprint.path`。
-
-- [`blueprints/扫地机分区定时清扫.yaml`](blueprints/扫地机分区定时清扫.yaml)
-- [`blueprints/多阶段清扫.yaml`](blueprints/多阶段清扫.yaml)
+手写 YAML 时，`use_blueprint.path` 从对应目录下的子目录名开始。例如将多阶段清扫放在 `blueprints/script/kaattz/`，脚本里填写 `kaattz/多阶段清扫.yaml`。
 
 ### 扫地机分区定时清扫
 
@@ -423,7 +458,7 @@ GitHub 账号（`kaattz`）。这个名字不影响使用，蓝图按文件名�
 | 门开状态 | `door_open_state` | `on` | 门磁开门时报什么；反极性填 `off` |
 | 重试窗口 | `retry_window_minutes` | 30 | 人体和门磁共用；0＝只试一次 |
 | 重试间隔 | `retry_interval_minutes` | 5 | 窗口 ÷ 间隔 = 尝试次数 |
-| 信息发送 | `notify_script` | `script.alert_notify` | 脚本需接收 `title` / `message` / `level` |
+| 信息发送 | `notify_script` | `""` | 留空跳过通知。配置的脚本需接收 `title` / `message` / `level` |
 | 开始时通知 | `notify_on_start` | `true` | |
 | 跳过时通知 | `notify_on_skip` | `true` | 建议开着，否则点了没反应看不出原因 |
 
@@ -435,6 +470,7 @@ GitHub 账号（`kaattz`）。这个名字不影响使用，蓝图按文件名�
 | 开始 | info | 已开始清扫 |
 | 跳过 | info | 本轮跳过（附原因） |
 | 完成 | info | 已完成（附用时） |
+| 待确认 | warning | 清扫结果待确认 |
 | 中断 | critical | 清扫中断（离线或报错） |
 | 超时 | warning | 清扫超时（8 小时） |
 | 异常结束 | warning | 清扫异常结束（任务结束 120 秒后仍没回基站） |
@@ -506,6 +542,8 @@ alert_notify:
 
 把一个清扫拆成多段（例如先扫后拖），每段经过同一套门互锁，确认本段成功后才启动下一段。人工中断、失败或超时都会停止后续。
 
+每段必须提供风机、水量和拖地路线设置，全屋清扫还需明确重复次数。服务按列表顺序发送设置，启动前再核验柜门全开。服务会等到机器人确实开始清扫、无任务稳定回座并完成必要的关门。门已全闭或未启用自动关门时无需再关一次。若家庭权限拒绝了本应执行的关门，本段失败。等待超时不会撤销仍在运行的安全监控。
+
 | 参数 | 说明 |
 | --- | --- |
 | 扫地机 | |
@@ -570,7 +608,7 @@ binary_sensor.<robot>_garage_control_problem   # 有无故障，reason 属性说
 
 ## 已知限制
 
-- 只支持 V1 协议。Q7、Q10、A01 等新协议型号不在范围
+- 柜门控制、Zones 地图标定和多阶段车库清扫仅支持 V1 扫地机。Q7、Q10 和 A01 设备提供的功能见[其他协议](#其他协议)。
 - 一扇门只能绑一台机器人；多台共用一扇门不支持，但可以分别绑不同的门
 - 基站相对位置判断只用于指定的清扫关门流程，无法修复地图旋转或机身自身的定位错误。
 - 首次使用遥控离座时请在现场核对通道和转向空间。设备报告空闲无法直接证明车轮已经停稳。

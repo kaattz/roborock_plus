@@ -3,6 +3,8 @@
 The same reasoning as the garage state machine: what matters is the config Home
 Assistant is actually holding, not the file this repo builds. A transform or a
 schema normalisation could differ between them.
+
+Set ROBOROCK_HA_HOST and ROBOROCK_HA_PASSWORD in the environment before use.
 """
 
 from __future__ import annotations

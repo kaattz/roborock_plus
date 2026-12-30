@@ -263,10 +263,13 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
             return response
 
         try:
-            if is_garage_configured(self.coordinator):
-                runtime = getattr(self.coordinator, 'garage_runtime', None)
-                if runtime is None:
-                    raise GarageControlError(getattr(self.coordinator, 'garage_setup_error', None) or 'session_recovery_required')
+            runtime = getattr(self.coordinator, 'garage_runtime', None)
+            error = getattr(self.coordinator, 'garage_setup_error', None)
+            if error or is_garage_configured(self.coordinator) or runtime is not None:
+                if error or runtime is None or getattr(runtime, '_closed', False):
+                    if command_name(command) in ('app_stop', 'app_pause'):
+                        return await dispatch()
+                    raise GarageControlError(error or 'session_recovery_required')
                 self.coordinator.garage_vacuum_entity_id = getattr(self, 'entity_id', None)
                 return await runtime.async_send(command, dispatch)
         except GarageControlError as err:
@@ -290,7 +293,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         """
         runtime = getattr(self.coordinator, 'garage_runtime', None)
         try:
-            if runtime is None:
+            if runtime is None or getattr(self.coordinator, 'garage_setup_error', None) or getattr(runtime, '_closed', False):
                 raise GarageControlError(getattr(self.coordinator, 'garage_setup_error', None) or 'garage_not_configured')
             effective = dict(stage)
             if timeout_minutes is not None:
@@ -317,7 +320,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         """Request closure through the same robot and household safety gates."""
         runtime = getattr(self.coordinator, 'garage_runtime', None)
         try:
-            if runtime is None:
+            if runtime is None or getattr(self.coordinator, 'garage_setup_error', None) or getattr(runtime, '_closed', False):
                 raise GarageControlError(getattr(self.coordinator, 'garage_setup_error', None) or 'garage_not_configured')
             await runtime.async_request_close()
         except GarageControlError as err:
@@ -330,7 +333,7 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         """Request passage through the same robot and door evidence gates."""
         runtime = getattr(self.coordinator, 'garage_runtime', None)
         try:
-            if runtime is None:
+            if runtime is None or getattr(self.coordinator, 'garage_setup_error', None) or getattr(runtime, '_closed', False):
                 raise GarageControlError(getattr(self.coordinator, 'garage_setup_error', None) or 'garage_not_configured')
             await runtime.async_request_open()
         except GarageControlError as err:
@@ -343,9 +346,9 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
         """Reconcile controller facts without issuing a hardware action."""
         runtime = getattr(self.coordinator, 'garage_runtime', None)
         try:
-            if runtime is None:
+            if runtime is None or getattr(self.coordinator, 'garage_setup_error', None) or getattr(runtime, '_closed', False):
                 raise GarageControlError(getattr(self.coordinator, 'garage_setup_error', None) or 'garage_not_configured')
-            runtime.reset()
+            runtime.reset(recover=True)
         except GarageControlError as err:
             raise ServiceValidationError(
                 translation_domain=DOMAIN, translation_key='garage_control_error',
@@ -1105,11 +1108,36 @@ class RoborockVacuum(RoborockCoordinatedEntityV1, StateVacuumEntity):
             raise ServiceValidationError(str(err)) from err
 
 
-class RoborockQ7Vacuum(RoborockCoordinatedEntityB01Q7, StateVacuumEntity):
+class _UnsupportedGarageActions:
+    """Reject V1-only actions registered for all vacuum entities."""
+
+    entity_id: str
+
+    async def async_resume_task(self) -> None:
+        """Reject task resume."""
+        raise ServiceNotSupported(DOMAIN, "resume_task", self.entity_id)
+
+    async def async_request_garage_close(self) -> None:
+        """Reject garage closure."""
+        raise ServiceNotSupported(DOMAIN, "request_garage_close", self.entity_id)
+
+    async def async_request_garage_open(self) -> None:
+        """Reject garage opening."""
+        raise ServiceNotSupported(DOMAIN, "request_garage_open", self.entity_id)
+
+    async def async_reset_garage_control(self) -> None:
+        """Reject garage reset."""
+        raise ServiceNotSupported(DOMAIN, "reset_garage_control", self.entity_id)
+
+
+class RoborockQ7Vacuum(
+    _UnsupportedGarageActions, RoborockCoordinatedEntityB01Q7, StateVacuumEntity
+):
     """General Representation of a Roborock vacuum."""
 
     async def async_start_garage_cleaning_stage(
         self, stage: dict[str, Any], previous_receipt: dict[str, Any] | None = None,
+        timeout_minutes: float | None = None,
     ) -> ServiceResponse:
         """Reject this V1-only service before any device command."""
         raise ServiceValidationError(
@@ -1333,11 +1361,14 @@ class RoborockQ7Vacuum(RoborockCoordinatedEntityB01Q7, StateVacuumEntity):
         raise ServiceNotSupported(DOMAIN, "set_vacuum_goto_position", self.entity_id)
 
 
-class RoborockQ10Vacuum(RoborockCoordinatedEntityB01Q10, StateVacuumEntity):
+class RoborockQ10Vacuum(
+    _UnsupportedGarageActions, RoborockCoordinatedEntityB01Q10, StateVacuumEntity
+):
     """Representation of a Roborock Q10 vacuum."""
 
     async def async_start_garage_cleaning_stage(
         self, stage: dict[str, Any], previous_receipt: dict[str, Any] | None = None,
+        timeout_minutes: float | None = None,
     ) -> ServiceResponse:
         """Reject this V1-only service before any device command."""
         raise ServiceValidationError(

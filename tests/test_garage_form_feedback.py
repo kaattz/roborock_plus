@@ -76,7 +76,8 @@ def test_low_timeout_is_visible_after_dock_is_filled_and_correction_saves(harnes
         assert _defaults(page)[key] == value
     result = asyncio.run(handler.async_step_garage_timing({"operation_timeout_seconds": 46}))
     assert result["type"] == "create_entry"
-    saved = result["data"]["garage_bindings"]["robot-a"]
+    assert result["data"] is None
+    saved = handler.config_entry.options["garage_bindings"]["robot-a"]
     assert saved["task_door_mode"] == "after_exit"
     assert saved["open_source"] == "timed"
     assert saved["close_source"] == "contact"

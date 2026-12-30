@@ -524,7 +524,7 @@ def run_tests(workspace: Path, tests: tuple[str, ...]) -> tuple[str, str]:
     return 'ERROR', f'unexpected test exception or runner exit {result.returncode}\n{output}'
 
 
-def main(mutations=MUTATIONS) -> int:
+def main(mutations=MUTATIONS, *, support_files: tuple[str, ...] = ()) -> int:
     if not PYTHON.is_file():
         print(f'ERROR: cached HA interpreter missing: {PYTHON}', flush=True)
         return 1
@@ -536,8 +536,17 @@ def main(mutations=MUTATIONS) -> int:
         # Prepare once and reuse this copy for the baseline and every mutation.
         shutil.copytree(REPO / COMPONENT, workspace / COMPONENT, ignore=ignored)
         shutil.copytree(REPO / 'tests', workspace / 'tests', ignore=ignored)
-        originals = {m.module: (workspace / COMPONENT / m.module).read_text(encoding='utf-8')
-                     for m in mutations}
+        # Some garage tests also load a blueprint or helper by its repository path.
+        # Keep that path inside the scratch copy, including for non-Python mutants.
+        for relative in support_files:
+            target = (workspace / relative).resolve()
+            if not target.is_relative_to(workspace.resolve()):
+                raise ValueError(f'Invalid mutation support path: {relative}')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO / relative, target)
+        files = {m.module: (workspace if m.module in support_files else workspace / COMPONENT) / m.module
+                 for m in mutations}
+        originals = {name: path.read_text(encoding='utf-8') for name, path in files.items()}
         targets = tuple(dict.fromkeys(test for m in mutations for test in m.tests))
         # Remove individual parameter selectors when the whole parametrized
         # function is already selected, so the baseline has no duplicate cases.
@@ -549,7 +558,7 @@ def main(mutations=MUTATIONS) -> int:
         print(f'BASELINE PASS: {detail}', flush=True)
         for mutation in mutations:
             source = originals[mutation.module]
-            path = workspace / COMPONENT / mutation.module
+            path = files[mutation.module]
             replacements = ((mutation.before, mutation.after), *mutation.also)
             if any(source.count(before) != 1 for before, _ in replacements):
                 failed.append(mutation.name)
@@ -559,7 +568,8 @@ def main(mutations=MUTATIONS) -> int:
             for before, after in replacements:
                 changed = changed.replace(before, after, 1)
             try:
-                compile(changed, str(path), 'exec')
+                if path.suffix == '.py':
+                    compile(changed, str(path), 'exec')
                 path.write_text(changed, encoding='utf-8')
                 status, detail = run_tests(workspace, mutation.tests)
             except (SyntaxError, OSError) as err:

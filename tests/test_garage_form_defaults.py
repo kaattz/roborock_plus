@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from test_options_ui import _garage_basics, _normal_options, _options_handler
+from test_options_ui import _garage_basics, _normal_options, _options_handler, _valid_garage
 
 
 def timing_page(**changes):
@@ -26,7 +26,84 @@ def test_calibrated_exit_uses_the_reviewed_heading_and_expanded_edge():
                                 controlled_exit_enabled=True, controlled_exit_distance_mm=100)
     assert "controlled_exit_direction" not in defaults(page)
     assert defaults(page)["controlled_exit_distance_mm"] == 100
+    handler.hass.config.language = "zh-Hans"
     assert "防撞范围" in handler._exit_distance_placeholder()
+
+
+@pytest.mark.parametrize("mode", ["legacy", "sweep"])
+def test_first_enable_reveals_missing_exit_parameters_without_saving(mode):
+    handler = _options_handler()
+    handler._garage_duid = "robot-a"
+    handler._garage_draft = dict(_valid_garage(), controlled_exit_enabled=False,
+                                 exit_clearance_mode=mode)
+    initial = asyncio.run(handler.async_step_garage_timing())
+    assert initial["description_placeholders"].get("exit_from_dock") == ""
+    page = asyncio.run(handler.async_step_garage_timing({"controlled_exit_enabled": True}))
+    assert page.get("step_id") == "garage_timing" and not page["errors"]
+    assert defaults(page)["controlled_exit_timeout_seconds"] == 120
+    assert "controlled_exit_timeout_seconds" not in handler._garage_draft
+    assert "garage_bindings" not in handler.config_entry.options
+    if mode == "legacy":
+        assert defaults(page)["controlled_exit_distance_mm"] == 623
+        assert page["description_placeholders"]["exit_from_dock"]
+    else:
+        assert "controlled_exit_distance_mm" not in defaults(page)
+        assert page["description_placeholders"]["exit_from_dock"] == ""
+    # A second, incomplete submission must reach the real validator.
+    again = asyncio.run(handler.async_step_garage_timing({"controlled_exit_enabled": True}))
+    assert again["errors"]["base"] == "missing_controlled_exit_target"
+
+
+def test_first_enable_with_complete_parameters_validates_immediately():
+    handler = _options_handler()
+    handler._garage_duid = "robot-a"
+    handler._garage_draft = _valid_garage()
+    result = asyncio.run(handler.async_step_garage_timing({
+        "controlled_exit_enabled": True, "controlled_exit_distance_mm": 750,
+        "controlled_exit_timeout_seconds": 90,
+    }))
+    assert result["type"] == "create_entry"
+    saved = handler.config_entry.options["garage_bindings"]["robot-a"]
+    assert saved["controlled_exit_distance_mm"] == 750
+    assert saved["controlled_exit_timeout_seconds"] == 90
+
+
+@pytest.mark.parametrize("language", ["zh-Hans", "en", "fr"])
+def test_exit_hint_is_localized_for_each_conversion_result(language):
+    handler, _ = timing_page(controlled_exit_enabled=True)
+    handler.hass.config.language = language
+
+    def hint(zh, en):
+        page = asyncio.run(handler.async_step_garage_timing())
+        text = page["description_placeholders"]["exit_from_dock"]
+        assert (zh if language == "zh-Hans" else en) in text
+        assert text.isascii() is (language != "zh-Hans")
+
+    handler._exit_geometry = lambda: None
+    hint("充电座位置未知", "Dock position")
+    handler._exit_geometry = lambda: ((0, 0), (-100, -100), (100, 100))
+    hint("方向未知", "direction")
+    handler._garage_draft["controlled_exit_direction"] = "north"
+    hint("723 mm", "723 mm")
+    handler._garage_draft["controlled_exit_distance_mm"] = "bad"
+    hint("无法换算", "calculate")
+    handler._garage_draft["door_type"] = "swing_single"
+    hint("防撞范围", "calibrated")
+
+
+def test_missing_monitoring_translation_uses_field_name(monkeypatch):
+    handler = _options_handler()
+    handler.hass.config.language = "fr"
+
+    async def missing(*args):
+        return {}
+
+    monkeypatch.setitem(handler.async_step_drawables.__globals__, "async_get_translations", missing)
+    values = _normal_options()
+    values["v1_stuck_radius"] = -1
+    page = asyncio.run(handler.async_step_drawables(values))
+    assert page["description_placeholders"]["fields"] == "v1_stuck_radius"
+    assert "monitoring.v1_stuck_radius" in page["errors"]
 
 
 def test_new_mixed_source_form_suggests_only_auxiliary_parameters():
@@ -87,4 +164,5 @@ def test_disabled_draft_still_saves_without_hardware_or_auxiliary_values():
     handler._garage_draft = {}
     result = asyncio.run(handler.async_step_garage({"enabled": False}))
     assert result["type"] == "create_entry"
-    assert result["data"]["garage_bindings"]["robot-a"] == {"enabled": False}
+    assert result["data"] is None
+    assert handler.config_entry.options["garage_bindings"]["robot-a"] == {"enabled": False}

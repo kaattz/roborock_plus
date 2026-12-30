@@ -180,3 +180,151 @@ def test_setup_after_shutdown_no_longer_reports_duplicate_binding():
     # This is the predicate that raised, and what it must now answer.
     assert COVER not in owners, "the reload would raise duplicate_binding again"
     assert first.binding["cover_entity_id"] == COVER
+
+@pytest.mark.parametrize('fault', ['store', 'restore', 'upgrade', 'listen', 'cancel', 'parallel'])
+def test_atomic_setup(monkeypatch, fault):
+    from unittest.mock import AsyncMock, Mock
+    from homeassistant.helpers import event
+    from _garage_pkg import safe_zone_store, door_sweep_store
+
+    hass = _hass()
+    rt = _runtime(hass)
+    c = rt.coordinator
+    entry = c.config_entry
+    entry.options = {'garage_bindings': {c.duid: rt.binding}}
+    entry.runtime_data = NS(v1=[c])
+    entry.async_on_unload = Mock()
+    hass.config_entries = NS(async_entries=lambda _: [entry])
+    hass.bus.async_fire = Mock()
+    monkeypatch.setattr(garage_runtime, 'resolve_binding', lambda *_: rt.binding)
+    monkeypatch.setattr(garage_runtime, 'validate_binding_ownership', lambda *a, **k: None)
+    for module, name in [(safe_zone_store, 'get_safe_zone_store'), (door_sweep_store, 'get_door_sweep_store')]:
+        monkeypatch.setattr(module, name, lambda _: NS(async_load=AsyncMock()))
+    release = Mock()
+    seen = []
+    def register(*_):
+        seen.append(c.garage_runtime)
+        return release
+    monkeypatch.setattr(event, 'async_track_state_change_event', register)
+    monkeypatch.setattr(GarageRuntime, 'async_restore', AsyncMock(side_effect=ValueError if fault == 'restore' else None))
+    monkeypatch.setattr(GarageRuntime, '_upgrade_door_confirmation', AsyncMock(side_effect=ValueError if fault == 'upgrade' else None))
+
+    async def read(_):
+        assert c.garage_runtime is None and c.garage_setup_error
+        assert COVER in hass.data[garage_runtime.REGISTRY_KEY]
+        if fault == 'store':
+            raise ValueError
+        if fault == 'parallel':
+            other = NS(**vars(c))
+            await garage_runtime.async_setup_garages(hass, NS(**{**vars(entry), 'runtime_data': NS(v1=[other])}))
+            assert other.garage_setup_error == 'duplicate_binding'
+    monkeypatch.setattr(door_sweep_store, 'FixedReviewStore', lambda _: NS(async_get=read))
+    if fault in ('listen', 'cancel'):
+        hass.bus.async_listen = Mock(side_effect=ValueError if fault == 'listen' else asyncio.CancelledError)
+    if fault == 'cancel':
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(garage_runtime.async_setup_garages(hass, entry))
+    else:
+        asyncio.run(garage_runtime.async_setup_garages(hass, entry))
+    if fault == 'parallel':
+        assert c.garage_runtime and not c.garage_setup_error
+        entry.options['garage_bindings'][c.duid] = {'enabled': False}
+        with pytest.raises(garage_runtime.GarageControlError, match='garage_reload_blocked'):
+            asyncio.run(c.garage_runtime.move_door('open'))
+        c.garage_runtime.shutdown()
+    else:
+        assert c.garage_setup_error and c.garage_runtime is None
+        entry.async_on_unload.assert_not_called()
+    assert COVER not in hass.data[garage_runtime.REGISTRY_KEY]
+    if fault in ('listen', 'cancel', 'parallel'):
+        assert seen == [None]
+        release.assert_called_once()
+
+
+def test_only_unbound_routine_can_go_direct(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from homeassistant.exceptions import ServiceValidationError
+    from custom_components.roborock_plus import button, vacuum, garage_entities
+
+    c = NS(duid='a', config_entry=NS(options={}), execute_routines=AsyncMock(), garage_runtime=None)
+    entity = object.__new__(button.RoborockRoutineButtonEntity)
+    entity._coordinator, entity._routine_id = c, 5
+    monkeypatch.setattr(button, 'async_watch_clean_command_started', Mock())
+    asyncio.run(entity.async_press())
+    c.execute_routines.assert_awaited_once_with(5)
+    v = object.__new__(vacuum.RoborockVacuum)
+    v.coordinator = c
+    phase = object.__new__(garage_entities.GaragePhaseSensor)
+    phase.coordinator = c
+    assert phase._phase == 'blocked' and phase._phase in garage_entities.GARAGE_PHASES
+    for bound, error in [(True, None), (True, 'garage_setup_failed'), (False, 'garage_reload_blocked')]:
+        c.config_entry.options = {'garage_bindings': {'a': {'enabled': bound}}}
+        c.garage_setup_error = error
+        for call in [entity.async_press(), v.send('app_start'), v.send('app_charge'), v.send('app_resume'),
+                     v.send('app_goto_target'), v.async_start_garage_cleaning_stage({'command': 'app_start'}),
+                     v.async_request_garage_open(), v.async_request_garage_close()]:
+            with pytest.raises(ServiceValidationError):
+                asyncio.run(call)
+    assert c.execute_routines.await_count == 1
+
+
+def test_first_return_between_refresh_and_registration_is_protected(monkeypatch):
+    """C4/C5. A door subscription takes effect after the first poll."""
+    import time
+    from unittest.mock import AsyncMock
+    from homeassistant.helpers import event
+    from test_garage_runtime_behaviour import build_runtime
+    from _garage_pkg import safe_zone_store, door_sweep_store
+
+    template, c, services, door = build_runtime(opened=False)
+    hass, entry = template.hass, c.config_entry
+    c.properties_api.status = NS(current_map=0)
+    entry.options = {'garage_bindings': {c.duid: template.binding}}
+    entry.runtime_data = NS(v1=[c])
+    unload, callbacks, removed = [], [], []
+    entry.async_on_unload = unload.append
+    hass.config_entries = NS(async_entries=lambda _: [entry])
+    monkeypatch.setattr(garage_runtime, 'resolve_binding', lambda *_: template.binding)
+    monkeypatch.setattr(garage_runtime, 'validate_binding_ownership', lambda *a, **k: None)
+    monkeypatch.setattr(safe_zone_store, 'get_safe_zone_store',
+                        lambda _: NS(async_load=AsyncMock(), get_loaded=lambda _: None))
+    monkeypatch.setattr(door_sweep_store, 'get_door_sweep_store', lambda _: NS(async_load=AsyncMock()))
+    monkeypatch.setattr(door_sweep_store, 'FixedReviewStore', lambda _: NS(async_get=AsyncMock()))
+
+    def register(_hass, entities, callback):
+        assert c.garage_runtime is None
+        callbacks.append(callback)
+        c.sample('docking', docked=False, outside=True, now=time.time())
+        def fail_unsubscribe():
+            raise RuntimeError('injected disconnect')
+        return fail_unsubscribe
+
+    monkeypatch.setattr(event, 'async_track_state_change_event', register)
+    hass.bus.async_listen = lambda *_: lambda: removed.append('service')
+
+    async def send(name):
+        assert c.garage_runtime is not None
+        c.robot_commands.append(name)
+
+    async def read():
+        c.sample('paused', docked=False, outside=True, now=time.time())
+        c.garage_status_sample['map_flag'] = 0
+        c.garage_runtime.observe_status()
+        return c.garage_status_sample
+
+    c.properties_api.command.send = send
+    c.async_read_garage_status = read
+
+    async def run():
+        c.sample('charging', docked=True, outside=False, now=time.time())
+        await garage_runtime.async_setup_garages(hass, entry)
+        rt = c.garage_runtime
+        assert rt and rt._safety.busy
+        await rt._safety._brake
+        assert rt.controller.last_error == 'protective_pause_confirmed'
+        unload[0]()
+        door(True)
+        callbacks[0](None)
+        assert removed == ['service'] and not hass.data[garage_runtime.REGISTRY_KEY]
+        assert c.robot_commands == ['app_pause'] and not services.calls
+    asyncio.run(run())

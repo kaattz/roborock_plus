@@ -224,21 +224,19 @@ class RoborockRoutineButtonEntity(RoborockEntity, ButtonEntity):
         self.entity_description = entity_description
 
     async def async_press(self, **kwargs: Any) -> None:
-        """Press the button.
-
-        There is no unguarded path any more. A routine runs server-side, outside
-        Home Assistant's view, so it must go through the runtime: otherwise the
-        door is never opened and the robot drives into it. Refusing when the
-        controller is absent is safer than silently running without an interlock.
-        """
+        """Require a complete interlock for every opted-in routine."""
         from homeassistant.exceptions import ServiceValidationError
         try:
+            error = getattr(self._coordinator, 'garage_setup_error', None)
             runtime = getattr(self._coordinator, 'garage_runtime', None)
-            if runtime is None:
-                raise GarageControlError(
-                    getattr(self._coordinator, 'garage_setup_error', None)
-                    or 'session_recovery_required')
-            await runtime.async_routine(lambda: self._coordinator.execute_routines(self._routine_id))
+            if error:
+                raise GarageControlError(error)
+            if is_garage_configured(self._coordinator) or runtime is not None:
+                if runtime is None or runtime._closed:
+                    raise GarageControlError('session_recovery_required')
+                await runtime.async_routine(lambda: self._coordinator.execute_routines(self._routine_id))
+            else:
+                await self._coordinator.execute_routines(self._routine_id)
         except GarageControlError as err:
             raise ServiceValidationError(
                 translation_domain='roborock_plus', translation_key='garage_control_error',

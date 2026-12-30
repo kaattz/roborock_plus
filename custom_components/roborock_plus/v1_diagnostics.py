@@ -55,11 +55,12 @@ def install_v1_raw_message_diagnostics(
     duid = str(getattr(device, "duid", "unknown"))
 
     def diagnostic_callback(message: Any) -> None:
-        logger.debug(
-            "Roborock Plus V1 raw message duid=%s data=%s",
-            duid,
-            describe_v1_raw_message(message),
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "Roborock Plus V1 raw message duid=%s data=%s",
+                duid,
+                describe_v1_raw_message(message),
+            )
         original_callback(message)
 
     setattr(channel, "_roborock_plus_v1_diagnostics_installed", True)

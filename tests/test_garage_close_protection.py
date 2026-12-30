@@ -93,7 +93,8 @@ def test_endpoint_only_departure(scenario):
         assert rig.events and rig.events[0] == 'cover:close_cover'
         assert rig.events.count('cover:stop_cover') == int(scenario in ('return', 'approach', 'timeout'))
         assert rig.events.count('robot:app_pause') == 1
-        assert c.held_at_door and c.close_interrupted and c.last_error == 'close_stop_unverified'
+        assert c.held_at_door and c.close_interrupted
+        assert c.last_error == ('pause_not_confirmed' if scenario == 'external' else 'close_stop_unverified')
         assert rig.issues[-1]['active'] and rig.issues[-1]['reason'] == c.last_error
         assert not any('resume' in event or 'open_cover' in event for event in rig.events)
 
@@ -188,6 +189,7 @@ def test_protective_pause_requires_fresh_response_in_same_window(case, caplog):
     assert rig.events == ['pause']
     assert c.held_at_door
     assert f'pause_safe={case == "immediate"}' in caplog.text
+    assert c.last_error == ('close_stop_unverified' if case == 'immediate' else 'pause_not_confirmed')
     if case == 'timeout':
         assert rig.mono - start == pytest.approx(c.PAUSE_CONFIRM_TIMEOUT_SECONDS)
 

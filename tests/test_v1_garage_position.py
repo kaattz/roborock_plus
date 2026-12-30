@@ -8,7 +8,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from live_map_harness import Harness
+from live_map_harness import Harness, integration
 from test_door_sweep_map_reference import frame, image_block, position_block
 
 
@@ -26,6 +26,8 @@ def live(monkeypatch):
     h = Harness(monkeypatch)
     c = h.coordinator
     c._device = NS(duid="v1")
+    c.hass = NS(is_stopping=False)
+    monkeypatch.setattr(integration, "async_dispatcher_send", lambda *_: None)
     c.config_entry = NS(options={}, data={})
     c.is_official_cloud = False
     c.garage_status_sample = {

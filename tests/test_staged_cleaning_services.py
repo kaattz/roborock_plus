@@ -118,12 +118,22 @@ def test_stage_service_has_schema_target_response_and_translated_fields():
     assert stage["target"]["entity"]["integration"] == "roborock_plus"
     assert stage["fields"]["stage"]["required"] is True
     assert stage["fields"]["stage"]["selector"] == {"object": {}}
+    assert set(stage["fields"]) == {"stage", "timeout_minutes", "previous_receipt"}
+    translations = {}
     for name in ("strings.json", "translations/en.json", "translations/zh-Hans.json"):
         data = json.loads((ROOT / name).read_text(encoding="utf-8"))
         translated = data["services"]["start_garage_cleaning_stage"]
+        translations[name] = translated
         assert translated["name"] and translated["description"]
-        for field in ("stage", "previous_receipt"):
-            assert translated["fields"][field]["name"]
+        assert translated["fields"].keys() == stage["fields"].keys()
+        for field in translated["fields"].values():
+            assert field["name"] and field["description"]
+        assert all(key not in str(translated) for key in ("runtime_id", "session_id", "interruption_revision"))
+        zh = name.endswith("zh-Hans.json")
+        assert ("等待" if zh else "wait") in translated["description"].lower()
+        assert ("失败" if zh else "fail") in translated["fields"]["timeout_minutes"]["description"]
+        assert ("兼容" if zh else "compatibility") in translated["fields"]["previous_receipt"]["description"]
+    assert translations["strings.json"] == translations["translations/en.json"]
 
 
 def test_stage_registration_requires_service_response():

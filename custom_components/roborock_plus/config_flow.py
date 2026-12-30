@@ -70,6 +70,7 @@ from .const import (
     REGION_CUSTOM,
     REGION_OPTIONS,
 )
+from .garage_binding_guard import binding_blocker, binding_changes_control
 from .garage_config import (
     CONF_GARAGE_BINDINGS,
     CONF_GARAGE_CONTROL_VERSION,
@@ -598,7 +599,9 @@ class RoborockOptionsFlowHandler(OptionsFlow):
                 self.hass, self.hass.config.language, "options", {DOMAIN}
             )
             prefix = f"component.{DOMAIN}.options.step.{DRAWABLES}.sections.monitoring.data."
-            placeholders["fields"] = ", ".join(translations[prefix + field] for field in invalid_fields)
+            placeholders["fields"] = ", ".join(
+                translations.get(prefix + field, field) for field in invalid_fields
+            )
         return self.async_show_form(
             step_id=DRAWABLES,
             data_schema=vol.Schema(data_schema),
@@ -719,14 +722,12 @@ class RoborockOptionsFlowHandler(OptionsFlow):
         if (current != self._original_options
                 or getattr(self._garage_coordinator(), "garage_runtime", None) is not runtime):
             raise GarageConfigError("options_changed")
-        for coordinator in entry.runtime_data.v1:
-            other = getattr(coordinator, "garage_runtime", None)
-            if other is not None and other is not runtime and other.owns_garage_work():
-                raise GarageConfigError("garage_busy")
         validated = validate_binding(binding)
         self._validate_garage_ownership(validated)
         options = deepcopy(self.options)
         options[CONF_GARAGE_BINDINGS][duid] = validated
+        if reason := binding_blocker(self.hass, entry, options[CONF_GARAGE_BINDINGS], reviewed=runtime):
+            raise GarageConfigError(reason)
         # A fresh on-site review can keep identical settings. Force exactly one
         # listener reload without storing the live permission in the binding.
         options["exit_review_generation"] = current.get("exit_review_generation", 0) + 1
@@ -743,11 +744,11 @@ class RoborockOptionsFlowHandler(OptionsFlow):
         pending[entry.entry_id] = (duid, runtime, deepcopy(expected), committed)
         try:
             if not self.hass.config_entries.async_update_entry(entry, options=options):
-                raise GarageConfigError("exit_write_failed")
+                raise GarageConfigError("exit_save_failed")
         except Exception as exc:
             committed.set_result(False)
             pending.pop(entry.entry_id, None)
-            raise GarageConfigError("exit_write_failed") from exc
+            raise GarageConfigError("exit_save_failed") from exc
         committed.set_result(True)
 
     def _garage_ownership_entries(self) -> list[tuple[str, Mapping[str, Any], tuple[str, ...]]]:
@@ -886,7 +887,17 @@ class RoborockOptionsFlowHandler(OptionsFlow):
     ) -> ConfigFlowResult:
         """Confirm only active-source timings, estimation risk and handover."""
         if user_input is not None:
-            self._garage_values().update(user_input)
+            values = self._garage_values()
+            was_enabled = values.get("controlled_exit_enabled", False)
+            values.update(user_input)
+            if was_enabled is False and values.get("controlled_exit_enabled") is True:
+                # The previous schema hid these fields. Let the user review
+                # suggestions before the normal validation and save.
+                if "controlled_exit_timeout_seconds" not in values or (
+                    values.get("exit_clearance_mode", "legacy") == "legacy"
+                    and "controlled_exit_distance_mm" not in values
+                ):
+                    return self._garage_form("garage_timing")
             try:
                 return self._save_garage_binding()
             except GarageConfigError as error:
@@ -914,11 +925,9 @@ class RoborockOptionsFlowHandler(OptionsFlow):
                 if not isinstance(features, int) or features & required != required:
                     raise GarageConfigError("unsupported_cover", "cover_entity_id")
             self._validate_garage_ownership(binding)
-        self.options[CONF_GARAGE_CONTROL_VERSION] = GARAGE_CONTROL_VERSION
-        self.options.setdefault(CONF_GARAGE_BINDINGS, {})[self._garage_duid] = binding
-        return self._finish_options()
+        return self._finish_options(binding)
 
-    def _finish_options(self) -> ConfigFlowResult:
+    def _finish_options(self, binding: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Protect settings saved after another editor opened this form."""
         current = self.config_entry.options
         current_settings = {key: value for key, value in current.items() if key != INITIALIZED_KEY}
@@ -928,7 +937,34 @@ class RoborockOptionsFlowHandler(OptionsFlow):
         result.pop(INITIALIZED_KEY, None)
         if INITIALIZED_KEY in current:
             result[INITIALIZED_KEY] = deepcopy(current[INITIALIZED_KEY])
-        return self.async_create_entry(title="", data=result)
+        if binding is None:
+            return self.async_create_entry(title="", data=result)
+        previous = current.get(CONF_GARAGE_BINDINGS, {})
+        bindings = {**previous, self._garage_duid: binding}
+        result[CONF_GARAGE_BINDINGS] = bindings
+        if bindings == previous:
+            return self.async_create_entry(title="", data=result)
+        entry = self.config_entry
+        if reason := binding_blocker(self.hass, entry, bindings):
+            raise GarageConfigError(reason)
+        # Do not yield between the last observation and the write. Freeze old
+        # entries even if HA schedules its update listener for the next turn.
+        changing_control = binding_changes_control(previous, bindings)
+        if changing_control:
+            result[CONF_GARAGE_CONTROL_VERSION] = GARAGE_CONTROL_VERSION
+        frozen = entry.runtime_data.v1 if changing_control else ()
+        owners = [(c, getattr(c, "garage_setup_error", None)) for c in frozen]
+        for coordinator, _ in owners:
+            coordinator.garage_setup_error = "garage_reload_blocked"
+        try:
+            if not self.hass.config_entries.async_update_entry(entry, options=result):
+                raise GarageConfigError("garage_write_failed")
+        except Exception as exc:
+            if entry.options == current:
+                for coordinator, error in owners:
+                    coordinator.garage_setup_error = error
+            raise GarageConfigError("garage_write_failed") from exc
+        return self.async_create_entry(title="", data=None)
 
     def _garage_fields(self, step_id: str) -> tuple[str, ...]:
         if step_id == "garage":
@@ -1024,13 +1060,19 @@ class RoborockOptionsFlowHandler(OptionsFlow):
         dock" is the same trip described in the terms the question was asked in.
         """
         values = self._garage_values()
+        chinese = self.hass.config.language.lower().startswith("zh")
         if values.get("door_type", "unconfigured") != "unconfigured":
-            return "按标定的出柜方向，从防撞范围最外沿再前进所填距离"
+            return (
+                "按标定的出柜方向，从防撞范围最外沿再前进所填距离" if chinese else
+                "Travel the entered distance beyond the outer edge of the danger zone "
+                "in the calibrated exit direction."
+            )
         geometry = self._exit_geometry()
         distance = values.get("controlled_exit_distance_mm",
                               DEFAULT_CONTROLLED_EXIT_DISTANCE)
         if geometry is None:
-            return "充电座位置未知，无法换算成「从充电座前进多少」"
+            return ("充电座位置未知，无法换算成「从充电座前进多少」" if chinese else
+                    "Dock position unknown. The distance from the dock is unavailable.")
         try:
             total = exit_distance_from_dock(
                 dock=geometry[0], zone_min=geometry[1], zone_max=geometry[2],
@@ -1038,10 +1080,12 @@ class RoborockOptionsFlowHandler(OptionsFlow):
                 distance_mm=float(distance),
             )
         except (TypeError, ValueError):
-            return "无法换算"
+            return "无法换算" if chinese else "Unable to calculate the distance from the dock."
         if total is None:
-            return "方向未知，无法换算"
-        return f"相当于从充电座前进 {total:.0f} mm"
+            return ("方向未知，无法换算" if chinese else
+                    "Exit direction unknown. The distance from the dock is unavailable.")
+        return (f"相当于从充电座前进 {total:.0f} mm" if chinese else
+                f"Equivalent to traveling {total:.0f} mm from the dock.")
 
     def _garage_error_form(self, error: GarageConfigError) -> ConfigFlowResult:
         errors = {"base": error.reason}
@@ -1150,9 +1194,13 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             saved = self.options.get('garage_bindings', {}).get(self._garage_duid, {})
             placeholders['saved_margin'] = str(saved.get('safety_margin_mm', '—'))
             placeholders['saved_leaf'] = str(saved.get('door_leaf_width_mm', '—'))
-        if (step_id == "garage_timing" and values.get("controlled_exit_enabled")
-                and values.get("exit_clearance_mode", "legacy") == "legacy"):
-            placeholders["exit_from_dock"] = self._exit_distance_placeholder()
+        if step_id == "garage_timing":
+            placeholders["exit_from_dock"] = (
+                self._exit_distance_placeholder()
+                if values.get("controlled_exit_enabled")
+                and values.get("exit_clearance_mode", "legacy") == "legacy"
+                else ""
+            )
         if errors and "operation_timeout_too_short" in errors.values():
             placeholders.update(
                 current_timeout=f"{values['operation_timeout_seconds']:g}",

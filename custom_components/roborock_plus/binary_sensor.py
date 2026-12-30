@@ -25,6 +25,7 @@ from .coordinator import (
     RoborockDataUpdateCoordinator,
     RoborockDataUpdateCoordinatorA01,
     RoborockWashingMachineUpdateCoordinator,
+    live_position_signal,
 )
 from .entity import RoborockCoordinatedEntityA01, RoborockCoordinatedEntityV1
 from .models import DeviceState
@@ -297,7 +298,19 @@ class RoborockHasDangerZoneBinarySensorEntity(RoborockSafeZoneBinarySensorBase):
         )
 
 
-class RoborockInDangerZoneBinarySensorEntity(RoborockSafeZoneBinarySensorBase):
+class _PositionZoneBinarySensor(RoborockSafeZoneBinarySensorBase):
+    """A zone comparison depends on position as well as the stored rectangle."""
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, live_position_signal(self.coordinator.duid), self.async_write_ha_state
+            )
+        )
+
+
+class RoborockInDangerZoneBinarySensorEntity(_PositionZoneBinarySensor):
     """Whether the robot is inside the configured danger zone.
 
     The zone is called a *danger* zone because it contains the dock: a robot
@@ -333,7 +346,7 @@ class RoborockInDangerZoneBinarySensorEntity(RoborockSafeZoneBinarySensorBase):
         return point_in_danger_zone(position[0], position[1], stored.zone)
 
 
-class RoborockOutsideDangerZoneBinarySensorEntity(RoborockSafeZoneBinarySensorBase):
+class RoborockOutsideDangerZoneBinarySensorEntity(_PositionZoneBinarySensor):
     """Whether the robot is outside the configured danger zone.
 
     The counterpart of `in_danger_zone`, and strictly the negation of it. Named
@@ -384,6 +397,14 @@ class RoborockStuckBinarySensorEntity(RoborockCoordinatedEntityV1, BinarySensorE
     def __init__(self, coordinator: RoborockDataUpdateCoordinator) -> None:
         """Initialize the entity."""
         super().__init__(f"stuck_{coordinator.duid_slug}", coordinator)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, live_position_signal(self.coordinator.duid), self.async_write_ha_state
+            )
+        )
 
     @property
     def is_on(self) -> bool | None:

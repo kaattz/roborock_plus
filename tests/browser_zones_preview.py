@@ -71,7 +71,7 @@ FIXTURE = """
     editor._imageEntityId = map;
     editor._loadedSources = true;
     editor._hass = {
-      states:{[map]:{attributes:{entity_picture:confirmed ? url : proxy}},
+      states:{[vacuum]:{state:"docked",attributes:{}},[map]:{attributes:{entity_picture:confirmed ? url : proxy}},
               'image.other':{attributes:{entity_picture:proxy}}},
       callWS:async request => {
         calls.push(request.service);
@@ -222,7 +222,7 @@ def screen_point(page: Page, x: int, y: int) -> tuple[float, float]:
 def calibration(page: Page) -> None:
     mount(page, "missing")
     assert page.locator("#door-size-details").evaluate("el => el.open")
-    assert page.locator(".settings-link").first.get_attribute("href") == "/config/integrations"
+    assert page.locator(".settings-link").first.get_attribute("href") == "/config/integrations/integration/roborock_plus"
     assert not page.locator("#select-door-direction").is_visible()
     mount(page, "draft")
     assert page.locator("#door-map-controls").get_attribute("data-view") == "whole"
@@ -260,8 +260,16 @@ def calibration(page: Page) -> None:
             page.locator("#toggle-door-map-focus").click()
         page.locator(".editor").scroll_into_view_if_needed()
         page.mouse.move(*screen_point(page, 460, 270))
+        page.evaluate("""() => {
+            window.dragSvg = find('#editor-svg');
+            dragSvg.addEventListener('pointerdown', e => window.dragId = e.pointerId, {once:true});
+        }""")
         page.mouse.down()
-        page.mouse.move(*screen_point(page, 540, 330), steps=3)
+        page.mouse.move(*screen_point(page, 540, 330), steps=12)
+        assert page.evaluate("""() => {
+            editor.hass = {...editor._hass, states:{...editor._hass.states, 'sensor.temp':{state:'25'}}};
+            return dragSvg === find('#editor-svg') && dragSvg.hasPointerCapture(dragId);
+        }""")
         page.mouse.up()
         rect = page.evaluate("editor._draftRect")
         for key, value in {"x": 460, "y": 270, "width": 80, "height": 60}.items():
@@ -284,7 +292,7 @@ def invalidation(page: Page) -> None:
     page.evaluate("""() => {
         editor._context.door_sweep.parked_candidate = null;
         editor._context.door_sweep.parked_candidate_reason = 'parked_candidate_expired';
-        editor.hass = {...editor._hass};
+        editor._render();  // Direct fixture update, no HA state changed.
     }""")
     assert page.locator("#confirm-door-sweep").is_disabled()
     assert not page.locator('[data-layer="parked-robot"]').count()
@@ -324,6 +332,7 @@ def exit_preview(page: Page) -> None:
             target:{x:500,y:-488}, legacy_target:{x:500,y:-500},
             buffer_mm:205, supervision:'none'
         };
+        editor._hass.states[editor._vacuumEntityId].attributes.exit_clearance = structuredClone(editor._context.exit_clearance);
         editor.hass = {...editor._hass};
     }""")
     marker = page.locator('#editor-svg [data-layer="exit-target"]')
@@ -349,11 +358,12 @@ def exit_preview(page: Page) -> None:
     page.evaluate("editor.hass = {...editor._hass}")
     assert page.get_by_text("无框候选仅供比较", exact=False).is_visible()
     assert "相差 12 mm" in page.locator("#exit-clearance").inner_text()
-    assert page.locator("#exit-clearance a").get_attribute("href") == "/config/integrations"
+    assert page.locator("#exit-clearance a").get_attribute("href") == "/config/integrations/integration/roborock_plus"
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.evaluate("""() => {
         editor._context.exit_clearance.mode = 'sweep';
         editor._context.exit_clearance.supervision = 'locked';
+        editor._hass.states[editor._vacuumEntityId].attributes.exit_clearance = structuredClone(editor._context.exit_clearance);
         editor.hass = {...editor._hass};
     }""")
     assert not page.locator("#legacy-zone-tools, #preview-door-sweep").count()
@@ -387,7 +397,7 @@ def fixed_review(page: Page) -> None:
         };
         window.writes = [];
         editor._hass.callService = async (...args) => writes.push(args);
-        editor.hass = {...editor._hass};
+        editor._render();
     }""")
     page.locator("#alignment-checked").check()
     page.locator("#preview-fixed-sweep").click()
@@ -403,6 +413,43 @@ def fixed_review(page: Page) -> None:
     assert payload["preview_revision"] == "fixed-3"
     assert payload["candidate_id"] == "candidate"
     assert "exit_clearance_mode" not in payload
+
+
+def live_updates(page: Page) -> None:
+    page.set_viewport_size({"width": 390, "height": 844})
+    mount(page, "draft")
+    page.evaluate("""() => {
+        editor.narrow = true;
+        editor.hass = {...editor._hass};
+        window.pushUpdates = () => {
+            for (let i = 0; i < 100; i++) {
+                editor.hass = {...editor._hass, states: {
+                    ...editor._hass.states, 'sensor.temp': {state:String(i)}
+                }};
+            }
+        };
+    }""")
+    assert page.evaluate("""() => {
+        const menu = find('.toolbar ha-menu-button');
+        return menu && menu.hass === editor._hass && menu.narrow === true;
+    }""")
+    for selector in ("#vacuum-select", "#image-select", "#door-lateral-offset"):
+        if selector == "#door-lateral-offset":
+            page.locator("#door-offset-details summary").click()
+            page.locator(selector).fill("137")
+        page.locator(selector).focus()
+        assert page.evaluate("""selector => {
+            const el = find(selector), svg = find('#editor-svg'), value = el.value;
+            pushUpdates();
+            editor.hass = {...editor._hass, states: {...editor._hass.states,
+                [editor._vacuumEntityId]: {state:selector, attributes:{}}}};
+            return find(selector) === el && el === editor.shadowRoot.activeElement &&
+                value === el.value && svg === find('#editor-svg');
+        }""", selector)
+        page.locator(selector).blur()
+    page.evaluate("editor.narrow = false")
+    assert page.evaluate("find('ha-menu-button').narrow === false")
+    page.set_viewport_size({"width": 1440, "height": 900})
 
 
 def main() -> None:
@@ -425,6 +472,7 @@ def main() -> None:
         overview_stability(page)
         exit_preview(page)
         fixed_review(page)
+        live_updates(page)
         assert not errors, errors
         browser.close()
     print("PASS: Zones preview")

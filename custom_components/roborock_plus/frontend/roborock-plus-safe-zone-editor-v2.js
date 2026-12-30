@@ -12,6 +12,12 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     this._dragStart = null;
     this._activePointerId = null;
     this._loadedSources = false;
+    this._sourceRequest = null;
+    this._sourceError = "";
+    this._vacuumIds = null;
+    this._selectedState = null;
+    this._renderPending = false;
+    this._narrow = false;
     this._error = "";
     this._notice = "";
     this._imageNaturalSize = null;
@@ -37,14 +43,74 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     this._editingPlacement = false;
   }
 
+  set narrow(value) {
+    this._narrow = !!value;
+    this._syncMenu();
+  }
+
+  get narrow() {
+    return this._narrow;
+  }
+
+  _syncMenu() {
+    const menu = this.shadowRoot.getElementById("menu-button");
+    if (menu) {
+      menu.hass = this._hass;
+      menu.narrow = this._narrow;
+    }
+  }
+
+  _selectionState() {
+    const states = this._hass?.states;
+    const vacuum = states?.[this._vacuumEntityId];
+    const image = states?.[this._imageEntityId];
+    return JSON.stringify([
+      this._vacuumEntityId, vacuum?.state, vacuum?.attributes?.exit_clearance,
+      this._imageEntityId, image?.state, image?.attributes?.entity_picture,
+      image?.attributes?.entity_picture_local,
+    ]);
+  }
+
   set hass(hass) {
     this._hass = hass;
+    this._syncMenu();
+    const keys = Object.keys(hass.states);
+    const vacuums = keys.filter(id => id.startsWith("vacuum.")).sort();
+    const images = keys.filter(id => id.startsWith("image.")).sort();
+    const first = this._vacuumIds === null;
+    const vacuumListChanged = first || vacuums.join() !== this._vacuumIds.join();
+    const selected = this._selectionState();
+    if (!vacuumListChanged && images.join() === this._imageEntities.join() && selected === this._selectedState) return;
+    const refreshSources = first ? !this._loadedSources : vacuumListChanged;
+    const lostVacuum = this._vacuumIds?.includes(this._vacuumEntityId) && !vacuums.includes(this._vacuumEntityId);
+    const lostImage = this._imageEntities.includes(this._imageEntityId) && !images.includes(this._imageEntityId);
+    this._vacuumIds = vacuums;
+    this._imageEntities = images;
+    if (vacuumListChanged) {
+      this._vacuumEntities = this._vacuumEntities.filter(id => hass.states[id]);
+    }
+
+    // Removal must revoke the draft synchronously, before discovery completes.
+    if (lostVacuum || lostImage) {
+      this._invalidateContext();
+      this._context = null;
+      if (lostVacuum) this._vacuumEntityId = "";
+      this._imageEntityId = "";
+      this._notice = "已选实体不再可用，请重新选择并加载地图。";
+    }
     // A successful save can refresh HA attributes before the service replies.
     // Its own completion path reloads, or invalidates on error.
     if (!this._loadingContext && !this._confirming && !this._exitStale && this._exitChanged()) this._invalidateContext();
-    if (!this._loadedSources) {
-      this._loadedSources = true;
-      this._loadEntitySources();
+    this._selectedState = selected;
+    if (refreshSources) this._loadEntitySources();
+    this._renderWhenIdle();
+  }
+
+  _renderWhenIdle() {
+    const active = this.shadowRoot.activeElement;
+    if (this._dragStart || ["door-lateral-offset", "vacuum-select", "image-select"].includes(active?.id)) {
+      this._renderPending = true;
+      return;
     }
     this._render();
   }
@@ -116,32 +182,33 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
 
   async _loadEntitySources() {
     if (!this._hass) return;
-    const sources = await this._hass.callWS({ type: "entity/source" });
-    this._vacuumEntities = Object.entries(sources)
-      .filter(
-        ([entityId, source]) =>
-          entityId.startsWith("vacuum.") && source.domain === "roborock_plus"
-      )
-      .map(([entityId]) => entityId)
-      .sort();
-    this._imageEntities = Object.keys(this._hass.states)
-      .filter((entityId) => entityId.startsWith("image."))
-      .sort();
-
-    if (!this._vacuumEntityId && this._vacuumEntities.length > 0) {
-      this._vacuumEntityId = this._vacuumEntities[0];
-    }
-    if (!this._imageEntityId && this._vacuumEntityId) {
-      const persisted = this._loadPersistedImageEntity(this._vacuumEntityId);
-      if (persisted && this._imageEntities.includes(persisted)) {
-        this._imageEntityId = persisted;
-      }
-    }
-    if (this._vacuumEntityId) {
-      await this._loadContext();
+    const request = this._sourceRequest = {};
+    try {
+      const sources = await this._hass.callWS({ type: "entity/source" });
+      if (request !== this._sourceRequest) return;
+      this._vacuumEntities = Object.entries(sources)
+        .filter(([id, source]) =>
+          id.startsWith("vacuum.") && source.domain === "roborock_plus" && this._hass.states[id])
+        .map(([id]) => id)
+        .sort();
+    } catch (err) {
+      if (request !== this._sourceRequest) return;
+      this._sourceError = `读取实体列表失败，请点击加载地图重试。 ${err?.message || err}`;
+      this._renderWhenIdle();
       return;
     }
-    this._render();
+    this._sourceError = "";
+    if (!this._loadedSources && this._vacuumEntities.length) {
+      this._loadedSources = true;
+      if (!this._vacuumEntityId) {
+        this._vacuumEntityId = this._vacuumEntities[0];
+        const persisted = this._loadPersistedImageEntity(this._vacuumEntityId);
+        if (persisted && this._imageEntities.includes(persisted)) this._imageEntityId = persisted;
+        await this._loadContext();
+        return;
+      }
+    }
+    this._renderWhenIdle();
   }
 
   _currentImageUrl() {
@@ -155,7 +222,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     const selectedEntityId = this._imageEntityId || this._context.image_entity_id;
     if (!selectedEntityId) return null;
     const state = this._hass.states[selectedEntityId];
-    return state?.attributes?.entity_picture ||
+    return state?.attributes?.entity_picture || state?.attributes?.entity_picture_local ||
       (selectedEntityId === this._context.image_entity_id ? this._context.image_url : null);
   }
 
@@ -351,6 +418,14 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       this._context.door_sweep.parked_candidate = null;
     }
     if (this._context) this._context.zone_editor_snapshot = null;
+    // A focused input may postpone repainting, never the loss of permission.
+    for (const id of ["alignment-checked", "physical-checked", "confirm-door-sweep", "save-zone", "clear-zone"]) {
+      const control = this.shadowRoot.getElementById(id);
+      if (control) {
+        control.disabled = true;
+        if (control.type === "checkbox") control.checked = false;
+      }
+    }
   }
 
   _canConfirmDoorSweep() {
@@ -430,7 +505,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       if (request === this._previewRequest) {
         this._previewRequest = null;
         this._previewing = false;
-        this._render();
+        this._renderWhenIdle();
       }
     }
   }
@@ -671,7 +746,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       <div class="helper">缓冲 ${Number.isFinite(exit.buffer_mm) ? `${exit.buffer_mm} mm` : "待核对"}${legacy ? delta : ""}</div>
       ${legacy && !cabinet && valid(target) ? '<div class="helper">黄点来自已保存的无框候选，可能与原标定的方向和范围不同。</div>' : ""}
       <p class="helper">预览版本 ${version(exit.revision)}<br>核对版本 ${version(exit.review_revision)}</p>
-      <a class="settings-link" href="/config/integrations" target="_blank" rel="noopener noreferrer">去集成选项核对和切换模式</a>
+      <a class="settings-link" href="/config/integrations/integration/roborock_plus" target="_blank" rel="noopener noreferrer">去集成选项核对和切换模式</a>
       <p class="helper">打开 Roborock Plus 配置 → 车库控制，勾选「核对出库目标和模式」。请先核对现场通道和外部联动，返回后重新加载地图。</p>
     </details>`;
   }
@@ -759,14 +834,14 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     return `<div class="panel door-setup">
       <div class="section-head"><strong>柜门防撞设置</strong><span class="state ${showingSaved ? 'ready' : ''}">${showingSaved ? '✓ ' : ''}${status}</span></div>
       <div class="helper intro">${intro}</div>
-      ${needsNewReference ? `<div class="setup-notice" role="status">${this._doorReason(sweep.reason)}</div>` : ''}
+      ${needsNewReference ? `<div class="setup-notice" role="status">${this._escape(this._doorReason(sweep.reason))}</div>` : ''}
       ${issueText ? `<div class="setup-notice" role="status">${this._escape(issueText)}</div>` : ''}
       ${showWarning ? reload : ''}
       <details id="door-size-details" class="setup-step" ${needsSizes ? 'open' : ''}>
         <summary>${this._icon("size")}${isConfirmedReady ? '门和机器人尺寸' : '① 填写门和机器人尺寸'}${needsSizes ? '' : '<small>已填写</small>'}</summary>
         ${needsSizes ? `<div class="setup-notice"><strong>先补齐安装尺寸</strong><p>请填写或修正：${missing.join('、')}。</p></div>` : ''}
         <div class="helper">${model} · ${side}${hinge ? ` · ${hinge}` : ''}<br>${dimensions}<br>${values}</div>
-        <a class="settings-link" href="/config/integrations" target="_blank" rel="noopener noreferrer">${needsSizes ? '去填写尺寸' : '修改尺寸'}</a>
+        <a class="settings-link" href="/config/integrations/integration/roborock_plus" target="_blank" rel="noopener noreferrer">${needsSizes ? '去填写尺寸' : '修改尺寸'}</a>
         <div class="helper">打开 Roborock Plus 的配置 → 车库控制。设置后返回，点击顶部刷新按钮重新加载地图。</div>
         <details id="door-measurement-help" class="measurement-help"><summary>怎么选择门型、测量间隙？</summary>
           <div class="door-types"><span>↶ 单扇平开</span><span>↶ ↷ 双扇平开</span><span>↑ 上翻门</span></div>
@@ -902,13 +977,13 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     } finally {
       if (generation === this._contextGeneration) {
         this._loadingContext = false;
-        this._render();
+        this._renderWhenIdle();
       }
     }
   }
 
   async _saveDraft() {
-    if (!this._vacuumEntityId || !this._canEditLegacyZone()) return;
+    if (this._dragStart || !this._vacuumEntityId || !this._canEditLegacyZone()) return;
     const rect = this._draftRect;
     const snapshot = this._displayedZoneSnapshot();
     if (!snapshot || !rect || !(rect.width > 0 && rect.height > 0)) return;
@@ -926,7 +1001,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
   }
 
   async _clearZone() {
-    if (!this._vacuumEntityId || !this._canEditLegacyZone()) return;
+    if (this._dragStart || !this._vacuumEntityId || !this._canEditLegacyZone()) return;
     await this._writeZone("clear_safe_zone", {});
   }
 
@@ -986,7 +1061,16 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       !this._loadingContext && !this._confirming;
   }
 
+  _paintDraft() {
+    const rect = this.shadowRoot.getElementById("draft-rect");
+    if (!rect) return;
+    for (const key of ["x", "y", "width", "height"]) {
+      rect.setAttribute(key, String(this._draftRect?.[key] ?? 0));
+    }
+  }
+
   _onPointerDown(event) {
+    if (this._dragStart || event.isPrimary === false) return;
     if (!this._selectingDoorDirection && !this._canEditLegacyZone()) return;
     event.preventDefault();
     if (this._selectingDoorDirection) {
@@ -997,6 +1081,8 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     if (!snapshot) return;
     event.currentTarget.setPointerCapture?.(event.pointerId);
     this._activePointerId = event.pointerId;
+    const save = this.shadowRoot.getElementById("save-zone");
+    if (save) save.disabled = true;
     this._dragStart = this._pointerToViewBox(event);
     this._draftRect = {
       x: this._dragStart.x,
@@ -1004,7 +1090,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       width: 0,
       height: 0,
     };
-    this._render();
+    this._paintDraft();
   }
 
   _onPointerMove(event) {
@@ -1022,10 +1108,11 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       width: Math.abs(point.x - this._dragStart.x),
       height: Math.abs(point.y - this._dragStart.y),
     };
-    this._render();
+    this._paintDraft();
   }
 
   _onPointerUp(event) {
+    if (!this._dragStart) return;
     if (
       this._activePointerId !== null &&
       event?.pointerId !== undefined &&
@@ -1033,9 +1120,19 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
     ) {
       return;
     }
-    event?.currentTarget?.releasePointerCapture?.(event.pointerId);
     this._dragStart = null;
     this._activePointerId = null;
+    if (event?.type === "pointercancel" || event?.type === "lostpointercapture") {
+      this._draftRect = null;
+      this._paintDraft();
+    }
+    if (event?.currentTarget?.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    const save = this.shadowRoot.getElementById("save-zone");
+    if (save) save.disabled = !this._canEditLegacyZone() ||
+      !(this._draftRect?.width > 0 && this._draftRect?.height > 0);
+    if (this._renderPending) this._renderWhenIdle();
   }
 
   _handleImageLoad(event, generation = this._contextGeneration) {
@@ -1055,7 +1152,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       this._imageNaturalSize.height !== nextSize.height
     ) {
       this._imageNaturalSize = nextSize;
-      this._render();
+      this._renderWhenIdle();
     }
     // The first load creates the overview in _render. Paint that canvas immediately.
     const canvas = this.shadowRoot.getElementById("overview-pixels");
@@ -1066,6 +1163,8 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
   }
 
   _render() {
+    this._renderPending = false;
+    this._selectedState = this._selectionState();
     // HA state pushes and image loads rebuild the DOM. Read its current state
     // synchronously so even a click whose toggle event is pending is preserved.
     const disclosureState = ["door-size-details", "door-measurement-help", "door-recalibrate-details", "door-offset-details", "door-technical-details", "exit-clearance"]
@@ -1090,10 +1189,13 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         ? `<span class="chip chip-success">${this._escape(this._notice)}</span>`
         : "",
       currentPos
-        ? `<span class="chip">当前位置：x=${this._context.current_position.x}, y=${this._context.current_position.y}</span>`
+        ? `<span class="chip">当前位置：x=${this._escape(this._context.current_position.x)}, y=${this._escape(this._context.current_position.y)}</span>`
         : "",
       this._legacyZoneExpanded && zoneSnapshot && this._context?.safe_zone
-        ? `<span class="chip chip-info">危险区：x=${this._context.safe_zone.min_x}..${this._context.safe_zone.max_x}, y=${this._context.safe_zone.min_y}..${this._context.safe_zone.max_y}</span>`
+        ? `<span class="chip chip-info">危险区：x=${this._escape(this._context.safe_zone.min_x)}..${this._escape(this._context.safe_zone.max_x)}, y=${this._escape(this._context.safe_zone.min_y)}..${this._escape(this._context.safe_zone.max_y)}</span>`
+        : "",
+      this._sourceError
+        ? `<span role="alert" class="chip chip-danger">${this._escape(this._sourceError)}</span>`
         : "",
       this._error
         ? `<span class="chip chip-danger">${this._escape(this._error)}</span>`
@@ -1112,30 +1214,31 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       mapHint = "方向已标出。核对青色箭头后，再预览防撞范围。";
     }
 
+    const ratio = this._canvasWidth() / (this._canvasHeight() || 1);
     this.shadowRoot.innerHTML = `
       <style>
         :host {
           display: block;
           container: zones / inline-size;
           min-height: 100%;
-          color-scheme: dark;
-          color: #eef3f9;
-          background: #101319;
+          color-scheme: var(--ha-color-scheme, dark);
+          color: var(--primary-text-color, #eef3f9);
+          background: var(--primary-background-color, #101319);
           font: 15px/1.5 var(--primary-font-family, "Segoe UI", "Microsoft YaHei", sans-serif);
-          --surface: #1a1f27;
-          --line: #303843;
-          --muted: #a6b3c3;
-          --accent: #90d5ff;
+          --surface: var(--card-background-color, #1a1f27);
+          --line: var(--divider-color, #303843);
+          --muted: var(--secondary-text-color, #a6b3c3);
+          --accent: var(--primary-color, #90d5ff);
         }
         *, *::before, *::after { box-sizing: border-box; }
         [hidden] { display: none !important; }
         :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-        .wrap { --pad: clamp(16px, 2cqw, 30px); --ratio: ${this._canvasWidth() / this._canvasHeight()}; }
+        .wrap { --pad: clamp(16px, 2cqw, 30px); --ratio: ${Number.isFinite(ratio) && ratio > 0 ? ratio : 1}; }
         .icon { width: 19px; height: 19px; flex: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; fill: none; }
         button, input, select, .settings-link {
-          border: 1px solid #394454;
+          border: 1px solid var(--divider-color, #394454);
           border-radius: 9px;
-          background: #202731;
+          background: var(--secondary-background-color, #202731);
           color: inherit;
           font: inherit;
           font-size: 14px;
@@ -1147,17 +1250,17 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
           display: flex; align-items: center; gap: 9px;
         }
         button, .settings-link { cursor: pointer; justify-content: center; text-decoration: none; font-weight: 500; }
-        button:hover:not(:disabled), .settings-link:hover, select:hover { background-color: #2a3846; border-color: #50627a; }
+        button:hover:not(:disabled), .settings-link:hover, select:hover { color: var(--primary-text-color, #eef3f9); background-color: var(--primary-background-color, #2a3846); border-color: var(--primary-color, #50627a); }
         button:disabled { cursor: default; opacity: .48; }
-        .btn-primary, .settings-link, #load-context { background: #223a4d; color: #a4ddff; border-color: #355771; }
-        .btn-danger { color: #ffabb3; }
-        .topbar { background: #161a21; border-bottom: 1px solid var(--line); padding: 18px var(--pad); }
+        .btn-primary, .settings-link, #load-context { background: var(--primary-color, #223a4d); color: var(--text-primary-color, #a4ddff); border-color: var(--primary-color, #355771); }
+        .btn-danger { color: var(--error-color, #ffabb3); }
+        .topbar { background: var(--card-background-color, #161a21); border-bottom: 1px solid var(--line); padding: 18px var(--pad); }
         .toolbar {
           display: grid; align-items: center; gap: 12px;
           grid-template-columns: minmax(max-content,1fr) minmax(0,230px) minmax(0,324px) auto;
         }
         .brand { font-size: 21px; letter-spacing: -.45px; font-weight: 600; gap: 12px; white-space: nowrap; }
-        .brand .icon { width: 31px; height: 31px; color: #74ccff; }
+        .brand .icon { width: 31px; height: 31px; color: var(--primary-color, #74ccff); }
         .field { min-width: 0; position: relative; }
         .field .icon { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
         select { width: 100%; padding-left: 39px; cursor: pointer; text-overflow: ellipsis; }
@@ -1182,7 +1285,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         .helper { font-size: 14px; line-height: 1.7; color: var(--muted); }
         .intro { margin: 12px 0 18px; }
         .door-setup > details, section.setup-step { border-top: 1px solid var(--line); }
-        summary { color: #e4ebf4; font-size: 15px; font-weight: 500; cursor: pointer; min-height: 62px; list-style: none; gap: 12px; }
+        summary { color: var(--primary-text-color, #e4ebf4); font-size: 15px; font-weight: 500; cursor: pointer; min-height: 62px; list-style: none; gap: 12px; }
         summary::-webkit-details-marker { display: none; }
         summary:hover, details[open] > summary { color: var(--accent); }
         summary::after { content: ""; flex: none; width: 8px; height: 8px; margin: 0 4px 0 auto; border-right: 1.5px solid #9daec1; border-bottom: 1.5px solid #9daec1; transform: rotate(-45deg); }
@@ -1200,9 +1303,9 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         .setup-notice p { margin: 5px 0 0; }
         .settings-link { margin: 12px 0; }
         .door-types { display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0; font-size: 13px; }
-        .measurement-diagram { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 14px 4px; background: #10161e; font-size: 12px; }
-        .measure-robot { border: 2px solid #fff; border-radius: 50%; width: 52px; height: 52px; display: grid; place-items: center; flex-shrink: 0; }
-        .measure-gap { color: #22d3ee; }
+        .measurement-diagram { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 14px 4px; background: var(--primary-background-color, #10161e); font-size: 12px; }
+        .measure-robot { border: 2px solid currentColor; border-radius: 50%; width: 52px; height: 52px; display: grid; place-items: center; flex-shrink: 0; }
+        .measure-gap { color: var(--primary-color, #22d3ee); }
         .measure-door { border-left: 4px solid #f59e0b; padding: 20px 0 20px 8px; }
         .review-check { display: flex; align-items: start; gap: 8px; font-size: 14px; line-height: 1.6; }
         .review-check input { min-height: 0; height: 18px; width: 18px; padding: 0; margin: 2px 0 0; flex-shrink: 0; accent-color: var(--accent); }
@@ -1215,10 +1318,10 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         .overview-box { position: absolute; border: 2px solid #69e8ff; border-radius: 5px; background: #15558030; box-shadow: 0 0 0 2px #122731; }
         .editor-card { position: sticky; top: 12px; overflow: hidden; }
         .map-title { padding: 15px 21px; }
-        .map-controls { gap: 3px; padding: 4px; border-radius: 10px; background: #10151c; }
+        .map-controls { gap: 3px; padding: 4px; border-radius: 10px; background: var(--primary-background-color, #10151c); }
         .map-controls button { min-height: 34px; border: 1px solid transparent; border-radius: 7px; padding: 6px 14px; color: var(--muted); background: transparent; }
         .map-controls [aria-pressed="true"] { color: #a4dfff; background: #253e54; border-color: #345773; opacity: 1; }
-        #door-map-hint { padding: 0 20px 12px; color: #a5e6fa; }
+        #door-map-hint { padding: 0 20px 12px; color: var(--primary-text-color, #a5e6fa); }
         .map-stage { display: grid; place-items: center; border-block: 1px solid var(--line); background: #202630; }
         .editor { position: relative; width: min(100%, calc(max(300px, 100dvh - 290px) * var(--ratio))); overflow: hidden; container-type: inline-size; }
         .map-content { position: relative; transform-origin: top left; }
@@ -1236,7 +1339,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         .guide span { padding: 4px 7px; background: #10151deb; border-radius: 6px; }
         .guide::after { content: ""; height: 1.5px; flex: 1; background: currentColor; box-shadow: 0 1px 2px #17202d; }
         .guide.right { flex-direction: row-reverse; }
-        .map-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px clamp(15px, 2cqw, 32px); color: #c6d0dd; font-size: 14px; padding: 19px 12px; }
+        .map-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px clamp(15px, 2cqw, 32px); color: var(--primary-text-color, #c6d0dd); font-size: 14px; padding: 19px 12px; }
         .map-legend span { gap: 7px; }
         .map-legend i { width: 14px; height: 14px; border-radius: 3px; flex: none; }
         .map-legend .robot-key, .map-legend .margin-key { border-radius: 50%; border: 2px solid white; }
@@ -1291,7 +1394,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       <div class="wrap">
         <div class="topbar">
           <div class="toolbar">
-            <strong class="brand">${this._icon("zones")}Roborock Plus Zones</strong>
+            <strong class="brand"><ha-menu-button id="menu-button"></ha-menu-button>${this._icon("zones")}Roborock Plus Zones</strong>
             <div class="field">
               ${this._icon("robot")}
               <select id="vacuum-select" aria-label="机器人">
@@ -1299,9 +1402,9 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
               ${this._vacuumEntities
                 .map(
                   (entityId) =>
-                    `<option value="${entityId}" ${
+                    `<option value="${this._escape(entityId)}" ${
                       entityId === this._vacuumEntityId ? "selected" : ""
-                    }>${entityId}</option>`
+                    }>${this._escape(entityId)}</option>`
                 )
                 .join("")}
               </select>
@@ -1313,9 +1416,9 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
               ${this._sortedImageEntitiesForVacuum(this._vacuumEntityId)
                 .map(
                   (entityId) =>
-                    `<option value="${entityId}" ${
+                    `<option value="${this._escape(entityId)}" ${
                       entityId === this._imageEntityId ? "selected" : ""
-                    }>${entityId}</option>`
+                    }>${this._escape(entityId)}</option>`
                 )
                 .join("")}
               </select>
@@ -1355,8 +1458,8 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
                   }
                   ${this._doorSweepSvg(doorMap)}
                   ${
-                    this._legacyZoneExpanded && zoneSnapshot && this._draftRect
-                      ? `<rect x="${this._draftRect.x}" y="${this._draftRect.y}" width="${this._draftRect.width}" height="${this._draftRect.height}" fill="rgba(255,165,0,0.15)" stroke="#ff9900" stroke-width="2"></rect>`
+                    this._legacyZoneExpanded && zoneSnapshot
+                      ? `<rect id="draft-rect" width="0" height="0" fill="rgba(255,165,0,0.15)" stroke="#ff9900" stroke-width="2" pointer-events="none"></rect>`
                       : ""
                   }
                   ${
@@ -1377,6 +1480,13 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       </div>
     `;
 
+    this._syncMenu();
+    if (this._draftRect) this._paintDraft();
+    for (const id of ["vacuum-select", "image-select", "door-lateral-offset"]) {
+      this.shadowRoot.getElementById(id)?.addEventListener("blur", () => {
+        if (this._renderPending) this._renderWhenIdle();
+      });
+    }
     // Keep painted pixels across HA pushes instead of waiting for another img load.
     const slot = this.shadowRoot.getElementById("overview-pixels");
     const cached = this._overview;
@@ -1437,7 +1547,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       });
     this.shadowRoot
       .getElementById("load-context")
-      ?.addEventListener("click", () => this._loadContext());
+      ?.addEventListener("click", () => this._sourceError ? this._loadEntitySources() : this._loadContext());
     this.shadowRoot
       .getElementById("save-zone")
       ?.addEventListener("click", () => this._saveDraft());
@@ -1497,7 +1607,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         this._physicalChecked = false;
         if (this._failedImageUrl !== imageUrl) {
           this._failedImageUrl = imageUrl;
-          this._render();
+          this._renderWhenIdle();
         }
       });
     }
@@ -1506,7 +1616,8 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       svg.addEventListener("pointerdown", (ev) => this._onPointerDown(ev));
       svg.addEventListener("pointermove", (ev) => this._onPointerMove(ev));
       svg.addEventListener("pointerup", (ev) => this._onPointerUp(ev));
-      svg.addEventListener("pointerleave", (ev) => this._onPointerUp(ev));
+      svg.addEventListener("pointercancel", (ev) => this._onPointerUp(ev));
+      svg.addEventListener("lostpointercapture", (ev) => this._onPointerUp(ev));
     }
     if (["physical-checked", "toggle-door-map-focus", "zone-overview", "load-context"].includes(activeId)) {
       this.shadowRoot.getElementById(activeId)?.focus({ preventScroll: true });

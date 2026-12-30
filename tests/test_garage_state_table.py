@@ -133,34 +133,17 @@ def test_a_return_opens_the_door():
     assert rig.calls == ['open']
 
 
-# --- row 4: mid-task at the dock with a closed door -> open it ---------------
+# A lost endpoint during a live dock visit cannot authorize a door movement.
 
 @pytest.mark.parametrize("state", ['charging', 'charging_complete', 'idle'])
-def test_a_docked_robot_with_a_live_task_gets_its_door_opened(state):
-    """The household closed the door while the robot was recharging.
-
-    The clean is still running and the robot will drive out again by itself. Leaving the
-    door shut would put it in the robot's path, so this is the one case where the
-    integration overrides a manual close.
-    """
+def test_mid_task_dock_with_closed_door_holds(state):
     rig = Rig(opened=False, task_active=True, state=state, docked=True)
     controller = rig.build()
     controller.task_in_progress = True
-
-    assert asyncio.run(controller.sequence_finished()) is False
-    assert rig.calls == ['open'], 'the robot needs a way out'
-    assert controller.open_confirmed() is True
-
-
-def test_the_reopened_door_is_not_closed_again_while_the_task_runs():
-    """Once reopened the door must stay open, not oscillate."""
-    rig = Rig(opened=False, task_active=True, state='charging', docked=True)
-    controller = rig.build()
-    controller.task_in_progress = True
-
     for _ in range(5):
-        asyncio.run(controller.sequence_finished())
-    assert rig.calls == ['open'], 'open once, then leave it alone'
+        assert asyncio.run(controller.sequence_finished()) is False
+        assert not rig.calls and not controller.open_confirmed()
+        assert controller.held_at_door and controller.last_error == 'dock_service_open_lost'
 
 
 def test_a_manual_open_mid_task_is_left_alone():
@@ -207,7 +190,8 @@ def test_a_docked_robot_whose_door_cannot_be_read_is_not_forced_open():
     controller.door_observation = broken
     assert asyncio.run(controller.sequence_finished()) is False
     assert rig.calls == []
-    assert controller.phase == 'blocked'
+    assert controller.held_at_door and controller.phase == 'held_at_door'
+    assert controller.last_error == 'dock_service_open_lost'
 
 
 # --- row 5: the task is over and the robot is home -> close ------------------

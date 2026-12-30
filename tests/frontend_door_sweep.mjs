@@ -283,7 +283,7 @@ assert.equal(loading._context.door_sweep.parked_candidate.id, 'newer', 'late res
 
 function listen(target) {
   const handlers = {};
-  target.shadowRoot.getElementById = (id) => ({ addEventListener: (event, fn) => { handlers[`${id}:${event}`] = fn; }, focus() {} });
+  target.shadowRoot.getElementById = (id) => ({ addEventListener: (event, fn) => { handlers[`${id}:${event}`] = fn; }, focus() {}, setAttribute() {} });
   target._render();
   return handlers;
 }
@@ -561,6 +561,184 @@ for (const mode of ['sweep', 'armed', 'locked']) {
   e._loadContext = async () => { read = true; };
   await e._confirmDoorSweep();
   assert.equal(read, true, 'an HA update during save must not cancel the subsequent reload');
+}
+
+// Replacing innerHTML detaches every old control and drops its focus and capture.
+// Record those effects using only the nodes emitted by the component.
+function mountedEditor(e = clearanceEditor()) {
+  const nodes = new Map();
+  let html = '', capture = null;
+  const get = id => nodes.get(id);
+  e.shadowRoot = {
+    getElementById: get,
+    get innerHTML() { return html; },
+    set innerHTML(markup) {
+      html = markup;
+      nodes.clear();
+      this.activeElement = capture = null;
+      for (const [tag, id] of markup.matchAll(/<[^<>]+?\sid="([^"]+)"[^<>]*>/g)) {
+        const handlers = {}, attributes = new Map();
+        nodes.set(id, {
+          id, disabled: /\sdisabled\b/.test(tag), open: /\sopen\b/.test(tag),
+          complete: true, naturalWidth: 200, naturalHeight: 100,
+          setAttribute(key, value) { attributes.set(key, String(value)); },
+          getAttribute(key) { return key === 'src' ? tag.match(/src="([^"]+)"/)?.[1] : attributes.get(key); },
+          setPointerCapture(pointerId) { capture = { node: this, pointerId }; },
+          hasPointerCapture(pointerId) { return capture?.node === this && capture.pointerId === pointerId; },
+          releasePointerCapture() { capture = null; },
+          addEventListener(type, fn) { handlers[type] = fn; },
+          focus() { e.shadowRoot.activeElement = this; },
+          fire(type, event = {}) { return handlers[type]({ type, target: this, currentTarget: this, preventDefault() {}, ...event }); },
+        });
+      }
+    },
+  };
+  e._loadedSources = true;
+  e._vacuumEntities = [e._vacuumEntityId];
+  e.narrow = true;
+  e.hass = { ...e._hass, states: { ...e._hass.states,
+    'vacuum.test': { state: 'docked', attributes: { exit_clearance: e._context.exit_clearance } },
+  }};
+  const push = updates => { e.hass = { ...e._hass, states: { ...e._hass.states, ...updates } }; };
+  return { e, get, push };
+}
+
+{
+  const { e, get, push } = mountedEditor();
+  const menu = get('menu-button'), select = get('vacuum-select');
+  assert.match(e.shadowRoot.innerHTML, /<ha-menu-button\b[^>]*id="menu-button"/, 'HA toolbar needs a menu');
+  assert.equal(menu.narrow, true, 'menu gets narrow before first render');
+  e.narrow = false;
+  assert.equal(menu.narrow, false, 'menu tracks layout changes');
+  assert.match(e.shadowRoot.innerHTML, /href="\/config\/integrations\/integration\/roborock_plus"/, 'settings link opens this integration');
+  for (const variable of ['primary-background-color', 'card-background-color', 'primary-text-color', 'divider-color']) {
+    assert.ok(e.shadowRoot.innerHTML.includes('var(--' + variable + ','), 'theme fallback for ' + variable);
+  }
+  const initial = structuredClone(e._hass.states);
+  push({ ...initial, 'sensor.other': { state: '1' }, 'image.other': { state: 'new' },
+    'vacuum.test': { ...initial['vacuum.test'], attributes: { ...initial['vacuum.test'].attributes, battery: 50 } } });
+  assert.equal(get('vacuum-select'), select, 'unrelated HA changes must preserve controls');
+  assert.equal(menu.hass, e._hass, 'menu gets fresh hass even without rendering');
+  for (const [id, key] of [['vacuum.test', 'state'], ['image.test', 'state'],
+    ['image.test', 'entity_picture'], ['image.test', 'entity_picture_local']]) {
+    const before = get('vacuum-select'), current = e._hass.states[id];
+    const delta = key === 'state' ? { state: 'idle' } : { attributes: { ...current.attributes, [key]: '/changed.png' } };
+    push({ [id]: { ...current, ...delta } });
+    assert.notEqual(get('vacuum-select'), before, 'selected change must refresh ' + id + '.' + key);
+  }
+  push({ 'image.new': { attributes: {} } });
+  assert.match(e.shadowRoot.innerHTML, /value="image.new"/, 'new image joins picker');
+  e._hass.callWS = async () => ({ 'vacuum.new': { domain: 'roborock_plus' }, 'vacuum.test': { domain: 'roborock_plus' } });
+  push({ 'vacuum.new': { attributes: {} } });
+  await new Promise(setImmediate);
+  assert.match(e.shadowRoot.innerHTML, /value="vacuum.new"/, 'new vacuum refreshes sources');
+}
+
+for (const id of ['door-lateral-offset', 'vacuum-select', 'image-select']) {
+  const { e, get, push } = mountedEditor();
+  const field = get(id);
+  assert.ok(field, 'missing control ' + id);
+  field.focus();
+  field.value = '-12';
+  push({ 'image.test': { state: 'fresh', attributes: {} } });
+  assert.equal(e.shadowRoot.activeElement, field, 'preserve focus on ' + id);
+  assert.equal(get(id).value, '-12', 'pending edits survive a push');
+  e.shadowRoot.activeElement = null;
+  field.fire('blur');
+  await Promise.resolve();
+  assert.notEqual(get(id), field, 'apply deferred changes after blur');
+}
+
+{
+  const { e, get } = mountedEditor();
+  const pending = deferred(), field = get('door-lateral-offset');
+  field.focus();
+  e._hass.callWS = () => pending.promise;
+  const earlier = e._loadEntitySources();
+  e._hass.callWS = async () => ({ 'vacuum.test': { domain: 'roborock_plus' } });
+  await e._loadEntitySources();
+  pending.reject(new Error('old source failure'));
+  await earlier;
+  assert.equal(e.shadowRoot.activeElement, field, 'background discovery preserves focus');
+  e.shadowRoot.activeElement = null;
+  field.fire('blur');
+  assert.doesNotMatch(e.shadowRoot.innerHTML, /old source failure/, 'stale discovery failure cannot hide current sources');
+}
+
+for (const change of ['exit', 'image.test', 'vacuum.test']) {
+  const { e, get, push } = mountedEditor();
+  e._physicalChecked = true;
+  get('image-select').focus();
+  if (change === 'exit') {
+    const exit = { ...e._context.exit_clearance, permitted: true };
+    push({ 'vacuum.test': { state: 'docked', attributes: { exit_clearance: exit } } });
+  } else {
+    const states = { ...e._hass.states };
+    delete states[change];
+    e.hass = { states, callWS: () => deferred().promise };
+  }
+  assert.equal(e._physicalChecked, false, 'immediate revocation while focused: ' + change);
+  assert.equal(e._canConfirmDoorSweep(), false, 'no stale confirmation');
+}
+
+{
+  const { e: zone } = zoneEditor();
+  delete zone._render;
+  const { e, get, push } = mountedEditor(zone);
+  const svg = get('editor-svg'), rect = get('draft-rect'), save = get('save-zone');
+  assert.ok(rect && save.disabled, 'empty draft and disabled save must exist before drag');
+  const point = { pointerId: 3, clientX: 50, clientY: 80 };
+  svg.fire('pointerdown', point);
+  assert.ok(svg.hasPointerCapture(3), 'keep pointer capture after press');
+  push({ 'image.test': { state: 'new', attributes: {} } });
+  svg.fire('pointermove', { ...point, clientX: 20, clientY: 30 });
+  svg.fire('pointermove', { ...point, pointerId: 7 });
+  assert.equal(get('editor-svg'), svg, 'drag must not replace the SVG');
+  assert.deepEqual(['x', 'y', 'width', 'height'].map(key => rect.getAttribute(key)),
+    ['20', '30', '30', '50'], 'move updates only the captured rectangle');
+  assert.ok(save.disabled, 'save waits for pointer release');
+  svg.fire('pointerup', point);
+  assert.ok(!svg.hasPointerCapture(3) && !get('save-zone').disabled, 'release enables saving a valid draft');
+  get('image-select').value = 'image.other';
+  get('image-select').fire('change');
+  assert.equal(e._draftRect, null, 'changing maps discards the drawn zone');
+}
+
+{
+  const { e: zone, calls } = zoneEditor();
+  delete zone._render;
+  zone._context.safe_zone = { min_x: '<unsafe>', max_x: 10, min_y: 20, max_y: 30 };
+  const { e, get } = mountedEditor(zone);
+  assert.match(e.shadowRoot.innerHTML, /&lt;unsafe&gt;/, 'escape zone coordinates');
+  const svg = get('editor-svg'), save = get('save-zone');
+  const press = { pointerId: 1, clientX: 10, clientY: 20 };
+  for (const end of ['pointercancel', 'lostpointercapture', 'pointerup']) {
+    svg.fire('pointerdown', press);
+    svg.fire('pointermove', { ...press, clientX: 50, clientY: 60 });
+    svg.fire(end, press);
+    assert.equal(get('editor-svg'), svg, 'no pending push means no redraw on release');
+    assert.equal(save.disabled, end !== 'pointerup', 'only a completed drag enables save: ' + end);
+    assert.equal(e._draftRect === null, end !== 'pointerup', 'discard interrupted drag: ' + end);
+  }
+  svg.fire('pointerdown', press);
+  svg.fire('pointermove', { ...press, clientX: 50, clientY: 60 });
+  assert.ok(save.disabled, 'new drag disables previous save');
+  await e._saveDraft();
+  await e._clearZone();
+  assert.equal(calls.length, 0, 'no writes during drag');
+}
+
+{
+  const e = new Editor();
+  e._hass = { states: {}, callWS: async () => { throw new Error('offline <failed>'); } };
+  await e._loadEntitySources();
+  assert.match(e.shadowRoot.innerHTML, /offline &lt;failed&gt;/, 'source failure is visible and escaped');
+  e._imageEntities = ['image.<unsafe>'];
+  e._vacuumEntities = ['vacuum.<unsafe>'];
+  e._canvasHeight = () => 0;
+  e._render();
+  assert.doesNotMatch(e.shadowRoot.innerHTML, /<unsafe>/, 'escape entity option values and text');
+  assert.doesNotMatch(e.shadowRoot.innerHTML, /--ratio:\s*(Infinity|NaN)/, 'zero image height has a safe ratio');
 }
 
 console.log('door sweep frontend tests passed');

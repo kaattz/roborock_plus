@@ -3,6 +3,7 @@ import ast
 import asyncio
 import math
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
@@ -88,6 +89,17 @@ def test_options_description_shows_both_intervals() -> None:
         assert "{current_map_interval}" in description, translation_file.name
 
 
+def parked_coordinator(duid):
+    now = datetime.now(timezone.utc)
+    status = dict(state="charging", in_cleaning=0, in_returning=0)
+    return SimpleNamespace(
+        duid=duid, device=SimpleNamespace(name=duid), last_update_success=True,
+        update_interval=timedelta(seconds=5),
+        properties_api=SimpleNamespace(status=SimpleNamespace(**status)),
+        garage_status_sample=dict(status, request_started_at=now, sampled_at=now),
+    )
+
+
 def _options_handler(options=None, robots=("robot-a",)):
     """Execute the actual OptionsFlow class with small native-form substitutes.
 
@@ -103,6 +115,11 @@ def _options_handler(options=None, robots=("robot-a",)):
         module = module_from_spec(spec)
         spec.loader.exec_module(module)
         scope.update(vars(module))
+    spec = spec_from_file_location("binding_guard", CONFIG_FLOW.parent / "garage_binding_guard.py")
+    guard = module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    scope["binding_blocker"] = guard.binding_blocker
+    scope["binding_changes_control"] = guard.binding_changes_control
     class Marker:
         def __init__(self, key, **kwargs):
             self.key = key
@@ -175,14 +192,18 @@ def _options_handler(options=None, robots=("robot-a",)):
     exec(compile(ast.fix_missing_locations(extract), str(CONFIG_FLOW), "exec"), scope)
     entry = SimpleNamespace(
         entry_id="entry-a", options=options or {}, data={},
-        runtime_data=SimpleNamespace(v1=[SimpleNamespace(duid=duid, device=SimpleNamespace(name=duid)) for duid in robots]),
+        runtime_data=SimpleNamespace(v1=[parked_coordinator(duid) for duid in robots]),
     )
+    def update(entry, *, options):
+        entry.options = options
+        return True
+
     handler = scope["RoborockOptionsFlowHandler"](entry)
     handler.config_entry = entry
     handler.hass = SimpleNamespace(
         config=SimpleNamespace(language="zh-Hans"),
-        states=SimpleNamespace(get=lambda _: None),
-        config_entries=SimpleNamespace(async_entries=lambda domain: [entry]),
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(state="closed", attributes={"supported_features": 3})),
+        config_entries=SimpleNamespace(async_entries=lambda domain: [entry], async_update_entry=update),
     )
     return handler
 
@@ -240,9 +261,11 @@ def test_native_garage_entry_preserves_combined_options_and_selects_current_v1()
     assert result["step_id"] == "garage_geometry"
     result = _submit_garage(handler, _valid_garage())
     assert result["type"] == "create_entry"
-    assert result["data"]["garage_control_version"] == 1
-    assert result["data"]["garage_bindings"]["robot-a"]["cover_entity_id"] == "cover.door"
-    assert result["data"]["drawables"] == {"path": True}
+    assert result["data"] is None
+    saved = handler.config_entry.options
+    assert saved["garage_control_version"] == 1
+    assert saved["garage_bindings"]["robot-a"]["cover_entity_id"] == "cover.door"
+    assert saved["drawables"] == {"path": True}
 
 
 def test_previous_options_submit_still_saves_in_one_page():
@@ -277,7 +300,8 @@ def test_option_flow_preserves_newer_journal_metadata(page):
     submitted = _normal_options() if page == "drawables" else {"safety_margin_mm": 75}
     result = asyncio.run(getattr(handler, f"async_step_{page}")(submitted))
     assert result["type"] == "create_entry"
-    assert result["data"]["garage_initialized_duids"] == ["robot-a", "robot-b"]
+    saved = handler.config_entry.options if page == "garage_geometry" else result["data"]
+    assert saved["garage_initialized_duids"] == ["robot-a", "robot-b"]
 
 
 def test_new_native_binding_has_no_implicit_sources_or_safety_durations():
@@ -297,7 +321,8 @@ def test_incomplete_draft_saves_but_cannot_be_enabled():
     handler = _options_handler()
     asyncio.run(handler.async_step_garage_select({"duid": "robot-a"}))
     result = _submit_garage(handler, {"enabled": False, "cover_entity_id": "cover.door"})
-    assert result["data"]["garage_bindings"]["robot-a"]["enabled"] is False
+    assert result["data"] is None
+    assert handler.config_entry.options["garage_bindings"]["robot-a"]["enabled"] is False
     result = _submit_garage(handler, {"enabled": True, "cover_entity_id": "cover.door"})
     assert result["type"] == "form"
     assert result["errors"]
@@ -312,7 +337,7 @@ def test_native_ui_accepts_after_exit_and_rejects_unsupported_duid_and_cover():
     value["task_door_mode"] = "after_exit"
     result = _submit_garage(handler, value)
     assert result["type"] == "create_entry"
-    assert result["data"]["garage_bindings"]["robot-a"]["task_door_mode"] == "after_exit"
+    assert handler.config_entry.options["garage_bindings"]["robot-a"]["task_door_mode"] == "after_exit"
     handler.hass.states.get = lambda _: SimpleNamespace(state="open", attributes={"supported_features": 4})
     result = _submit_garage(handler, _valid_garage())
     assert "unsupported_cover" in result["errors"].values()
@@ -406,7 +431,8 @@ def test_timed_source_skips_feedback_and_only_shows_estimate_timing():
             assert marker.default == {"travel_margin_seconds": 10, "operation_timeout_seconds": 90, "dock_settle_seconds": 5}[marker.key]
     values = {key: value for key, value in _valid_garage().items() if key in _page_keys(page)}
     result = asyncio.run(handler.async_step_garage_timing(values))
-    saved = result["data"]["garage_bindings"]["robot-a"]
+    assert result["data"] is None
+    saved = handler.config_entry.options["garage_bindings"]["robot-a"]
     assert "contact_settle_seconds" not in saved
     assert "position_settle_seconds" not in saved
 
@@ -446,7 +472,8 @@ def test_source_switch_and_reentry_preserve_inactive_hardware_values():
         "open_contact_state": "off", "close_contact_state": "on", "contact_settle_seconds": 2,
     }
     result = _submit_garage(handler, contact_values)
-    saved = result["data"]
+    assert result["data"] is None
+    saved = handler.config_entry.options
     changed = saved["garage_bindings"]["robot-a"]
     assert changed["open_travel_seconds"] == original["open_travel_seconds"]
     assert changed["close_travel_seconds"] == original["close_travel_seconds"]
@@ -457,7 +484,8 @@ def test_source_switch_and_reentry_preserve_inactive_hardware_values():
     defaults = {marker.key: marker.default for marker in page["data_schema"]}
     assert defaults["open_contact_state"] == "off"
     result = _submit_garage(again, _garage_basics())
-    restored = result["data"]["garage_bindings"]["robot-a"]
+    assert result["data"] is None
+    restored = again.config_entry.options["garage_bindings"]["robot-a"]
     assert restored["open_contact"] == "binary_sensor.open"
     assert restored["open_contact_state"] == "off"
     assert restored["contact_settle_seconds"] == 2
@@ -479,7 +507,7 @@ def test_invalid_retained_hidden_value_is_visible_and_can_be_corrected(field, in
     if page["type"] == "form":
         page = asyncio.run(handler.async_step_garage_timing({}))
     assert page["type"] == "create_entry"
-    assert page["data"]["garage_bindings"]["robot-a"][field] == corrected
+    assert handler.config_entry.options["garage_bindings"]["robot-a"][field] == corrected
 
 
 @pytest.mark.parametrize("field,invalid,reason", [
@@ -522,7 +550,8 @@ def test_geometry_save_preserves_hidden_hardware_and_saved_margin():
     assert page['step_id'] == 'garage_geometry'
     assert {m.key: m.default for m in page['data_schema']}['safety_margin_mm'] == 70
     result = asyncio.run(handler.async_step_garage_geometry({'parked_body_to_door_gap_mm': 500}))
-    saved = result['data']['garage_bindings']['robot-a']
+    assert result['data'] is None
+    saved = handler.config_entry.options['garage_bindings']['robot-a']
     for key, value in old.items():
         assert saved[key] == value
     assert saved['geometry_schema'] == 2
@@ -557,7 +586,7 @@ def test_new_geometry_binding_completes_missing_hardware_without_loop():
         if page['type'] == 'create_entry':
             break
     assert page['type'] == 'create_entry'
-    binding = page['data']['garage_bindings']['robot-a']
+    binding = handler.config_entry.options['garage_bindings']['robot-a']
     assert binding['geometry_schema'] == 2
     assert binding['parked_body_to_door_gap_mm'] == 500
 

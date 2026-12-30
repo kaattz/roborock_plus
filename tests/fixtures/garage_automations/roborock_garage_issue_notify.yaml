@@ -4,8 +4,12 @@ actions:
   - data:
       message: |-
         {% set reason = trigger.event.data.reason -%}
-        {% if reason == 'close_stop_unverified' %}无法确认柜门已停稳。柜门或扫地机可能仍在移动，请远离门口，切勿重复发送停止指令。
-        {% elif reason == 'pause_not_confirmed' %}扫地机未确认暂停，请远离门口并核实扫地机和柜门状态。
+        {% if reason == 'unmanaged_task' %}发现未受管清扫，柜门未确认全开。请留意机器人位置和返航。
+        {% elif reason in ['unmanaged_return', 'unmanaged_departure', 'dock_service_open_lost'] %}柜门未确认全开，正在请求保护暂停，尚未确认停稳。请远离门口。
+        {% elif reason == 'protective_pause_confirmed' %}已确认保护暂停。不会自动开门或恢复，请人工核实。
+        {% elif reason in ['garage_status_unavailable', 'garage_reload_blocked', 'garage_setup_failed'] %}柜门控制不可用，请核实扫地机和柜门状态，勿依赖自动防撞。
+        {% elif reason == 'close_stop_unverified' %}无法确认柜门已停稳。柜门或扫地机可能仍在移动，请远离门口，切勿重复发送停止指令。
+        {% elif reason == 'pause_not_confirmed' %}扫地机未确认暂停，可能仍在移动，柜门也可能未停稳。请远离门口并核实扫地机和柜门状态。
         {% elif reason == 'close_aborted_robot_approaching' %}关门时扫地机靠近门口或开始返航。请远离门口，确认柜门和扫地机是否停稳。
         {% elif reason == 'close_aborted_position_lost' %}关门时失去可靠的扫地机位置。请远离门口，确认柜门和扫地机是否停稳。
         {% elif reason == 'close_protection_unverified' %}无法核实柜门的制动和保持能力，请检查停门反馈。

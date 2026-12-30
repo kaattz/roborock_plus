@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 import voluptuous as vol
 
 from ha_native_garage import MemoryEntries
+from test_options_ui import parked_coordinator
 
 
 def test_native_suggestions_required_fields_and_screenshot_recovery():
@@ -21,7 +22,7 @@ def test_native_suggestions_required_fields_and_screenshot_recovery():
         with TemporaryDirectory() as directory:
             hass = HomeAssistant(directory)
             entry = NS(entry_id="memory-form", options={}, data={}, runtime_data=NS(
-                v1=[NS(duid="memory-robot", device=NS(name="Memory robot"))],
+                v1=[parked_coordinator("memory-robot")],
             ))
             hass.config_entries = MemoryEntries(entry)
             hass.states.async_set("cover.memory", "closed", {"supported_features": 3})
@@ -96,7 +97,8 @@ def test_native_suggestions_required_fields_and_screenshot_recovery():
             corrected = denied["data_schema"]({"operation_timeout_seconds": 90})
             saved = await flow.async_step_garage_timing(corrected)
             assert saved["type"] == "create_entry"
-            binding = saved["data"]["garage_bindings"]["memory-robot"]
+            assert saved["data"] is None
+            binding = entry.options["garage_bindings"]["memory-robot"]
             assert binding["open_travel_seconds"] == 35
             assert binding["operation_timeout_seconds"] == 90
             assert binding["close_contact_state"] == "off"

@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 import pytest
 import yaml
 
+from homeassistant.components.blueprint.schemas import BLUEPRINT_SCHEMA
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
@@ -42,6 +43,56 @@ def load_blueprint(window=5, interval=1):
 
     BlueprintLoader.add_constructor("!input", lambda loader, node: inputs[loader.construct_scalar(node)])
     return yaml.load(BLUEPRINT.read_text(encoding="utf-8"), Loader=BlueprintLoader)
+
+
+def test_native_blueprint_and_optional_notifications(tmp_path):
+    """Run all nine guarded blocks in sequence, including their real message templates."""
+    config = load_blueprint()
+    BLUEPRINT_SCHEMA(config)
+
+    def blocks(node):
+        if isinstance(node, list):
+            for step in node:
+                yield from blocks(step)
+        elif isinstance(node, dict):
+            if any("notify_script" in step.get("action", "") for step in node.get("then", [])):
+                yield node
+            for value in node.values():
+                yield from blocks(value)
+
+    async def exercise():
+        hass = HomeAssistant(str(tmp_path))
+        calls = []
+
+        async def broken_alert(call):
+            calls.append(call.data["title"])
+            raise HomeAssistantError("simulated notification failure")
+
+        async def after(call):
+            calls.append("after")
+
+        hass.services.async_register("script", "broken_alert", broken_alert)
+        hass.services.async_register("script", "after", after)
+        sequence = list(blocks(config["actions"]))
+        assert len(sequence) == 9
+        sequence.append({"action": "script.after"})
+        actions = await async_validate_actions_config(hass, cv.SCRIPT_SCHEMA(sequence))
+        script = Script(hass, actions, "Optional notifications", "automation", log_exceptions=False)
+        for value in (None, "", "   ", "script.broken_alert"):
+            calls.clear()
+            await script.async_run({
+                "notify_script": value, "notify_on_start": True, "notify_on_skip": True,
+                "vacuum_entity": "vacuum.memory_robot", "cleaning_mode": "仅扫地",
+                "status_entity": "", "task_active_entity": "", "mop_intensity_entity": "",
+                "device_entities_list": [], "area_label": "客厅", "clean_started": True,
+                "clean_minutes": 10, "occupied": False, "doors_shut": [], "busy": True,
+                "repeat": {"index": 1}, "max_attempts": 1, "retry_window": 1,
+                "unconfirmed": False, "presence_sensors": [], "door_sensors": [],
+            }, context=Context())
+            assert calls[-1:] == ["after"]
+            assert len(calls) == (10 if value == "script.broken_alert" else 1)
+
+    asyncio.run(exercise())
 
 
 def test_deadline_and_both_comparisons_use_native_numeric_values(monkeypatch):

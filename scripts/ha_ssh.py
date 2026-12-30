@@ -10,7 +10,6 @@ from contextlib import contextmanager
 
 import paramiko
 
-DEFAULT_HOST = "192.168.166.68"
 DEFAULT_USER = "hass"
 PASSWORD_ENV = "ROBOROCK_HA_PASSWORD"
 MISSING_PASSWORD_MESSAGE = (
@@ -22,13 +21,16 @@ MISSING_PASSWORD_MESSAGE = (
 
 def password() -> str:
     value = os.environ.get(PASSWORD_ENV)
-    if not value:
+    if not value or not value.strip():
         raise SystemExit(MISSING_PASSWORD_MESSAGE)
     return value
 
 
 def host() -> str:
-    return os.environ.get("ROBOROCK_HA_HOST", DEFAULT_HOST)
+    value = os.environ.get("ROBOROCK_HA_HOST")
+    if not value or not value.strip():
+        raise SystemExit("ROBOROCK_HA_HOST is required.")
+    return value.strip()
 
 
 def user() -> str:

@@ -1,6 +1,6 @@
 start_garage_cleaning_stage:
   name: Start protected cleaning stage
-  description: Runs one cleaning stage through the garage interlock and waits until it is finished, then returns the outcome. A stage counts as finished when the task is no longer active and the robot is back on its dock. The call blocks; a timeout is reported as a failure, not a success.
+  description: Runs one cleaning stage through the garage interlock and waits until it is finished, then returns the outcome. Success requires observed startup, stable idle docking and successful completion of any required door closing. The call blocks; a timeout is reported as a failure, not a success.
   target:
     entity:
       integration: roborock_plus
@@ -41,7 +41,7 @@ request_garage_open:
       domain: vacuum
 reset_garage_control:
   name: Recheck garage control
-  description: Rechecks garage control and clears recoverable faults or manual hold without moving the door or robot. Active tasks remain recorded.
+  description: Explicitly clear a hold only after stable idle charging, verified calibration or dock clearance, and two valid contacts confirming a stationary fully open or closed door. Does not move the door or robot.
   target:
     entity:
       integration: roborock_plus
@@ -104,8 +104,8 @@ preview_door_sweep:
           options: [parked_20_v1]
     image_snapshot_id:
       name: Candidate map snapshot
-      description: Exact immutable map snapshot loaded for this parked candidate. Old or missing snapshots cannot authorize a preview or confirmation.
-      required: true
+      description: Optional compatibility field. The server validates the current candidate and preview independently.
+      required: false
       selector:
         text: {}
     candidate_id:
@@ -148,8 +148,8 @@ confirm_door_sweep:
     strategy: *review_strategy
     image_snapshot_id:
       name: Candidate map snapshot
-      description: Exact immutable map snapshot loaded for this parked candidate. Old or missing snapshots cannot authorize a preview or confirmation.
-      required: true
+      description: Optional compatibility field. The server validates the current candidate and preview independently.
+      required: false
       selector:
         text: {}
     preview_revision:
@@ -159,8 +159,8 @@ confirm_door_sweep:
         text: {}
     draft_id:
       name: Server-provided placement draft
-      description: Identifies the exact candidate and door placement shown in the preview. Changing the placement or candidate invalidates this draft.
-      required: true
+      description: Optional compatibility field. The server validates the current candidate and preview independently.
+      required: false
       selector:
         text: {}
     image_entity_id:

@@ -53,7 +53,9 @@ def test_closing_has_coordinates_without_any_render(cleaning):
     assert c.garage_position_sample is None and not c.resolve_vacuum_position().trusted
 
 
-def test_slow_render_never_blocks_samples_and_only_latest_pending_runs(cleaning):
+def test_slow_render_never_blocks_samples_and_only_latest_pending_runs(cleaning, monkeypatch):
+    clock = [0.]
+    monkeypatch.setattr(integration, "perf_counter", lambda: clock[0])
     h, c = cleaning, cleaning.coordinator
     started, allow = asyncio.Event(), asyncio.Event()
     renders = []
@@ -76,6 +78,7 @@ def test_slow_render_never_blocks_samples_and_only_latest_pending_runs(cleaning)
             assert c.garage_position_sample.x == x
         latest = c.garage_position_sample
         assert renders == [reply()]
+        clock[0] = 5
         allow.set()
         await asyncio.wait_for(c._render_task, 1)
         assert renders == [reply(), reply(170)]
@@ -263,7 +266,8 @@ def test_renderer_cannot_resurrect_or_revoke_a_position(cleaning, monkeypatch, e
             assert c._render_task.cancelled()
         release.set()
         await asyncio.gather(c._render_task, return_exceptions=True)
-        assert c.live_map_frame is None and not h.signals
+        assert c.live_map_frame is None
+        assert h.signals == [(c.hass, integration.live_position_signal(c.duid))]
         if event == "floor_aba":
             assert c.garage_position_sample is None
         elif event != "shutdown":

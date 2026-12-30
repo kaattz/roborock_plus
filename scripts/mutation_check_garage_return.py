@@ -20,7 +20,8 @@ DOOR = COMPONENT / "garage_door.py"
 RUNTIME = COMPONENT / "garage_runtime.py"
 TESTS = ["tests/test_garage_resume_recheck.py", "tests/test_garage_return_trip.py",
          "tests/test_garage_charge_command.py", "tests/test_garage_door_rules.py"]
-TEST_HELPERS = ["tests/garage_pkg_loader.py", "tests/garage_verified.py"]
+TEST_HELPERS = ["tests/garage_pkg_loader.py", "tests/garage_verified.py",
+                "tests/test_garage_stage_service.py", "tests/test_garage_runtime_behaviour.py"]
 TIMEOUT_SECONDS = 120
 
 # Each replacement must match exactly once. When two guards independently

@@ -1,9 +1,16 @@
 {
-  "title": "Roborock Plus",
   "config": {
     "error": {
       "garage_guard_missing_config": "请选择柜门实体，或者关闭柜门保护。",
-      "invalid_url_format": "URL 必须以 http:// 或 https:// 开头，并且包含有效的主机名。"
+      "invalid_url_format": "URL 必须以 http:// 或 https:// 开头，并且包含有效的主机名。",
+      "invalid_code": "验证码错误，请检查后重试。",
+      "invalid_email": "找不到与该邮箱关联的账号，请检查后重试。",
+      "invalid_email_format": "邮箱格式有误，请检查后重试。",
+      "invalid_email_or_region": "该邮箱未关联账号，或该账号不在所选地区。",
+      "too_frequent_code_requests": "验证码请求过于频繁，请稍后重试。",
+      "unknown": "发生未知错误。",
+      "unknown_roborock": "石头服务出现未知异常，请查看日志。",
+      "unknown_url": "无法确定石头账号的服务器地址，请查看日志。"
     },
     "step": {
       "custom_url": {
@@ -17,9 +24,34 @@
       },
       "user": {
         "data_description": {
-          "region": "你的 Roborock 账号在 App 中注册的服务器区域。除非遇到问题，否则推荐 Auto。选择 Manual 可以把 Roborock Plus 指向自建服务器。"
-        }
+          "region": "你的 Roborock 账号在 App 中注册的服务器区域。除非遇到问题，否则推荐 Auto。选择 Manual 可以把 Roborock Plus 指向自建服务器。",
+          "username": "登录石头应用时使用的邮箱地址。"
+        },
+        "data": {
+          "region": "石头服务器地区",
+          "username": "邮箱"
+        },
+        "description": "请输入石头账号的邮箱地址以配置 Roborock Plus。"
+      },
+      "code": {
+        "data": {
+          "code": "验证码"
+        },
+        "data_description": {
+          "code": "发送到你邮箱的验证码。"
+        },
+        "description": "请输入邮箱收到的验证码。"
+      },
+      "reauth_confirm": {
+        "description": "Roborock Plus 需要重新验证你的账号。",
+        "title": "重新认证"
       }
+    },
+    "abort": {
+      "already_configured": "此设备已配置。",
+      "already_configured_account": "该账号已配置。",
+      "reauth_successful": "重新认证成功。",
+      "wrong_account": "账号不匹配，请使用原账号重新认证。"
     }
   },
   "entity": {
@@ -31,7 +63,11 @@
         "name": "清洁液"
       },
       "detergent_empty": {
-        "name": "洗涤剂"
+        "name": "洗涤剂",
+        "state": {
+          "off": "有余量",
+          "on": "已用完"
+        }
       },
       "dirty_box_full": {
         "name": "污水箱"
@@ -49,7 +85,11 @@
         "name": "拖布烘干"
       },
       "softener_empty": {
-        "name": "柔顺剂"
+        "name": "柔顺剂",
+        "state": {
+          "off": "有余量",
+          "on": "已用完"
+        }
       },
       "water_box_attached": {
         "name": "附有水箱"
@@ -81,22 +121,17 @@
           "phase": {
             "name": "车库阶段",
             "state": {
-              "disabled": "未启用",
-              "recovering": "正在核对恢复状态",
               "idle": "空闲",
               "opening": "正在开门",
-              "awaiting_start": "等待机器人开始动作",
-              "task_open": "任务进行中，保持开门",
-              "outside_closed": "机器人在外，门已关闭",
-              "returning": "正在返回基站",
-              "docked_intermission": "任务未结束，中途停靠",
+              "outside": "门已开，可通行",
               "closing": "正在关门",
-              "waiting_close_permission": "等待家庭关门许可",
-              "blocked": "故障阻塞",
-              "manual_hold": "人工接管保持",
-              "pausing_return": "正在暂停返航并等待确认",
-              "return_opening": "返航已暂停，正在开门",
-              "resuming_return": "门已全开，恢复同一返航"
+              "closed_outside": "机器人已在外，门已关",
+              "pausing_return": "返航中暂停，准备开门",
+              "resuming_return": "门已开，继续返航",
+              "pausing_exit": "出区后暂停，准备关门",
+              "controlled_exit": "受控出库中",
+              "blocked": "已阻止通行",
+              "held_at_door": "已锁止，等待现场处理"
             }
           },
           "reason": {
@@ -164,22 +199,17 @@
           "phase": {
             "name": "车库阶段",
             "state": {
-              "disabled": "未启用",
-              "recovering": "正在核对恢复状态",
               "idle": "空闲",
               "opening": "正在开门",
-              "awaiting_start": "等待机器人开始动作",
-              "task_open": "任务进行中，保持开门",
-              "outside_closed": "机器人在外，门已关闭",
-              "returning": "正在返回基站",
-              "docked_intermission": "任务未结束，中途停靠",
+              "outside": "门已开，可通行",
               "closing": "正在关门",
-              "waiting_close_permission": "等待家庭关门许可",
-              "blocked": "故障阻塞",
-              "manual_hold": "人工接管保持",
-              "pausing_return": "正在暂停返航并等待确认",
-              "return_opening": "返航已暂停，正在开门",
-              "resuming_return": "门已全开，恢复同一返航"
+              "closed_outside": "机器人已在外，门已关",
+              "pausing_return": "返航中暂停，准备开门",
+              "resuming_return": "门已开，继续返航",
+              "pausing_exit": "出区后暂停，准备关门",
+              "controlled_exit": "受控出库中",
+              "blocked": "已阻止通行",
+              "held_at_door": "已锁止，等待现场处理"
             }
           },
           "reason": {
@@ -247,22 +277,17 @@
           "phase": {
             "name": "车库阶段",
             "state": {
-              "disabled": "未启用",
-              "recovering": "正在核对恢复状态",
               "idle": "空闲",
               "opening": "正在开门",
-              "awaiting_start": "等待机器人开始动作",
-              "task_open": "任务进行中，保持开门",
-              "outside_closed": "机器人在外，门已关闭",
-              "returning": "正在返回基站",
-              "docked_intermission": "任务未结束，中途停靠",
+              "outside": "门已开，可通行",
               "closing": "正在关门",
-              "waiting_close_permission": "等待家庭关门许可",
-              "blocked": "故障阻塞",
-              "manual_hold": "人工接管保持",
-              "pausing_return": "正在暂停返航并等待确认",
-              "return_opening": "返航已暂停，正在开门",
-              "resuming_return": "门已全开，恢复同一返航"
+              "closed_outside": "机器人已在外，门已关",
+              "pausing_return": "返航中暂停，准备开门",
+              "resuming_return": "门已开，继续返航",
+              "pausing_exit": "出区后暂停，准备关门",
+              "controlled_exit": "受控出库中",
+              "blocked": "已阻止通行",
+              "held_at_door": "已锁止，等待现场处理"
             }
           },
           "reason": {
@@ -330,23 +355,17 @@
           "phase": {
             "name": "车库阶段",
             "state": {
-              "disabled": "未启用",
-              "recovering": "正在核对恢复状态",
               "idle": "空闲",
               "opening": "正在开门",
-              "awaiting_start": "等待机器人开始动作",
-              "task_open": "任务进行中，保持开门",
-              "outside_closed": "机器人在外，门已关闭",
-              "returning": "正在返回基站",
-              "docked_intermission": "任务未结束，中途停靠",
+              "outside": "门已开，可通行",
               "closing": "正在关门",
-              "waiting_close_permission": "等待家庭关门许可",
-              "blocked": "故障阻塞",
-              "manual_hold": "人工接管保持",
-              "pausing_return": "正在暂停返航并等待确认",
-              "return_opening": "返航已暂停，正在开门",
-              "resuming_return": "门已全开，恢复同一返航",
-              "held_at_door": "返航已暂停，等待现场处理"
+              "closed_outside": "机器人已在外，门已关",
+              "pausing_return": "返航中暂停，准备开门",
+              "resuming_return": "门已开，继续返航",
+              "pausing_exit": "出区后暂停，准备关门",
+              "controlled_exit": "受控出库中",
+              "blocked": "已阻止通行",
+              "held_at_door": "已锁止，等待现场处理"
             }
           },
           "reason": {
@@ -475,10 +494,23 @@
         }
       },
       "detergent_type": {
-        "name": "洗涤剂类型"
+        "name": "洗涤剂类型",
+        "state": {
+          "empty": "已用完",
+          "high": "高",
+          "low": "低",
+          "medium": "中"
+        }
       },
       "drying_mode": {
-        "name": "烘干模式"
+        "name": "烘干模式",
+        "state": {
+          "iron": "熨烫干",
+          "none": "不烘干",
+          "quick": "快速烘干",
+          "store": "储藏干",
+          "time_dry": "定时烘干"
+        }
       },
       "dust_collection_mode": {
         "name": "集尘模式",
@@ -490,7 +522,17 @@
         }
       },
       "mode": {
-        "name": "运行模式"
+        "name": "运行模式",
+        "state": {
+          "drain": "排水",
+          "dry": "烘干",
+          "heavy": "强力洗",
+          "pre_wash": "预洗",
+          "rinse_spin": "漂洗加脱水",
+          "spin": "脱水",
+          "wash": "洗涤",
+          "wash_and_dry": "洗烘"
+        }
       },
       "mop_intensity": {
         "name": "拖地强度",
@@ -525,33 +567,143 @@
         }
       },
       "program": {
-        "name": "洗涤程序"
+        "name": "洗涤程序",
+        "state": {
+          "air_refresh": "空气洗",
+          "anti_allergen": "去除过敏原",
+          "anti_mites": "除螨",
+          "baby_care": "婴童洗护",
+          "bedding": "床上用品",
+          "boiling_wash": "高温煮洗",
+          "bra": "文胸",
+          "cotton_linen": "棉麻",
+          "custom": "自定义",
+          "down": "羽绒",
+          "down_clean": "羽绒清洗",
+          "exo_40_60": "Exo 40/60 洗涤",
+          "gentle": "轻柔洗",
+          "intensive": "加强洗",
+          "new_clothes": "新衣洗",
+          "night": "夜间洗",
+          "panties": "内裤",
+          "quick": "快洗",
+          "rinse_and_spin": "漂洗加脱水",
+          "sanitize": "除菌",
+          "season": "换季洗",
+          "shirts": "衬衫",
+          "silk": "真丝",
+          "socks": "袜子",
+          "sportswear": "运动服",
+          "stain_removal": "去渍洗",
+          "standard": "标准洗",
+          "synthetics": "化纤",
+          "t_shirts": "T 恤",
+          "towels": "毛巾",
+          "twenty_c": "20°C 洗涤",
+          "underwear": "内衣",
+          "warming": "暖衣",
+          "wool": "羊毛"
+        }
       },
       "rinse_times": {
-        "name": "漂洗次数"
+        "name": "漂洗次数",
+        "state": {
+          "high": "4 次",
+          "low": "2 次",
+          "max": "5 次",
+          "mid": "3 次",
+          "min": "1 次",
+          "none": "默认"
+        }
       },
       "selected_map": {
         "name": "所选地图"
       },
       "softener_type": {
-        "name": "柔顺剂类型"
+        "name": "柔顺剂类型",
+        "state": {
+          "empty": "已用完",
+          "high": "高",
+          "low": "低",
+          "medium": "中"
+        }
       },
       "spin_level": {
-        "name": "脱水档位"
+        "name": "脱水档位",
+        "state": {
+          "high": "1000 转/分钟",
+          "max": "1400 转/分钟",
+          "mid": "800 转/分钟",
+          "none": "默认",
+          "very_high": "1200 转/分钟",
+          "very_low": "600 转/分钟"
+        }
       },
       "temperature": {
-        "name": "水温"
+        "name": "水温",
+        "state": {
+          "30": "30°C",
+          "40": "40°C",
+          "60": "60°C",
+          "90": "90°C",
+          "auto": "自动",
+          "cold": "冷水"
+        }
       },
       "water_flow": {
-        "name": "水流量"
+        "name": "水流量",
+        "state": {
+          "high": "高",
+          "low": "低",
+          "medium": "中"
+        }
       }
     },
     "sensor": {
       "a01_error": {
-        "name": "错误"
+        "name": "错误",
+        "state": {
+          "battery_temperature_protection": "电池温度保护",
+          "battery_temperature_protection_2": "电池温度保护",
+          "battery_temperature_protection_e0": "温度保护",
+          "battery_under_10": "电量低于 10%",
+          "clean_head_entangled": "清洁头被缠绕",
+          "clean_head_too_hot": "清洁头过热",
+          "clean_tank_empty": "清水箱缺水",
+          "cleaning_head_blocked": "清洁头堵塞",
+          "dirty_charging_contacts": "请清洁充电触点",
+          "dirty_tank_full": "污水箱已满",
+          "fan_protection_e4": "风机保护",
+          "fan_protection_e5": "风机保护",
+          "fan_protection_e9": "风机保护",
+          "low_battery": "电量低",
+          "none": "无故障",
+          "power_adapter_error": "电源适配器异常",
+          "temperature_protection": "温度保护",
+          "water_level_sensor_stuck": "水位传感器卡住"
+        }
       },
       "a01_status": {
-        "name": "状态"
+        "name": "状态",
+        "state": {
+          "charging": "充电中",
+          "drying": "烘干中",
+          "dusting_mode": "除尘模式",
+          "fetch_failed": "获取失败",
+          "fetching": "获取中",
+          "mop_washing": "清洗拖布中",
+          "mop_washing_paused": "已暂停清洗拖布",
+          "ready": "就绪",
+          "reserving": "预约中",
+          "self_clean_cleaning": "自清洁中",
+          "self_clean_deep_cleaning": "深度自清洁中",
+          "self_clean_dehydrating": "自清洁烘干中",
+          "self_clean_rinsing": "自清洁冲洗中",
+          "unknown": "未知",
+          "updating": "更新中",
+          "ventilating": "通风中",
+          "washing": "清洗中"
+        }
       },
       "brush_remaining": {
         "name": "滚刷剩余时间"
@@ -575,7 +727,16 @@
         "name": "当前房间"
       },
       "dock_error": {
-        "name": "基站错误"
+        "name": "基站错误",
+        "state": {
+          "cleaning_tank_full_or_blocked": "清洗槽已满或堵塞",
+          "dirty_tank_latch_open": "污水箱卡扣未扣紧",
+          "duct_blockage": "风道堵塞",
+          "no_dustbin": "未安装尘盒",
+          "ok": "正常",
+          "waste_water_tank_full": "污水箱已满",
+          "water_empty": "缺水"
+        }
       },
       "filter_life": {
         "name": "滤网使用时间"
@@ -602,7 +763,20 @@
         "name": "拖布剩余时间"
       },
       "q7_status": {
-        "name": "状态"
+        "name": "状态",
+        "state": {
+          "charging": "充电中",
+          "docking": "与基站对接中",
+          "mop_airdrying": "拖布风干中",
+          "mop_cleaning": "清洗拖布中",
+          "moping": "拖地中",
+          "paused": "已暂停",
+          "sleeping": "休眠中",
+          "sweep_moping": "扫拖中",
+          "sweep_moping_2": "扫拖中",
+          "updating": "更新中",
+          "waiting_for_orders": "等待指令"
+        }
       },
       "sensor_life": {
         "name": "传感器使用时间"
@@ -617,7 +791,47 @@
         "name": "边刷剩余时间"
       },
       "status": {
-        "name": "状态"
+        "name": "状态",
+        "state": {
+          "air_drying_stopping": "正在停止风干",
+          "attaching_the_mop": "安装拖布中",
+          "charger_disconnected": "充电座已断开连接",
+          "charging": "充电中",
+          "charging_complete": "充电完成",
+          "charging_problem": "充电异常",
+          "cleaning": "清扫中",
+          "detaching_the_mop": "拆卸拖布中",
+          "device_offline": "设备离线",
+          "docking": "与基站对接中",
+          "egg_attack": "丘比特模式",
+          "emptying_the_bin": "集尘中",
+          "error": "故障",
+          "going_to_target": "前往目标点",
+          "going_to_wash_the_mop": "前往清洗拖布",
+          "idle": "空闲",
+          "locked": "已锁定",
+          "manual_mode": "手动模式",
+          "mapping": "建图中",
+          "mopping": "拖地中",
+          "paused": "已暂停",
+          "relocating": "重新定位中",
+          "remote_control_active": "遥控中",
+          "returning_home": "返回基站中",
+          "saving_map": "保存地图中",
+          "segment_cleaning": "按房间清扫中",
+          "shutting_down": "关机中",
+          "sleeping": "休眠中",
+          "spot_cleaning": "局部清扫中",
+          "starting": "启动中",
+          "sweep_and_mop": "扫拖中",
+          "sweeping": "扫地中",
+          "transitioning": "切换中",
+          "unknown": "未知",
+          "updating": "更新中",
+          "waiting_to_charge": "等待充电",
+          "washing_the_mop": "清洗拖布中",
+          "zoned_cleaning": "划区清扫中"
+        }
       },
       "strainer_time_left": {
         "name": "滤水器剩余时间"
@@ -635,37 +849,120 @@
         "name": "总清扫时间"
       },
       "vacuum_error": {
-        "name": "吸尘出错"
+        "name": "吸尘出错",
+        "state": {
+          "audio_error": "音频异常",
+          "battery_error": "电池异常",
+          "bumper_stuck": "碰撞缓冲器卡住",
+          "cannot_cross_carpet": "无法越过地毯",
+          "charging_error": "充电异常",
+          "check_clean_carouse": "请检查清洗转盘",
+          "clean_carousel_exception": "清洗转盘异常",
+          "clean_carousel_water_full": "清洗转盘积水已满",
+          "clear_brush_exception": "请检查滤水器是否安装正确",
+          "clear_brush_exception_2": "定位按钮异常",
+          "clear_water_box_exception": "清水箱缺水",
+          "clear_water_box_hoare": "请检查清水箱",
+          "cliff_sensor_error": "悬崖传感器异常",
+          "collect_dust_error_3": "请清洁自动集尘基站",
+          "collect_dust_error_4": "自动集尘基站电压异常",
+          "compass_error": "检测到强磁场",
+          "dirty_water_box_hoare": "请检查污水箱",
+          "dock": "基站未接通电源",
+          "dock_locator_error": "基站定位器异常",
+          "drain_water_exception": "排水异常",
+          "fan_error": "风机异常",
+          "filter_blocked": "滤网堵塞",
+          "filter_screen_exception": "请清洁基站滤水器",
+          "internal_error": "内部错误",
+          "invisible_wall_detected": "检测到虚拟墙",
+          "lidar_blocked": "激光雷达被遮挡",
+          "light_touch": "沿墙传感器异常",
+          "low_battery": "电量低",
+          "main_brush_jammed": "主刷卡住",
+          "mopping_roller_1": "清洗滚筒可能卡住",
+          "mopping_roller_2": "清洗滚筒可能卡住",
+          "mopping_roller_error_2": "清洗滚筒未降到位",
+          "no_dustbin": "未安装尘盒",
+          "nogo_zone_detected": "检测到禁区",
+          "none": "无故障",
+          "optical_flow_sensor_dirt": "光流传感器脏污",
+          "return_to_dock_fail": "返回基站失败",
+          "robot_on_carpet": "机器人位于地毯上",
+          "robot_tilted": "机器人倾斜",
+          "robot_trapped": "机器人被困",
+          "side_brush_error": "边刷异常",
+          "side_brush_jammed": "边刷卡住",
+          "sink_strainer_hoare": "请重新安装滤水器",
+          "strainer_error": "滤网潮湿或堵塞",
+          "temperature_protection": "主机温度保护",
+          "up_water_exception": "供水异常",
+          "vertical_bumper_pressed": "顶部缓冲器被按下",
+          "vibrarise_jammed": "振动升降拖布模块卡住",
+          "visual_sensor": "摄像头异常",
+          "wall_sensor_dirty": "沿墙传感器脏污",
+          "water_carriage_drop": "水箱托架脱落",
+          "wheels_jammed": "驱动轮卡住",
+          "wheels_suspended": "驱动轮悬空"
+        }
       },
       "washing_left": {
         "name": "剩余洗涤时间"
       },
       "zeo_error": {
-        "name": "错误"
+        "name": "错误",
+        "state": {
+          "communication_error": "通信异常",
+          "door_lock_error": "门锁异常",
+          "drain_error": "排水异常",
+          "drying_error": "烘干异常，请检查进风口温度传感器",
+          "drying_error_e_12": "烘干异常，请检查出风口温度传感器",
+          "drying_error_e_13": "烘干异常 E13",
+          "drying_error_e_14": "烘干异常，请检查冷凝器入口温度传感器",
+          "drying_error_e_15": "烘干异常，请检查加热元件或转盘",
+          "drying_error_e_16": "烘干异常，请检查烘干风机",
+          "drying_error_restart": "烘干异常，请重启洗衣机",
+          "drying_error_water_flow": "烘干异常，请检查水流",
+          "heating_error": "加热异常",
+          "inverter_error": "变频器异常",
+          "none": "无故障",
+          "refill_error": "补水异常",
+          "spin_error": "请重新摆放衣物",
+          "temperature_error": "温度异常",
+          "water_level_error": "水位异常"
+        }
       },
       "zeo_state": {
-        "name": "状态"
+        "name": "状态",
+        "state": {
+          "aftercare": "洗后护理中",
+          "cooling": "冷却中",
+          "done": "已完成",
+          "drying": "烘干中",
+          "rinsing": "漂洗中",
+          "soaking": "浸泡中",
+          "spinning": "脱水中",
+          "standby": "待机",
+          "under_delay_start": "预约启动中",
+          "waiting_for_aftercare": "等待洗后护理",
+          "washing": "洗涤中",
+          "weighing": "称重中"
+        }
       },
       "garage_phase": {
         "name": "车库控制阶段",
         "state": {
-          "disabled": "未启用",
-          "recovering": "正在核对恢复状态",
           "idle": "空闲",
           "opening": "正在开门",
-          "awaiting_start": "等待机器人开始动作",
-          "task_open": "任务进行中，保持开门",
-          "outside_closed": "机器人在外，门已关闭",
-          "returning": "正在返回基站",
-          "docked_intermission": "任务未结束，中途停靠",
+          "outside": "门已开，可通行",
           "closing": "正在关门",
-          "waiting_close_permission": "等待家庭关门许可",
-          "blocked": "故障阻塞",
-          "manual_hold": "人工接管保持",
-          "pausing_return": "正在暂停返航并等待确认",
-          "return_opening": "返航已暂停，正在开门",
-          "resuming_return": "门已全开，恢复同一返航",
-          "held_at_door": "返航已暂停，等待现场处理"
+          "closed_outside": "机器人已在外，门已关",
+          "pausing_return": "返航中暂停，准备开门",
+          "resuming_return": "门已开，继续返航",
+          "pausing_exit": "出区后暂停，准备关门",
+          "controlled_exit": "受控出库中",
+          "blocked": "已阻止通行",
+          "held_at_door": "已锁止，等待现场处理"
         },
         "state_attributes": {
           "session_id": {
@@ -686,8 +983,8 @@
               "resuming_return": "门已开，继续返航",
               "pausing_exit": "出区后暂停，准备关门",
               "controlled_exit": "受控出库中",
-              "blocked": "门反馈不可用",
-              "held_at_door": "返航已暂停，等待现场处理"
+              "blocked": "已阻止通行",
+              "held_at_door": "已锁止，等待现场处理"
             }
           },
           "reason": {
@@ -805,6 +1102,30 @@
       "off_peak_start": {
         "name": "错峰开始"
       }
+    },
+    "vacuum": {
+      "roborock_plus": {
+        "state_attributes": {
+          "fan_speed": {
+            "state": {
+              "auto": "自动",
+              "balanced": "均衡",
+              "custom": "自定义",
+              "gentle": "轻柔",
+              "max": "最大",
+              "max_plus": "超强",
+              "medium": "中等",
+              "off": "关闭",
+              "off_raise_main_brush": "关闭（主刷抬起）",
+              "quiet": "安静",
+              "silent": "静音",
+              "smart_mode": "智能托管",
+              "standard": "标准",
+              "turbo": "强力"
+            }
+          }
+        }
+      }
     }
   },
   "exceptions": {
@@ -840,6 +1161,60 @@
     },
     "invalid_parked_position": {
       "message": "原始停靠机身坐标无效，请重新读取；不能用基站标记代替。"
+    },
+    "button_press_failed": {
+      "message": "按下按钮失败。"
+    },
+    "command_failed": {
+      "message": "调用 {command} 时出错。"
+    },
+    "home_data_fail": {
+      "message": "无法获取石头家庭数据。"
+    },
+    "invalid_command": {
+      "message": "无效命令 {command}。"
+    },
+    "invalid_credentials": {
+      "message": "登录凭据无效。"
+    },
+    "invalid_fan_speed": {
+      "message": "无效的吸力档位 {fan_speed}。"
+    },
+    "invalid_user_agreement": {
+      "message": "请打开石头应用，重新接受用户协议。"
+    },
+    "map_failure": {
+      "message": "生成地图时出错。"
+    },
+    "mqtt_unauthorized": {
+      "message": "石头 MQTT 服务器因请求过于频繁或凭据无效而拒绝连接。请重新认证，或稍后重载集成。"
+    },
+    "no_coordinators": {
+      "message": "所有设备均未能完成初始化。"
+    },
+    "no_user_agreement": {
+      "message": "用户协议尚未生效。请打开石头应用并接受协议。"
+    },
+    "position_not_found": {
+      "message": "未找到机器人的位置。"
+    },
+    "request_fail": {
+      "message": "请求数据失败。"
+    },
+    "resume_not_available": {
+      "message": "没有可继续的暂停任务。"
+    },
+    "segment_id_parse_error": {
+      "message": "房间 ID 格式无效（{segment_id}）。"
+    },
+    "select_option_failed": {
+      "message": "无法设置所选选项。"
+    },
+    "update_data_fail": {
+      "message": "更新数据失败。"
+    },
+    "update_options_failed": {
+      "message": "更新石头设备选项失败。"
     }
   },
   "options": {
@@ -904,9 +1279,6 @@
           "zones": "在地图上显示区域。"
         },
         "description": "选择是否继续配置车库；其余选项按运行监测和地图显示分组。数字项为必填，缺失或无效时会指出字段名称。\n\n当前状态轮询：{current_interval} 秒；危险区坐标轮询：{current_map_interval} 秒。",
-        "error": {
-          "garage_guard_missing_config": "请选择柜门实体，或者关闭柜门保护。"
-        },
         "title": "Roborock Plus 选项",
         "sections": {
           "monitoring": {
@@ -1035,7 +1407,7 @@
       },
       "garage_timing": {
         "title": "时长和安全确认",
-        "description": "通常只需填写实测开门或关门时间，其他辅助参数已填建议值，可按实际情况修改。星号项必须填写，原有值不会被覆盖。两个确认框请核实后手动勾选。未选来源的旧参数会保留；离线反馈不能产生通行许可。 回程先确认暂停，再主动读取一次地图；按设计假设将该次响应中的坐标视为最终停止位置，这不是已验证的固件保证。读取失败或坐标无效（position_unverifiable）、位于门扇危险区时保持暂停。",
+        "description": "通常只需填写实测开门或关门时间，其他辅助参数已填建议值，可按实际情况修改。星号项必须填写，原有值不会被覆盖。两个确认框请核实后手动勾选。未选来源的旧参数会保留；离线反馈不能产生通行许可。 回程先确认暂停，再主动读取一次地图；按设计假设将该次响应中的坐标视为最终停止位置，这不是已验证的固件保证。读取失败或坐标无效（position_unverifiable）、位于门扇危险区时保持暂停。\n\n{exit_from_dock}",
         "data": {
           "open_travel_seconds": "完整开门时间",
           "close_travel_seconds": "完整关门时间",
@@ -1065,9 +1437,6 @@
           "controlled_exit_timeout_seconds": "等待到达目标点的最长时间。是否到达按坐标判定，不靠这个超时。",
           "controlled_exit_direction": "机器人从柜子出来的方向。「自动」= 从充电座指向危险区中心的方向；觉得不对就手动选一个轴。",
           "controlled_exit_distance_mm": "已配置柜门时，沿标定方向从防撞范围最外沿计算。范围已包含机身半径和安全余量。未配置柜门时沿用原危险区边界。"
-        },
-        "description_placeholders": {
-          "exit_from_dock": "距充电座"
         }
       },
       "garage_geometry": {
@@ -1178,6 +1547,10 @@
       "exit_change_refused": "未更改模式或许可。请查看诊断并重新核对。",
       "fixed_review_required": "请先在 Zones 核对并保存无框候选。",
       "exit_bounds_unverified": "停靠、行驶和停车的误差上限尚未核实。",
+      "garage_busy": "柜门控制、清扫或保护操作进行中，请结束后再保存。",
+      "garage_dock_unverified": "请确认此账户下的扫地机均已停靠充电，状态已更新且没有清扫或返航。",
+      "garage_motion_unverified": "无法确认柜门已静止。请检查原柜门及新柜门的状态。",
+      "garage_write_failed": "柜门配置未能保存，请重新检查配置。",
       "exit_not_idle": "请确认任务已结束、扫地机已停靠、柜门状态明确。",
       "exit_external_conflict": "请先排除外部开关门和自动解锁联动冲突。",
       "exit_supervision_required": "请先完成一次受监督的出库验证。",
@@ -1186,7 +1559,10 @@
       "exit_save_failed": "写入未完成，请检查配置或其他设备是否正在运行。",
       "exit_reload_required": "等待集成重载并重新核对。",
       "exit_review_required": "请重新核对通道和运行许可。",
-      "exit_legacy_invalid": "普通模式的出柜目标或停靠位置尚未通过核验。"
+      "exit_legacy_invalid": "普通模式的出柜目标或停靠位置尚未通过核验。",
+      "missing_controlled_exit_target": "请填写受控出库所需的超时时间和表单中显示的出库距离。",
+      "invalid_controlled_exit_direction": "请选择有效的出库方向。",
+      "options_changed": "打开表单后设置已更新。请重新打开表单查看最新设置，再修改。"
     },
     "abort": {
       "no_supported_v1": "本条目尚无已加载的 V1 扫地机，请先恢复集成连接。",
@@ -1300,6 +1676,22 @@
         "coordinate_space": {
           "name": "机器人地图坐标",
           "description": "直接按原始地图坐标管理红框的脚本请选择 vacuum。"
+        },
+        "min_x": {
+          "name": "最小 X 坐标",
+          "description": "安全区的最小 X 坐标。"
+        },
+        "max_x": {
+          "name": "最大 X 坐标",
+          "description": "安全区的最大 X 坐标。"
+        },
+        "min_y": {
+          "name": "最小 Y 坐标",
+          "description": "安全区的最小 Y 坐标。"
+        },
+        "max_y": {
+          "name": "最大 Y 坐标",
+          "description": "安全区的最大 Y 坐标。"
         }
       }
     },
@@ -1327,15 +1719,19 @@
     },
     "start_garage_cleaning_stage": {
       "name": "启动受保护的单阶段清扫",
-      "description": "经过车库门互锁启动一个明确阶段，并返回本次任务回执。只有同一回执明确成功才能执行下一阶段；人工中断、复核或重载后旧队列失效。",
+      "description": "通过车库门安全检查后执行一个清扫阶段。服务会等待本阶段实际启动、任务结束并稳定回座。若需要关门，还会等待柜门确认全闭。仅在服务返回成功后才能执行下一阶段。",
       "fields": {
         "stage": {
           "name": "清扫阶段",
-          "description": "明确的清扫命令、原始参数及完整吸力、水量、拖地模式设置。全屋清扫还需明确重复次数，不沿用上一阶段的未知设置。"
+          "description": "填写清扫命令、原始参数和完整的吸力、水量及拖地模式设置。全屋清扫还需要填写重复次数。命令无法识别或参数不全时，服务会在设备移动前拒绝执行。"
+        },
+        "timeout_minutes": {
+          "name": "阶段超时时间",
+          "description": "最长等待时间，单位为分钟。留空时使用车库绑定中设置的超时时间。超时后服务返回失败，调用方应停止后续阶段。"
         },
         "previous_receipt": {
-          "name": "上一阶段的成功回执",
-          "description": "第一阶段不填写；后续阶段原样传入上一成功阶段返回的 runtime_id、session_id 和 interruption_revision。"
+          "name": "上一阶段回执（已停用）",
+          "description": "请留空。此字段仅为兼容旧脚本而保留，填写后也不会生效。"
         }
       }
     },
@@ -1349,7 +1745,7 @@
     },
     "reset_garage_control": {
       "name": "重新核对车库控制",
-      "description": "重新观察并解除可恢复故障或人工保持，不移动门或扫地机，也不清除活动任务。下一次明确请求仍需通过全部守卫。"
+      "description": "仅在无任务、稳定充电、标定或停靠净空通过核验、双门磁确认门静止全开或全闭后解除安全保持。不会移动门或扫地机。"
     },
     "confirm_door_sweep": {
       "name": "确认门扇几何",
@@ -1403,6 +1799,56 @@
           "description": "指定 parked_20_v1 时只核对无框候选，保留现有标定，不授予控制权。"
         }
       }
+    },
+    "get_maps": {
+      "name": "获取地图",
+      "description": "获取设备的地图和房间信息。"
+    },
+    "get_vacuum_current_position": {
+      "name": "获取当前位置",
+      "description": "读取扫地机的当前位置。"
+    },
+    "set_vacuum_goto_position": {
+      "name": "前往指定位置",
+      "description": "让扫地机前往指定坐标。",
+      "fields": {
+        "x": {
+          "name": "X 坐标",
+          "description": "坐标以基座为参照，基座位置为 X=25500、Y=25500。"
+        },
+        "y": {
+          "name": "Y 坐标",
+          "description": "坐标以基座为参照，基座位置为 X=25500、Y=25500。"
+        }
+      }
+    },
+    "get_safe_zone_suggestion": {
+      "name": "获取安全区建议",
+      "description": "根据基座位置和出柜方向计算建议的安全区。",
+      "fields": {
+        "cabinet_direction": {
+          "name": "出柜方向",
+          "description": "扫地机离开柜子的方向，可选北、南、东或西。"
+        },
+        "safe_distance_front": {
+          "name": "前方安全距离",
+          "description": "允许关门前扫地机需离开基座的距离，使用地图单位。"
+        },
+        "safe_half_width": {
+          "name": "安全通道半宽",
+          "description": "安全通道宽度的一半，使用地图单位。"
+        },
+        "close_margin": {
+          "name": "关门余量",
+          "description": "额外预留的安全距离，使用地图单位。"
+        }
+      }
+    }
+  },
+  "issues": {
+    "cloud_api_used": {
+      "title": "正在使用云端接口",
+      "description": "Roborock Plus 无法直连 {device_name}，已改用云端接口，可能遇到请求频率限制。请确保 Home Assistant 能从局域网访问扫地机。"
     }
   }
 }

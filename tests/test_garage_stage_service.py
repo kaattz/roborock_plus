@@ -1,301 +1,189 @@
-"""The multi-stage service: one stage, one blocking call, one real outcome.
-
-The old protocol returned a receipt immediately and the script polled the phase
-sensor for ``running`` before accepting ``succeeded``. Both of those states needed a
-task session alive between the two calls, so with sessions gone the wait could
-never succeed -- it would sit until its own timeout, then stop the script.
-
-The new contract is simpler and harder to get wrong: the service waits for the
-stage to actually finish and returns what happened.
-"""
-
-from __future__ import annotations
-
+"""A stage owns a real dispatch and must wait through its final close."""
 import asyncio
 from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
 
 import pytest
 
-import garage_pkg_loader  # noqa: F401 - builds the package namespace
+from test_garage_runtime_behaviour import build_runtime
 from _garage_pkg.garage_door import GarageControlError
-from _garage_pkg.garage_runtime import GarageRuntime
 
 
-class Clock:
-    """A clock that advances on every read.
-
-    The wait loop is deadline-driven, so a frozen clock would spin forever. Tying
-    the clock to the read count keeps the loop's real logic (refresh, check,
-    compare against the deadline) while removing real time from the test.
-    """
-
-    def __init__(self):
-        self.ticks = 0
-
-    def __call__(self) -> float:
-        self.ticks += 1
-        return float(self.ticks)
+def stage():
+    return {'command': 'app_segment_clean', 'params': [{'segments': [3]}],
+            'settings': [{'command': cmd, 'params': [n]} for cmd, n in (
+                ('set_custom_mode', 102), ('set_water_box_custom_mode', 202), ('set_mop_mode', 303))]}
 
 
-class Rig:
-    def __init__(self, *, opened=False):
-        self.opened = opened
-        self.cover_calls = []
-        self.task_active = False
-        self.docked = True
-        self.state = 'charging'
-        self.clock = Clock()
-        self.refreshes = 0
-        self.on_refresh = None
+def rig(opened=True, permission=True):
+    rt, c, services, door = build_runtime(opened=opened, permission=permission)
+    c.properties_api.status = NS(current_map=0)
+    rt.binding['dock_settle_seconds'] = 2
+    rt.binding['task_door_mode'] = 'hold_open'
 
-    def door(self):
-        return {
-            'cover_available': True,
-            'position': 100 if self.opened else 0,
-            'open_contact': 'on' if self.opened else 'off',
-            'close_contact': 'off' if self.opened else 'on',
-        }
+    def sample(state, active=False):
+        c.sample(state, docked=state.startswith('charging'), outside=not state.startswith('charging'))
+        c.garage_status_sample['map_flag'] = 0
+        if active:
+            c.garage_status_sample['in_cleaning'] = 1
+        rt.observe_status()
 
-    def robot(self):
-        return NS(state=self.state, docked=self.docked, outside_danger_zone=True,
-                  sample_id=self.refreshes, sample_started_utc=1000,
-                  position_trusted=True, fresh=True, task_active=self.task_active)
-
-    async def start(self):
-        self.task_active, self.docked, self.state = True, False, 'cleaning'
-        self.refreshes = 0
-        return {'ok': True}
-
-    async def move(self, direction):
-        self.cover_calls.append(direction)
-        self.opened = direction == 'open'
-        return {'ok': True}
-
-    def build(self):
-        binding = {
-            'enabled': True, 'cover_entity_id': 'cover.door',
-            'task_door_mode': 'after_exit',
-            'open_source': 'contact', 'close_source': 'contact',
-            'open_contact': 'binary_sensor.open',
-            'close_contact': 'binary_sensor.closed',
-            'open_contact_state': 'on', 'close_contact_state': 'on',
-            'contact_settle_seconds': 0, 'handover_confirmed': True,
-            'operation_timeout_seconds': 5,
-        }
-        runtime = GarageRuntime(
-            NS(states=NS(get=lambda _: None), services=NS(), bus=NS(), data={}),
-            NS(duid='robot', duid_slug='robot', config_entry=NS(options={}, entry_id='e'),
-               last_update_success=True, update_interval=None, data=None,
-               properties_api=NS(command=NS(send=_ok))),
-            binding, store=None, zone_provider=lambda: None,
-            clock=self.clock, utc=lambda: 1000.0,
-        )
-        runtime.controller.robot_observation = self.robot
-        runtime.controller.door_observation = self.door
-        runtime.controller.move_door = self.move
-        runtime.controller.docked_clearance = lambda: None
-        runtime.controller.clock = self.clock
-
-        original_refresh = runtime.controller.refresh
-
-        def counting_refresh():
-            original_refresh()
-            self.refreshes += 1
-            if self.on_refresh is not None:
-                self.on_refresh(self.refreshes)
-
-        runtime.controller.refresh = counting_refresh
-        counting_refresh()
-        return runtime
+    sample('charging')
+    return rt, services, door, sample
 
 
-@pytest.fixture(autouse=True)
-def no_real_sleep(monkeypatch):
-    """The wait loop sleeps a second between checks; drop the wall clock."""
-    real_sleep = asyncio.sleep
-
-    async def immediate(_delay, *args, **kwargs):
-        await real_sleep(0)
-
-    monkeypatch.setattr(asyncio, 'sleep', immediate)
-
-
-def run(coro):
-    return asyncio.run(coro)
-
-
-def test_a_stage_returns_succeeded_once_the_robot_is_done():
-    rig = Rig(opened=True)
-    runtime = rig.build()
-    rig.task_active, rig.docked, rig.state = False, True, 'charging'
-
-    result = run(runtime.async_start_stage(
-        {'command': 'app_segment_clean', 'params': [{'segments': [3]}]},
-        _ok,
-    ))
-    assert result['result'] == 'succeeded'
-    assert result['reason'] is None
-
-
-def test_a_stage_waits_while_the_robot_is_still_working():
-    """The whole point of blocking: the caller must not move on early."""
-    rig = Rig(opened=True)
-    runtime = rig.build()
-
-    def finish_after_three(seen):
-        if rig.task_active and seen == 3:
-            rig.task_active, rig.docked, rig.state = False, True, 'charging'
-
-    rig.on_refresh = finish_after_three
-
-    result = run(runtime.async_start_stage(
-        {'command': 'app_segment_clean', 'params': [{'segments': [3]}]},
-        rig.start,
-    ))
-    assert result['result'] == 'succeeded'
-    assert rig.refreshes >= 3, 'it must not report success before the robot finishes'
+@pytest.mark.parametrize('fault', ['command', 'missing', 'duplicate', 'unknown', 'bool', 'repeat', 'params',
+                                   'empty', 'timeout', 'extra', 'zone', 'segments'])
+def test_invalid_stage_has_no_side_effects(fault):
+    rt, services, _, _ = rig(False)
+    value = stage()
+    settings = value['settings']
+    if fault == 'command':
+        value['command'] = 'app_charge'
+    elif fault == 'missing':
+        settings.pop()
+    elif fault == 'duplicate':
+        settings.append(settings[0])
+    elif fault == 'unknown':
+        settings[0]['command'] = 'app_resume'
+    elif fault == 'bool':
+        settings[0]['params'] = [True]
+    elif fault == 'repeat':
+        value.update(command='app_start', params=None)
+    elif fault == 'params':
+        value['params'] = '3'
+    elif fault == 'empty':
+        value['params'] = []
+    elif fault == 'timeout':
+        value['timeout_minutes'] = float('nan')
+    elif fault == 'zone':
+        value.update(command='app_zoned_clean', params=[[1, 2]])
+    elif fault == 'segments':
+        value['params'] = [{'segments': [False]}]
+    else:
+        value['other'] = True
+    send = AsyncMock(side_effect=AssertionError('invalid stage reached the transport'))
+    with pytest.raises(GarageControlError, match='invalid_stage'):
+        asyncio.run(rt.async_start_stage(value, send))
+    assert not services.calls and not send.called
 
 
-def test_a_robot_parked_mid_task_does_not_end_the_stage():
-    """Docked but still active is a recharge visit, not the end of the stage.
+@pytest.mark.parametrize('case', ['close', 'closed', 'manual', 'forbidden', 'failed', 'never_started',
+                                  'safety', 'held', 'settings', 'epoch', 'timeout', 'cancel'])
+def test_stage_sequence(case):
+    async def run():
+        rt, services, door, sample = rig(False, case != 'forbidden')
+        if case == 'manual':
+            rt.controller.automatic_close = lambda: False
+        if case == 'never_started':
+            rt.START_CONFIRMATION_SECONDS = 0
+        sent, gate = asyncio.Event(), asyncio.Event()
+        calls = []
 
-    This is the exact situation the household described: the robot goes back to charge
-    in the middle of a job. The wait must not return, or the script starts the next room
-    while the robot is still working.
+        async def send(name, params):
+            calls.append((name, params))
+            if case == 'settings':
+                raise RuntimeError('setting failed')
+            if case == 'epoch':
+                rt.controller.cancel_return()
+            if name == 'app_segment_clean':
+                assert rt.controller.open_confirmed()
+                sent.set()
+                if case != 'never_started':
+                    sample('cleaning')
 
-    The wait function is exercised directly: ``async_start_stage`` also runs the clean
-    sequence, whose own refreshes would mask what this test is about.
-    """
-    rig = Rig(opened=True)
-    runtime = rig.build()
-    rig.docked, rig.state = True, 'charging'      # parked, mid-task
-    rig.task_active = True
+        async def tick(_):
+            await gate.wait()
+            await asyncio.sleep(0)
 
-    seen = {'n': 0}
-    original = runtime.controller.refresh
-
-    def counting():
-        original()
-        seen['n'] += 1
-        if seen['n'] >= 4:
-            rig.task_active = False
-
-    runtime.controller.refresh = counting
-
-    run(runtime._await_stage_completion(600))
-    assert seen['n'] >= 4, 'the wait must continue while the task is live'
-
-
-def test_a_robot_driving_home_does_not_end_the_stage():
-    """A finished task away from the dock is not the end: the robot is still coming back."""
-    rig = Rig(opened=True)
-    runtime = rig.build()
-    rig.task_active = False
-    rig.docked, rig.state = False, 'returning_home'
-
-    seen = {'n': 0}
-    original = runtime.controller.refresh
-
-    def counting():
-        original()
-        seen['n'] += 1
-        if seen['n'] >= 3:
-            rig.docked, rig.state = True, 'charging'
-
-    runtime.controller.refresh = counting
-
-    run(runtime._await_stage_completion(600))
-    assert seen['n'] >= 3, 'the wait must continue until the robot is docked'
-
-
-def test_a_stage_that_never_finishes_times_out_and_fails():
-    """A timeout is not success: the script must hear about it."""
-    rig = Rig(opened=True)
-    runtime = rig.build()
-
-    with pytest.raises(GarageControlError) as err:
-        run(runtime.async_start_stage(
-            {'command': 'app_segment_clean', 'params': [{'segments': [3]}],
-             'timeout_minutes': 0.001},
-            rig.start,
-        ))
-    assert err.value.reason == 'stage_timeout'
-    assert runtime.stage_result == 'failed'
-    assert runtime.stage_reason == 'stage_timeout'
-
-
-def test_the_door_opens_before_the_stage_command_is_sent():
-    """A stage is a clean, so it gets the same proactive door handling.
-
-    The sequence continues past the command, so the order also contains the close that
-    follows when this robot is already home.
-    """
-    rig = Rig(opened=False)
-    runtime = rig.build()
-    rig.task_active, rig.docked, rig.state = False, True, 'charging'
-    order = []
-
-    async def fake_move(direction):
-        order.append(direction)
-        rig.opened = direction == 'open'
-
-    runtime.controller.move_door = fake_move
-
-    result = run(runtime.async_start_stage(
-        {'command': 'app_segment_clean', 'params': [{'segments': [3]}]},
-        _ok,
-    ))
-    assert order and order[0] == 'open', 'the door must open before the robot moves'
-    assert result['result'] == 'succeeded'
-
-
-def test_an_unsupported_stage_is_refused_before_anything_moves():
-    rig = Rig(opened=True)
-    runtime = rig.build()
-    with pytest.raises(GarageControlError) as err:
-        run(runtime.async_start_stage(
-            {'command': 'app_charge', 'params': []},
-            _ok,
-        ))
-    assert err.value.reason == 'invalid_stage'
-    assert rig.cover_calls == []
-
-
-def test_a_finished_task_away_from_the_dock_does_not_end_the_stage():
-    """The robot still has to get home before the stage is over.
-
-    A task can report finished while the robot is out in the room. Ending the stage
-    there would let the script start the next room while the robot is still driving
-    back -- before the door handling for its arrival has happened.
-    """
-    rig = Rig(opened=True)
-    runtime = rig.build()
-    async def returning():
-        rig.task_active = False                          # the job is over
-        rig.docked, rig.state = False, 'returning_home'  # but it is not home yet
-        return {'ok': True}
-
-    seen = {'n': 0}
-    original_refresh = runtime.controller.refresh
-
-    def arrive_after_three():
-        original_refresh()
-        if rig.state != 'returning_home':
+        rt._sequence_sleep = tick
+        task = asyncio.create_task(rt.async_start_stage(stage(), send))
+        if case in ('settings', 'epoch'):
+            with pytest.raises((RuntimeError, GarageControlError)):
+                await task
+            assert len(calls) == 1 and rt.stage_result == 'failed'
             return
-        seen['n'] += 1
-        if seen['n'] >= 3:
-            rig.docked, rig.state = True, 'charging'
+        await asyncio.wait_for(sent.wait(), 1)
+        assert services.calls[0][1] == 'open_cover'
+        if case == 'never_started':
+            with pytest.raises(GarageControlError, match='clean_command_not_started'):
+                await task
+            assert len(services.calls) == 1
+            return
+        for state, active in [('cleaning', True), ('charging', True), ('idle', False)]:
+            sample(state, active)
+            await asyncio.sleep(0)
+            assert not task.done()
+        if case == 'cancel':
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not rt._sequence_task.done() and rt.stage_result == 'failed'
+            return
+        if case == 'timeout':
+            with pytest.raises(GarageControlError, match='stage_timeout'):
+                await rt._await_stage_completion(0.001, epoch=rt.controller._command_epoch, sequence=rt._sequence_task)
+            assert not rt._sequence_task.done()
+        for _ in range(4):
+            sample('charging')
+        if case == 'closed':
+            door(False)
+        if case == 'failed':
+            rt.controller.move_door = AsyncMock(side_effect=GarageControlError('close_failed'))
+        if case == 'safety':
+            rt._safety.issue = 'pause_not_confirmed'
+        if case == 'held':
+            rt.controller.hold_at_door('resume_not_observed')
+        await asyncio.sleep(0)
+        assert not task.done(), 'stable charging alone must not complete a pending sequence'
+        gate.set()
+        if case in ('failed', 'forbidden', 'safety', 'held'):
+            with pytest.raises(GarageControlError) as exc:
+                await asyncio.wait_for(task, 2)
+            assert rt.stage_result == 'failed'
+            if case == 'forbidden':
+                assert exc.value.reason == 'close_not_allowed'
+            return
+        result = await asyncio.wait_for(task, 2)
+        assert result['result'] == 'succeeded' and result['reason'] is None
+        assert rt._sequence_task.done()
+        assert len(services.calls) == (1 if case in ('manual', 'closed') else 2)
+    asyncio.run(run())
 
-    runtime.controller.refresh = arrive_after_three
 
-    result = run(runtime.async_start_stage(
-        {'command': 'app_segment_clean', 'params': [{'segments': [3]}],
-         'timeout_minutes': 10},
-        returning,
-    ))
-    assert result['result'] == 'succeeded'
-    assert seen['n'] >= 3, 'it must wait for the robot to dock'
+@pytest.mark.parametrize('case', ['app_start', 'app_zoned_clean', 'lost_open', 'binding'])
+def test_stage_settings_precede_short_departure(monkeypatch, case):
+    from test_garage_short_exit import short_exit
 
+    rig = short_exit(monkeypatch, opened=False)
+    rt = rig.runtime
+    value = stage()
+    if case == 'app_zoned_clean':
+        value.update(command='app_zoned_clean', params=[[50, 60, 1000, 2000, 2]])
+    else:
+        value.update(command='app_start', params=None)
+        value['settings'].append({'command': 'set_clean_repeat_times', 'params': {'repeat': 2}})
+    calls = []
 
-async def _ok(*args, **kwargs):
-    return {'ok': True}
+    async def send(name, params):
+        if name == case:
+            assert rig.samples == ['manual_mode', 'idle', 'idle']
+            assert rt.controller.open_confirmed()
+            assert params == value['params']
+            raise RuntimeError('dispatch reached')
+        assert rt.controller.open_confirmed() and 'app_rc_start' not in rig.robot.events
+        calls.append((name, params))
+        if len(calls) == len(value['settings']):
+            if case == 'lost_open':
+                rig.robot.opened = False
+            elif case == 'binding':
+                rt.entry.options['garage_bindings']['robot']['enabled'] = False
+
+    if case in ('lost_open', 'binding'):
+        with pytest.raises(GarageControlError):
+            asyncio.run(rt.async_start_stage(value, send))
+        assert 'app_rc_start' not in rig.robot.events
+    else:
+        with pytest.raises(RuntimeError, match='dispatch reached'):
+            asyncio.run(rt.async_start_stage(value, send))
+    assert calls == [(v['command'], v['params']) for v in value['settings']]

@@ -7,6 +7,7 @@ from pathlib import Path
 from homeassistant.components import panel_custom
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.core import HomeAssistant
+from homeassistant.loader import async_get_integration
 from homeassistant.setup import async_setup_component
 
 from .const import DOMAIN
@@ -22,6 +23,7 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
     """Register static assets and the custom panel."""
     if hass.data.get(DATA_PANEL_REGISTERED):
         return
+    integration = await async_get_integration(hass, DOMAIN)
     await hass.http.async_register_static_paths(
         [
             StaticPathConfig(
@@ -40,7 +42,7 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
         hass,
         frontend_url_path=PANEL_FRONTEND_URL_PATH,
         webcomponent_name=PANEL_WEBCOMPONENT_NAME,
-        module_url=PANEL_STATIC_URL,
+        module_url=f"{PANEL_STATIC_URL}?v={integration.manifest['version']}",
         sidebar_title="Roborock Plus Zones",
         sidebar_icon="mdi:vector-rectangle",
         require_admin=True,

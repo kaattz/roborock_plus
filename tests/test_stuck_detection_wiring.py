@@ -112,8 +112,8 @@ def test_event_reports_the_real_entity_id_not_a_guessed_one() -> None:
     # And the resolver reads the registry rather than rebuilding the id.
     resolver = text.split("def vacuum_entity_id", 1)[1].split("\n    @property", 1)[0]
     assert "er.async_get" in resolver
-    assert "async_entries_for_config_entry" in resolver
-    assert 'domain == "vacuum"' in resolver
+    assert "async_entries_for_config_entry" not in resolver
+    assert 'async_get_entity_id("vacuum", DOMAIN, self.duid_slug)' in resolver
 
 
 def test_stuck_entity_exists_and_reads_the_coordinator() -> None:

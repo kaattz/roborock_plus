@@ -203,6 +203,11 @@ def required_timing_fields(binding: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(key for key in NUMERIC_RANGES if key in required)
 
 
+def visible_timing_fields(binding: Mapping[str, Any]) -> tuple[str, ...]:
+    """Keep the legacy contact delay in stored bindings, not in the editor."""
+    return tuple(key for key in required_timing_fields(binding) if key != "contact_settle_seconds")
+
+
 def suggested_timing_values(binding: Mapping[str, Any]) -> dict[str, int]:
     """Suggest UI policy values; never invent hardware travel or repair a binding."""
     required = required_timing_fields(binding)

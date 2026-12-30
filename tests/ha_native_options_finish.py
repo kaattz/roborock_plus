@@ -28,6 +28,7 @@ PACKAGE = "custom_components.roborock_plus"
 
 @pytest.mark.parametrize("route", [
     "polling_drawables", "active_clean", "garage_enabled", "garage_disabled_draft", "controlled_exit",
+    "geometry_disabled_draft",
 ])
 def test_real_options_manager_finishes_with_one_existing_listener_reload(route):
     async def exercise():
@@ -41,14 +42,18 @@ def test_real_options_manager_finishes_with_one_existing_listener_reload(route):
                 "garage_bindings": {"previous-robot": {"enabled": False}},
                 "retained_option": "kept",
             }
+            ordinary_only = route in {"polling_drawables", "active_clean"}
+            if not ordinary_only:
+                # These independent menu branches must preserve the last display save.
+                previous.update(v1_local_status_poll_interval=3, show_rooms=True,
+                                show_background=False, drawables={"path": False})
             entry = ConfigEntry(
                 version=1, minor_version=1, domain="roborock_plus", title="Memory robot",
                 source=SOURCE_USER, data={}, options=previous, unique_id="memory-account",
                 discovery_keys=MappingProxyType({}), subentries_data=(),
             )
             entry.runtime_data = SimpleNamespace(v1=[parked_coordinator("memory-robot")])
-            hass.states.async_set("cover.memory_garage", "closed", {"supported_features": 3})
-            ordinary_only = route in {"polling_drawables", "active_clean"}
+            hass.states.async_set("cover.memory_garage", "closed", {"supported_features": 11})
             if route == "active_clean":
                 from test_garage_charge_command import build
 
@@ -83,24 +88,27 @@ def test_real_options_manager_finishes_with_one_existing_listener_reload(route):
             flow.flow_id = "isolated-options-finish"
             flow.context = {}
             page = await flow.async_step_init()
-            ordinary = options_schema_input(page["data_schema"], {
-                "v1_local_status_poll_interval": 3, "v1_map_position_poll_interval": 5,
-                "clean_command_watch_timeout": 90, "v1_stuck_detection_enabled": True,
-                "v1_stuck_window": 120, "v1_stuck_radius": 200,
-                "garage_guard_enabled": False, "garage_door_entity_id": "cover.memory_garage",
-                "show_background": False, "show_rooms": route != "active_clean", "show_walls": True,
-                "path": False,
-                "do_configure_garage": not ordinary_only,
-            })
-            page = await flow.async_step_drawables(ordinary)
-            if not ordinary_only:
-                assert page["step_id"] == "garage_select"
-                page = await flow.async_step_garage_select(
-                    page["data_schema"]({"duid": "memory-robot"})
-                )
+            assert page["type"] is FlowResultType.MENU and page["step_id"] == "init"
+            assert page["menu_options"] == ["drawables", "garage_select"]
+            if ordinary_only:
+                display = await flow.async_step_drawables()
+                ordinary = options_schema_input(display["data_schema"], {
+                    "v1_local_status_poll_interval": 3, "v1_map_position_poll_interval": 5,
+                    "clean_command_watch_timeout": 90, "v1_stuck_detection_enabled": True,
+                    "v1_stuck_window": 120, "v1_stuck_radius": 200,
+                    "show_background": False, "show_rooms": route != "active_clean", "show_walls": True,
+                    "path": False,
+                })
+                page = await flow.async_step_drawables(ordinary)
+            else:
+                menu = await flow.async_step_garage_select()
+                assert menu["type"] is FlowResultType.MENU and menu["step_id"] == "garage_menu"
+                assert menu["menu_options"] == ["garage_geometry", "garage"]
+                geometry_first = route in {"garage_enabled", "geometry_disabled_draft"}
+                page = await (flow.async_step_garage_geometry() if geometry_first else flow.async_step_garage())
                 values = {
-                    "enabled": route != "garage_disabled_draft", "cover_entity_id": "cover.memory_garage",
-                    "task_door_mode": "after_exit", "show_advanced_settings": True,
+                    "enabled": not route.endswith("disabled_draft"), "cover_entity_id": "cover.memory_garage",
+                    "task_door_mode": "after_exit", "door_type": "unconfigured",
                 }
                 if values["enabled"]:
                     values.update({
@@ -108,15 +116,16 @@ def test_real_options_manager_finishes_with_one_existing_listener_reload(route):
                         "open_source": "contact", "close_source": "contact",
                         "open_contact": "binary_sensor.memory_open", "open_contact_state": "on",
                         "close_contact": "binary_sensor.memory_closed", "close_contact_state": "off",
-                        "contact_settle_seconds": 1, "operation_timeout_seconds": 3,
+                        "operation_timeout_seconds": 3,
                         "dock_settle_seconds": 5, "handover_confirmed": True,
                     })
-                visited = set()
+                visited = []
                 while page["type"] is FlowResultType.FORM:
                     assert not page["errors"]
                     assert page["step_id"] not in visited
-                    visited.add(page["step_id"])
+                    visited.append(page["step_id"])
                     fields = {marker.schema for marker in page["data_schema"].schema}
+                    assert not {"show_advanced_settings", "contact_settle_seconds"} & fields
                     submitted = page["data_schema"]({key: value for key, value in values.items() if key in fields})
                     if route == "controlled_exit" and page["step_id"] == "garage_timing":
                         assert "controlled_exit_timeout_seconds" not in submitted
@@ -130,10 +139,13 @@ def test_real_options_manager_finishes_with_one_existing_listener_reload(route):
                         assert submitted["controlled_exit_timeout_seconds"] == 120
                         submitted["controlled_exit_distance_mm"] = 750
                     page = await getattr(flow, f"async_step_{page['step_id']}")(submitted)
-                assert visited == (
-                    {"garage_geometry", "garage", "garage_feedback", "garage_timing"}
-                    if values["enabled"] else {"garage_geometry", "garage"}
-                )
+                hardware = ["garage", "garage_feedback", "garage_timing"]
+                assert visited == {
+                    "garage_enabled": ["garage_geometry", *hardware],
+                    "controlled_exit": [*hardware, "garage_geometry"],
+                    "garage_disabled_draft": ["garage"],
+                    "geometry_disabled_draft": ["garage_geometry"],
+                }[route]
             assert page["type"] is FlowResultType.CREATE_ENTRY
             if ordinary_only:
                 assert dict(entry.options) == previous
@@ -158,13 +170,16 @@ def test_real_options_manager_finishes_with_one_existing_listener_reload(route):
             assert entry.options["garage_bindings"]["previous-robot"] == {"enabled": False}
             if not ordinary_only:
                 saved = entry.options["garage_bindings"]["memory-robot"]
-                assert saved["enabled"] is (route != "garage_disabled_draft")
+                assert saved["enabled"] is values["enabled"]
+                if saved["enabled"]:
+                    assert saved["contact_settle_seconds"] == 0
+                    assert saved["door_type"] == "unconfigured"
                 if route == "controlled_exit":
                     assert saved["controlled_exit_enabled"]
                     assert saved["controlled_exit_distance_mm"] == 750
                     assert saved["controlled_exit_timeout_seconds"] == 120
                 assert saved["task_door_mode"] == "after_exit"
-                if route == "garage_disabled_draft":
+                if not saved["enabled"]:
                     assert "open_source" not in saved
             assert listener_calls == [dict(entry.options)]
             if route == "active_clean":
@@ -228,11 +243,16 @@ def test_native_exit_authorization_is_written_once_in_the_locked_callback():
                 assert entry.options["garage_bindings"]["robot"]["exit_verification_pending"]
                 events.append("saved")
 
-            old = SimpleNamespace(
-                exit_clearance=lambda: {
+            def preview():
+                return {
                     "mode": "legacy", "supervision": "none", "geometry_valid": True,
-                    "permitted": False, "revision": "xyz", "target": {"x": 12, "y": 42},
-                },
+                    "permitted": False, "revision": "xyz", "review_revision": "checked",
+                    "target": {"x": 12, "y": 42},
+                }
+
+            old = SimpleNamespace(
+                fixed_review={"physical_revision": "checked"},
+                diagnostic_exit_clearance=preview, exit_clearance=preview,
                 async_exit_options=change, publish=lambda: events.append("publish"),
                 shutdown=lambda: events.append("shutdown"),
                 notify=events.append,
@@ -256,10 +276,10 @@ def test_native_exit_authorization_is_written_once_in_the_locked_callback():
             flow.handler = entry.entry_id
             flow.flow_id = "isolated-exit-options"
             flow.context = {}
-            select = await flow.async_step_garage_select()
-            review = await flow.async_step_garage_select(
-                select["data_schema"]({"duid": "robot", "review_exit": True})
-            )
+            menu = await flow.async_step_garage_select()
+            assert menu["type"] is FlowResultType.MENU and menu["step_id"] == "garage_menu"
+            assert menu["menu_options"] == ["garage_geometry", "garage", "garage_timing", "garage_exit"]
+            review = await flow.async_step_garage_exit()
             result = await flow.async_step_garage_exit(
                 review["data_schema"]({"action": "arm", "physical_checked": True})
             )

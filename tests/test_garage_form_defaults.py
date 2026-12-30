@@ -57,7 +57,7 @@ def test_first_enable_reveals_missing_exit_parameters_without_saving(mode):
 def test_first_enable_with_complete_parameters_validates_immediately():
     handler = _options_handler()
     handler._garage_duid = "robot-a"
-    handler._garage_draft = _valid_garage()
+    handler._garage_draft = dict(_valid_garage(), door_type="unconfigured")
     result = asyncio.run(handler.async_step_garage_timing({
         "controlled_exit_enabled": True, "controlled_exit_distance_mm": 750,
         "controlled_exit_timeout_seconds": 90,
@@ -112,7 +112,7 @@ def test_new_mixed_source_form_suggests_only_auxiliary_parameters():
     assert values["travel_margin_seconds"] == 10
     # A magnetic contact confirms from one reading, so its settle window defaults to 0;
     # a non-zero window can only elapse if something re-reads the door, and nothing does.
-    assert values["contact_settle_seconds"] == 0
+    assert "contact_settle_seconds" not in values
     assert values["dock_settle_seconds"] == 5
     assert values["operation_timeout_seconds"] == 90
     assert values["open_travel_seconds"] is None
@@ -153,8 +153,9 @@ def test_ui_does_not_replace_a_supplied_timeout_with_a_recommendation(value):
 
 
 def test_explicit_zero_stabilization_is_preserved():
-    _, page = timing_page(contact_settle_seconds=0, travel_margin_seconds=0)
-    assert defaults(page)["contact_settle_seconds"] == 0
+    handler, page = timing_page(contact_settle_seconds=0, travel_margin_seconds=0)
+    assert "contact_settle_seconds" not in defaults(page)
+    assert handler._garage_values()["contact_settle_seconds"] == 0
     assert defaults(page)["travel_margin_seconds"] == 0
 
 

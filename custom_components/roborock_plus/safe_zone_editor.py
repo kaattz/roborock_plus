@@ -12,8 +12,9 @@ from .safe_zone_store import get_safe_zone_store
 def exit_clearance_for(coordinator: Any) -> dict:
     """Keep an unavailable runtime visibly disabled, including after a failed reload."""
     runtime = getattr(coordinator, 'garage_runtime', None)
-    if runtime is not None:
-        return runtime.exit_clearance()
+    if runtime is not None and not getattr(coordinator, 'garage_setup_error', None):
+        diagnostic = getattr(runtime, 'diagnostic_exit_clearance', None)
+        return diagnostic() if diagnostic is not None else runtime.exit_clearance()
     binding = coordinator.config_entry.options.get('garage_bindings', {}).get(coordinator.duid, {})
     return {
         'mode': binding.get('exit_clearance_mode', 'legacy'), 'reason': 'runtime_unavailable',

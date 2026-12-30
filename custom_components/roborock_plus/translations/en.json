@@ -1252,8 +1252,7 @@
           "v1_stuck_window": "Stuck detection window (required)",
           "vacuum_position": "Vacuum position",
           "virtual_walls": "Virtual walls",
-          "zones": "Zones",
-          "do_configure_garage": "Continue to per-robot garage control"
+          "zones": "Zones"
         },
         "data_description": {
           "charger": "Show the charger on the map.",
@@ -1281,10 +1280,9 @@
           "v1_stuck_window": "How many seconds the vacuum may stay within the movement tolerance before it is reported stuck. Default 120. Detection needs several samples inside this window, so it also depends on the danger-zone polling interval.",
           "vacuum_position": "Show the vacuum position on the map.",
           "virtual_walls": "Show virtual walls on the map.",
-          "zones": "Show zones on the map.",
-          "do_configure_garage": "Continue to choose a V1 robot in this entry and configure its garage control. Changes on this page and the garage settings are saved together only at the end of the flow. The legacy guard is not migrated automatically."
+          "zones": "Show zones on the map."
         },
-        "description": "Choose whether to continue to garage control. Other options are grouped into monitoring and map display. Numeric monitoring values are required; missing or invalid values are listed by name.\n\nCurrent status polling: {current_interval} seconds. Map-position polling: {current_map_interval} seconds.",
+        "description": "Configure monitoring and map display. Numeric fields are required. Missing or invalid values are identified by name.\n\nCurrent status polling: {current_interval} seconds. Map-position polling: {current_map_interval} seconds.",
         "title": "Roborock Plus options",
         "sections": {
           "monitoring": {
@@ -1361,17 +1359,15 @@
         "title": "Select garage robot",
         "description": "Select a V1 robot from this integration entry explicitly. Each door has one controller.",
         "data": {
-          "duid": "Robot",
-          "review_exit": "Review exit target and mode"
+          "duid": "Robot"
         },
         "data_description": {
-          "duid": "Bind to the stable device duid rather than a mutable entity name.",
-          "review_exit": "Open the review for an enabled robot. Leave unchecked to edit dimensions and door contacts."
+          "duid": "Bind to the stable device duid rather than a mutable entity name."
         }
       },
       "garage": {
         "title": "Garage settings and sources",
-        "description": "Configure {robot}. Choose the door, task mode and open/closed evidence sources first. Enabling continues to the selected feedback and safety confirmation; control starts only after the complete binding is saved. Disable to save an incomplete draft. New bindings default to disabled and after_exit.",
+        "description": "Configure {robot}. Choose the door, task mode and open/closed evidence sources first. Enabling continues to the selected feedback and safety confirmation; control starts only after the complete binding is saved. Disable to save an incomplete draft. New bindings default to disabled and after_exit.\n\nChanging an enabled garage binding reloads the integration immediately. Save only while the robot is docked with no active task.",
         "data": {
           "enabled": "Enable garage control",
           "cover_entity_id": "Garage door cover",
@@ -1413,12 +1409,11 @@
       },
       "garage_timing": {
         "title": "Timing and handover",
-        "description": "Usually only measured opening or closing travel needs entering. Auxiliary values are suggested and can be adjusted; existing values are preserved. Starred fields are required. Verify and manually select the two confirmations. Inactive-source values are retained; offline feedback cannot authorize passage. Return opening uses a new map request after pause is confirmed. Its position is assumed to be the final stopped position; this is a design assumption, not a verified firmware guarantee. A failed or invalid read (position_unverifiable), or a position inside the door sweep, keeps the robot paused.\n\n{exit_from_dock}",
+        "description": "Usually only measured opening or closing travel needs entering. Auxiliary values are suggested and can be adjusted; existing values are preserved. Starred fields are required. Verify and manually select the two confirmations. Inactive-source values are retained; offline feedback cannot authorize passage. Return opening uses a new map request after pause is confirmed. Its position is assumed to be the final stopped position; this is a design assumption, not a verified firmware guarantee. A failed or invalid read (position_unverifiable), or a position inside the door sweep, keeps the robot paused.\n\n{exit_from_dock}\n\nChanging an enabled garage binding reloads the integration immediately. Save only while the robot is docked with no active task.",
         "data": {
           "open_travel_seconds": "Full opening travel time",
           "close_travel_seconds": "Full closing travel time",
           "travel_margin_seconds": "Travel margin",
-          "contact_settle_seconds": "Contact stabilization time",
           "position_settle_seconds": "Position stabilization time",
           "operation_timeout_seconds": "Door operation timeout",
           "dock_settle_seconds": "Dock stabilization time",
@@ -1433,7 +1428,6 @@
           "open_travel_seconds": "Enter the measured full travel time in seconds (1–600). A timed or estimated source waits the full journey; there is no universal default.",
           "close_travel_seconds": "Enter the measured full travel time in seconds (1–600). Opening and closing may take different times.",
           "travel_margin_seconds": "Suggested: 10 seconds, adjustable from 0 to 120. Added once to measured travel to allow for slower movement.",
-          "contact_settle_seconds": "Suggested: 1 second, adjustable from 0 to 60. The endpoint contact must stay active continuously to filter brief changes. This does not make unreliable feedback reliable.",
           "position_settle_seconds": "Suggested: 2 seconds, adjustable from 0 to 60. Position must remain within the endpoint range; target echoes are still estimated.",
           "operation_timeout_seconds": "Initially suggested at least 90 seconds, or more for an already known longer travel. Must exceed the longest endpoint wait. For 35 seconds of travel plus 10 seconds of margin, choose more than 45 seconds, such as 90. A timeout blocks movement; it never grants passage.",
           "dock_settle_seconds": "Suggested: 5 seconds, adjustable from 1 to 300. At least two fresh dock observations must span this window; repeated old samples do not count.",
@@ -1447,7 +1441,7 @@
       },
       "garage_geometry": {
         "title": "Door dimensions and parked-body gap",
-        "description": "Select a door model and submit to show its dimensions. Measure the horizontal perpendicular gap from the door-facing edge of the normally docked robot to the closed door plane. Existing values take priority. The first margin suggestion is 100 mm; unknown dimensions stay blank. Saving creates a draft only: then read the body circle on the map, select the exit arrow, review alignment and confirm on site. A new map request after pause is assumed to report the stopped position; a failed read (position_unverifiable) keeps the robot paused. Saved margin: {saved_margin} mm; saved single-leaf length: {saved_leaf} mm (— means not saved).",
+        "description": "Select a door model and submit to show its dimensions. Measure the horizontal perpendicular gap from the door-facing edge of the normally docked robot to the closed door plane. Existing values take priority. The first margin suggestion is 100 mm; unknown dimensions stay blank. Saving creates a draft only: then read the body circle on the map, select the exit arrow, review alignment and confirm on site. A new map request after pause is assumed to report the stopped position; a failed read (position_unverifiable) keeps the robot paused. Saved margin: {saved_margin} mm; saved single-leaf length: {saved_leaf} mm (— means not saved).\n\nChanging an enabled garage binding reloads the integration immediately. Save only while the robot is docked with no active task.",
         "data": {
           "door_type": "Door model",
           "door_width_mm": "Door span",
@@ -1461,7 +1455,6 @@
           "safety_margin_mm": "Safety margin",
           "enabled": "Enable garage control",
           "parked_body_to_door_gap_mm": "Parked body edge to closed door gap",
-          "show_advanced_settings": "Advanced: entities, feedback and timing",
           "equal_door_leaves": "I confirm both leaves are equal"
         },
         "data_description": {
@@ -1477,19 +1470,35 @@
           "safety_margin_mm": "Saved values take priority. First suggestion: 100 mm, subject to on-site review. Allows for position, measurement and door-thickness error; not a safety guarantee.",
           "enabled": "New bindings start disabled; saving dimensions does not confirm geometry.",
           "parked_body_to_door_gap_mm": "Measure the horizontal perpendicular distance in mm. Only a circular body whose raw map point is its actual center is supported; do not confirm if uncertain.",
-          "show_advanced_settings": "Open to configure the cover, endpoint feedback or timing. Hidden saved settings are preserved.",
           "equal_door_leaves": "Select and submit to suggest half the door span for missing widths; saved widths are never overwritten. Review on site."
         }
       },
       "garage_exit": {
         "title": "Exit review and permissions",
-        "description": "{robot} · Current mode {mode} · Supervision {supervision}\n\nTarget {target} · Valid geometry {geometry} · Permission {permission}\n\nDiagnostic {reason}\n\nPreview revision {revision}\n\nIn legacy mode the target is for comparison only. Check the corridor and exit direction in Zones. Check external door automations and automatic unlocking separately. Authorizing a supervised exit starts no cleaning and blocks all automatic closing for that run. Sweep mode requires a supervised check. Automatic closing needs separate approval.",
+        "description": "{robot} · Current mode {mode} · Supervision {supervision}\n\nTarget {target} · Valid geometry {geometry} · Permission {permission}\n\nDiagnostic {reason}\n\nPreview revision {revision}\n\nIn legacy mode the target is for comparison only. Check the corridor and exit direction in Zones. Check external door automations and automatic unlocking separately. Authorizing a supervised exit starts no cleaning and blocks all automatic closing for that run. Sweep mode requires a supervised check. Automatic closing needs separate approval.\n\nChanging an enabled garage binding reloads the integration immediately. Save only while the robot is docked with no active task.",
         "data": {
           "action": "Requested change",
           "physical_checked": "I checked the installation and confirm this change"
         },
         "data_description": {
           "physical_checked": "Check docking, door feedback and conflicting automations. Verify the actual route, stopping point and clearance before switching. Saving reloads the integration and rechecks the review."
+        }
+      },
+      "init": {
+        "title": "Configure Roborock Plus",
+        "menu_options": {
+          "drawables": "Monitoring and map display",
+          "garage_select": "Garage door control"
+        }
+      },
+      "garage_menu": {
+        "title": "Garage door control",
+        "description": "{robot} · Changing an enabled garage binding reloads the integration immediately. Save only while the robot is docked with no active task.",
+        "menu_options": {
+          "garage_geometry": "Door dimensions and parked gap",
+          "garage": "Cover, feedback and timing",
+          "garage_timing": "Timing and controlled exit",
+          "garage_exit": "Review exit target and mode"
         }
       }
     },
@@ -1568,7 +1577,8 @@
       "exit_legacy_invalid": "The legacy configuration or zone could not be verified.",
       "missing_controlled_exit_target": "Enter the controlled exit timeout and the exit distance if shown.",
       "invalid_controlled_exit_direction": "Select a valid exit direction.",
-      "options_changed": "The settings changed after this form was opened. Reopen the form to see the latest settings."
+      "options_changed": "The settings changed after this form was opened. Reopen the form to see the latest settings.",
+      "unsupported_cover_stop": "Automatic closing requires a cover that supports stopping. Select a compatible cover or keep the door open during the task."
     },
     "abort": {
       "no_supported_v1": "No loaded V1 robot is available in this entry. Restore the integration connection first.",

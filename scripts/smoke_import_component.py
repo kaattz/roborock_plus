@@ -4,10 +4,10 @@ Static audits prove the library *symbols* exist. They cannot prove the modules
 still import, that Home Assistant's own API is used correctly, or that the
 platform files build their entity descriptions. This runs the real thing::
 
-    .analysis/venvha/Scripts/python.exe scripts/smoke_import_component.py
+    .analysis/venvha314/Scripts/python.exe scripts/smoke_import_component.py
 
-It is deliberately separate from the pytest suite, which is hermetic and runs
-without Home Assistant or python-roborock installed.
+This offline check uses installed HA and python-roborock packages.
+It does not start Home Assistant or connect to any device.
 """
 
 from __future__ import annotations
@@ -20,51 +20,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_PARENT = ROOT / "custom_components"
 
-# Import order matters: logbook/recorder pull heavy optional deps lazily.
-MODULES = [
-    "const",
-    "models",
-    "server_url",
-    "door_timing",
-    "garage_config",
-    "safe_zone",
-    "resume_logic",
-    "v1_task_state",
-    "v1_status_polling",
-    "door_evidence",
-    "v1_position_trust",
-    "v1_diagnostics",
-    "clean_command_watch",
-    "garage_commands",
-    "garage_session_store",
-    "roborock_storage",
-    "safe_zone_store",
-    "garage_guard",
-    "garage_control",
-    "garage_entities",
-    "garage_runtime",
-    "garage_task",
-    "entity",
-    "coordinator",
-    "v1_map_position",
-    "v1_map_render",
-    "v1_stuck_detection",
-    "safe_zone_entities",
-    "image",
-    "sensor",
-    "binary_sensor",
-    "button",
-    "number",
-    "select",
-    "switch",
-    "time",
-    "vacuum",
-    "panel",
-    "services",
-    "diagnostics",
-    "config_flow",
-    "__init__",
-]
+# Include every shipping module and load the package initializer only once.
+MODULES = sorted(
+    path.stem for path in (PACKAGE_PARENT / "roborock_plus").glob("*.py")
+    if path.name != "__init__.py"
+)
 
 
 def main() -> int:
@@ -78,7 +38,7 @@ def main() -> int:
                 from importlib.metadata import version as dist_version
 
                 try:
-                    version = dist_version(name.replace("_", "-"))
+                    version = dist_version("python-roborock" if name == "roborock" else name.replace("_", "-"))
                 except Exception:  # noqa: BLE001
                     version = "unknown"
             print(f"{name}: {version}")
@@ -88,15 +48,15 @@ def main() -> int:
 
     failures: list[tuple[str, str]] = []
     ok = 0
-    for name in MODULES:
-        target = f"roborock_plus.{name}"
+    for name in ["", *MODULES]:
+        target = f"roborock_plus.{name}" if name else "roborock_plus"
         try:
             importlib.import_module(target)
             ok += 1
         except Exception:  # noqa: BLE001
             failures.append((target, traceback.format_exc()))
 
-    print(f"\nmodules imported: {ok}/{len(MODULES)}")
+    print(f"\nmodules imported: {ok}/{len(MODULES) + 1}")
     for target, tb in failures:
         print(f"\n=== FAILED: {target} ===")
         print(tb)

@@ -18,13 +18,13 @@ NUMBERS = (
 def payload():
     flat = _normal_options()
     monitoring = {key: flat.pop(key) for key in (*NUMBERS, "v1_stuck_detection_enabled")}
-    return {"do_configure_garage": False, "monitoring": monitoring, "map_display": flat}
+    return {"monitoring": monitoring, "map_display": flat}
 
 
 def test_page_has_no_empty_section_defaults_or_legacy_ui_fields():
     handler = _options_handler()
-    page = asyncio.run(handler.async_step_init())
-    assert [marker.key for marker in page["data_schema"]] == ["do_configure_garage", "monitoring", "map_display"]
+    page = asyncio.run(handler.async_step_drawables())
+    assert [marker.key for marker in page["data_schema"]] == ["monitoring", "map_display"]
     for marker, validator in page["data_schema"].items():
         if hasattr(validator, "schema"):
             assert marker.default is None
@@ -41,7 +41,6 @@ def test_blank_field_is_named_and_cannot_save(field, blank):
     else:
         submitted["monitoring"][field] = blank
     submitted["map_display"]["show_rooms"] = False
-    submitted["do_configure_garage"] = True
     page = asyncio.run(handler.async_step_drawables(submitted))
     assert page["type"] == "form"
     assert page["errors"]["base"] == "missing_monitoring_fields"
@@ -54,7 +53,7 @@ def test_blank_field_is_named_and_cannot_save(field, blank):
     assert numeric_markers[field].description["suggested_value"] in (None, "")
     map_markers = {marker.key: marker for marker in groups["map_display"].schema}
     assert map_markers["show_rooms"].default is False
-    assert next(marker for marker in page["data_schema"] if marker.key == "do_configure_garage").default is True
+    assert "do_configure_garage" not in groups
     assert handler.config_entry.options == {}
 
 

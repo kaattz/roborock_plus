@@ -35,7 +35,7 @@ def _timing_handler(harness):
 def _screenshot_timing(**changes):
     value = {
         "open_travel_seconds": 35, "travel_margin_seconds": 10,
-        "contact_settle_seconds": 1, "operation_timeout_seconds": 21,
+        "operation_timeout_seconds": 21,
         "allow_estimated": True, "handover_confirmed": True,
     }
     value.update(changes)
@@ -75,6 +75,8 @@ def test_low_timeout_is_visible_after_dock_is_filled_and_correction_saves(harnes
     for key, value in entered.items():
         assert _defaults(page)[key] == value
     result = asyncio.run(handler.async_step_garage_timing({"operation_timeout_seconds": 46}))
+    assert result.get("step_id") == "garage_geometry" and not result["errors"]
+    result = asyncio.run(handler.async_step_garage_geometry({"enabled": True, "door_type": "unconfigured"}))
     assert result["type"] == "create_entry"
     assert result["data"] is None
     saved = handler.config_entry.options["garage_bindings"]["robot-a"]
@@ -82,6 +84,7 @@ def test_low_timeout_is_visible_after_dock_is_filled_and_correction_saves(harnes
     assert saved["open_source"] == "timed"
     assert saved["close_source"] == "contact"
     assert saved["close_contact_state"] == "off"
+    assert saved["contact_settle_seconds"] == 0
     assert saved["open_travel_seconds"] == 35
     assert saved["travel_margin_seconds"] == 10
     assert saved["dock_settle_seconds"] == 5

@@ -89,7 +89,7 @@ from .garage_config import (
     NUMERIC_RANGES,
     GarageConfigError,
     longest_endpoint_wait,
-    required_timing_fields,
+    visible_timing_fields,
     suggested_timing_values,
     validate_binding,
     validate_binding_ownership,
@@ -379,8 +379,11 @@ class RoborockOptionsFlowHandler(OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Manage the options."""
-        return await self.async_step_drawables(user_input)
+        """Separate display preferences from device control."""
+        choices = ["drawables"]
+        if self._garage_devices():
+            choices.append("garage_select")
+        return self.async_show_menu(step_id="init", menu_options=choices)
 
     async def async_step_drawables(
         self, user_input: dict[str, Any] | None = None
@@ -388,7 +391,6 @@ class RoborockOptionsFlowHandler(OptionsFlow):
         """Manage status polling and map drawable options."""
         errors: dict[str, str] = {}
         invalid_fields: dict[str, str] = {}
-        configure_garage = False
         if user_input is not None:
             user_input = dict(user_input)
             # Sections are presentation only; keep the existing options format
@@ -397,7 +399,7 @@ class RoborockOptionsFlowHandler(OptionsFlow):
                 values = user_input.pop(group, None)
                 if values is not None:
                     user_input.update(values)
-            configure_garage = user_input.pop("do_configure_garage", False)
+            user_input.pop("do_configure_garage", None)  # Never persist a retired navigation field.
             numeric_ranges = {
                 CONF_V1_LOCAL_STATUS_POLL_INTERVAL: (MIN_V1_LOCAL_STATUS_POLL_INTERVAL, MAX_V1_LOCAL_STATUS_POLL_INTERVAL),
                 CONF_V1_MAP_POSITION_POLL_INTERVAL: (MIN_V1_MAP_POSITION_POLL_INTERVAL, MAX_V1_MAP_POSITION_POLL_INTERVAL),
@@ -442,8 +444,6 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             self.options[CONF_SHOW_WALLS] = user_input.pop(CONF_SHOW_WALLS)
             self.options.setdefault(DRAWABLES, {}).update(user_input)
             if not errors:
-                if configure_garage:
-                    return await self.async_step_garage_select()
                 return self._finish_options()
 
         current_interval = self.options.get(
@@ -575,7 +575,6 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             if marker.schema not in monitoring_fields
         }
         data_schema = {
-            vol.Optional("do_configure_garage", default=configure_garage): bool,
             vol.Required("monitoring"): section(
                 vol.Schema(monitoring_schema), {"collapsed": False}
             ),
@@ -620,10 +619,12 @@ class RoborockOptionsFlowHandler(OptionsFlow):
     async def async_step_garage_select(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Select the robot explicitly, including for single-robot entries."""
+        """Skip the picker only when there is exactly one eligible device."""
         devices = self._garage_devices()
         if not devices:
             return self.async_abort(reason="no_supported_v1")
+        if user_input is None and len(devices) == 1:
+            user_input = {"duid": next(iter(devices))}
         errors: dict[str, str] = {}
         if user_input is not None:
             if user_input.get("duid") not in devices:
@@ -633,9 +634,7 @@ class RoborockOptionsFlowHandler(OptionsFlow):
                 self._garage_draft = None
                 self._garage_equal_leaves = False
                 self._exit_preview = None
-                if user_input.get("review_exit") is True:
-                    return await self.async_step_garage_exit()
-                return await self.async_step_garage_geometry()
+                return await self.async_step_garage_menu()
         return self.async_show_form(
             step_id="garage_select",
             data_schema=vol.Schema({
@@ -643,9 +642,31 @@ class RoborockOptionsFlowHandler(OptionsFlow):
                     options=[{"value": duid, "label": name} for duid, name in devices.items()],
                     mode=SelectSelectorMode.DROPDOWN,
                 )),
-                vol.Optional("review_exit", default=False): bool,
             }),
             errors=errors,
+        )
+
+    async def async_step_garage_menu(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Only advertise actionable reviews. The review itself rechecks consent."""
+        devices = self._garage_devices()
+        if self._garage_duid not in devices:
+            return self.async_abort(reason="unsupported_robot")
+        choices = ["garage_geometry", "garage"]
+        saved = self.options.get(CONF_GARAGE_BINDINGS, {}).get(self._garage_duid, {})
+        if saved.get("enabled"):
+            choices.append("garage_timing")
+        special_mode = saved.get("exit_clearance_mode") == "sweep" or saved.get("exit_verification_pending")
+        runtime = getattr(self._garage_coordinator(), "garage_runtime", None)
+        preview = {}
+        if not special_mode and runtime is not None and getattr(runtime, "fixed_review", None):
+            preview = runtime.diagnostic_exit_clearance()
+        if special_mode or (preview.get("review_revision") and preview.get("revision") and preview.get("target")):
+            choices.append("garage_exit")
+        return self.async_show_menu(
+            step_id="garage_menu", menu_options=choices,
+            description_placeholders={"robot": devices[self._garage_duid]},
         )
 
     async def async_step_garage_exit(
@@ -823,14 +844,12 @@ class RoborockOptionsFlowHandler(OptionsFlow):
         if user_input is not None:
             previous_type = values.get('door_type', 'unconfigured')
             submitted = dict(user_input)
-            advanced = submitted.pop('show_advanced_settings', False)
+            submitted.pop('show_advanced_settings', None)
             equal = submitted.pop('equal_door_leaves', False)
-            if not isinstance(advanced, bool) or not isinstance(equal, bool):
+            if not isinstance(equal, bool):
                 return self._garage_form('garage_geometry', {'base': 'invalid_boolean_value'})
             values.update(submitted)
             values['geometry_schema'] = 2
-            if advanced:
-                return await self.async_step_garage()
             if equal and not getattr(self, '_garage_equal_leaves', False):
                 width = values.get('door_width_mm')
                 if type(width) in (int, float) and math.isfinite(width) and width > 0:
@@ -841,6 +860,10 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             self._garage_equal_leaves = equal
             if values.get('door_type', 'unconfigured') != previous_type:
                 return self._garage_form('garage_geometry')
+            if values.get('enabled') and not all(
+                values.get(key) for key in ('cover_entity_id', 'open_source', 'close_source')
+            ):
+                return await self.async_step_garage()
             try:
                 return self._save_garage_binding()
             except GarageConfigError as error:
@@ -905,9 +928,10 @@ class RoborockOptionsFlowHandler(OptionsFlow):
         return self._garage_form("garage_timing")
 
     def _save_garage_binding(self) -> ConfigFlowResult:
-        binding = validate_binding(
-            self._garage_values(), supported=self._garage_duid in self._garage_devices()
-        )
+        values = self._garage_values()
+        if values.get("enabled") and "contact" in (values.get("open_source"), values.get("close_source")):
+            values.setdefault("contact_settle_seconds", 0)
+        binding = validate_binding(values, supported=self._garage_duid in self._garage_devices())
         saved = self.options.get(CONF_GARAGE_BINDINGS, {}).get(self._garage_duid, {})
         if saved.get("exit_verification_pending") or any(
             binding.get(key) != saved.get(key)
@@ -924,7 +948,13 @@ class RoborockOptionsFlowHandler(OptionsFlow):
                 required = CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE
                 if not isinstance(features, int) or features & required != required:
                     raise GarageConfigError("unsupported_cover", "cover_entity_id")
+                if binding["task_door_mode"] == "after_exit" and not features & CoverEntityFeature.STOP:
+                    raise GarageConfigError("unsupported_cover_stop", "cover_entity_id")
             self._validate_garage_ownership(binding)
+            if not saved and "door_type" not in binding and "geometry_schema" not in binding:
+                # Hardware-first setup: keep validated answers while the user
+                # chooses the geometry, including an explicit unconfigured door.
+                return self._garage_form("garage_geometry")
         return self._finish_options(binding)
 
     def _finish_options(self, binding: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -973,7 +1003,7 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             return self._garage_feedback_fields()
         values = self._garage_values()
         if step_id == 'garage_geometry':
-            fields = ['enabled', 'door_type', 'show_advanced_settings']
+            fields = ['enabled', 'door_type']
             door_type = values.get('door_type', 'unconfigured')
             if door_type in DOOR_TYPES and door_type != 'unconfigured':
                 fields.extend(('parked_body_to_door_gap_mm', 'door_width_mm',
@@ -984,7 +1014,7 @@ class RoborockOptionsFlowHandler(OptionsFlow):
                     'lift_up': ('door_panel_height_mm',),
                 }[door_type])
             return tuple(fields)
-        fields = list(required_timing_fields(values))
+        fields = list(visible_timing_fields(values))
         sources = (values.get("open_source"), values.get("close_source"))
         if "timed" in sources or ("position" in sources and values.get("position_kind") == "estimated"):
             fields.append("allow_estimated")
@@ -1151,7 +1181,6 @@ class RoborockOptionsFlowHandler(OptionsFlow):
             field("enabled", False): bool,
             field("cover_entity_id"): EntitySelector(EntitySelectorConfig(domain="cover")),
             field("task_door_mode", "after_exit"): choice(["hold_open", "after_exit"], "garage_task_mode"),
-            field('show_advanced_settings', False): bool,
             field('equal_door_leaves', getattr(self, '_garage_equal_leaves', False)): bool,
             field("open_source"): choice(list(EVIDENCE_SOURCES), "garage_evidence_source"),
             field("close_source"): choice(list(EVIDENCE_SOURCES), "garage_evidence_source"),

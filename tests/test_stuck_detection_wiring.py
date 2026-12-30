@@ -131,7 +131,7 @@ def test_options_flow_exposes_the_stuck_settings() -> None:
     from test_options_ui import _normal_options, _options_handler
 
     handler = _options_handler()
-    page = asyncio.run(handler.async_step_init())
+    page = asyncio.run(handler.async_step_drawables())
     monitoring = next(value for marker, value in page["data_schema"].items() if marker.key == "monitoring")
     expected = {"v1_stuck_detection_enabled": False, "v1_stuck_window": 90, "v1_stuck_radius": 350}
     assert expected.keys() <= {marker.key for marker in monitoring.schema}

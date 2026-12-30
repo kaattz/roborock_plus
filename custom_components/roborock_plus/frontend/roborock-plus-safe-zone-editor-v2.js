@@ -747,7 +747,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
       ${legacy && !cabinet && valid(target) ? '<div class="helper">黄点来自已保存的无框候选，可能与原标定的方向和范围不同。</div>' : ""}
       <p class="helper">预览版本 ${version(exit.revision)}<br>核对版本 ${version(exit.review_revision)}</p>
       <a class="settings-link" href="/config/integrations/integration/roborock_plus" target="_blank" rel="noopener noreferrer">去集成选项核对和切换模式</a>
-      <p class="helper">打开 Roborock Plus 配置 → 车库控制，勾选「核对出库目标和模式」。请先核对现场通道和外部联动，返回后重新加载地图。</p>
+      <p class="helper">打开 Roborock Plus 配置 → 车库门控制，有可用候选时选择「核对出库目标和模式」。请先核对现场通道和外部联动，返回后重新加载地图。</p>
     </details>`;
   }
 
@@ -842,7 +842,7 @@ class RoborockPlusSafeZoneEditor extends HTMLElement {
         ${needsSizes ? `<div class="setup-notice"><strong>先补齐安装尺寸</strong><p>请填写或修正：${missing.join('、')}。</p></div>` : ''}
         <div class="helper">${model} · ${side}${hinge ? ` · ${hinge}` : ''}<br>${dimensions}<br>${values}</div>
         <a class="settings-link" href="/config/integrations/integration/roborock_plus" target="_blank" rel="noopener noreferrer">${needsSizes ? '去填写尺寸' : '修改尺寸'}</a>
-        <div class="helper">打开 Roborock Plus 的配置 → 车库控制。设置后返回，点击顶部刷新按钮重新加载地图。</div>
+        <div class="helper">打开 Roborock Plus 的配置 → 车库门控制。设置后返回，点击顶部刷新按钮重新加载地图。</div>
         <details id="door-measurement-help" class="measurement-help"><summary>怎么选择门型、测量间隙？</summary>
           <div class="door-types"><span>↶ 单扇平开</span><span>↶ ↷ 双扇平开</span><span>↑ 上翻门</span></div>
           <div class="measurement-diagram" role="img" aria-label="俯视示意：从停靠机器人靠门侧的外缘，测到关闭柜门的内侧面">

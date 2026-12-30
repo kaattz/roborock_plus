@@ -1227,7 +1227,6 @@
           "v1_stuck_detection_enabled": "卡住检测",
           "v1_stuck_radius": "卡住判定半径（必填）",
           "v1_stuck_window": "卡住判定时长（必填）",
-          "do_configure_garage": "继续配置单机车库控制",
           "charger": "充电座",
           "cleaned_area": "已清扫区域",
           "goto_path": "导航路线",
@@ -1256,7 +1255,6 @@
           "v1_stuck_detection_enabled": "扫地机应该移动却停着不动时上报——扫地机顶住柜门就是这个表现。会发出 roborock_plus_vacuum_stuck 事件并点亮「卡住」传感器。本集成只负责上报，停止扫地机交给自动化。",
           "v1_stuck_radius": "扫地机在地图坐标里允许漂移多大范围仍算「没动」。默认 200 足以滤掉静止采样的 1~2 单位抖动。如果扫地机沿边缓慢作业时被误报卡住，可以调大。",
           "v1_stuck_window": "扫地机在判定半径内停留多少秒算「卡住」。默认 120。检测需要在这个窗口内有若干次采样，所以也取决于危险区坐标轮询间隔。",
-          "do_configure_garage": "勾选后继续为本条目的 V1 扫地机配置车库；本页改动会在流程最后提交时与车库设置一起保存。旧版保护不会自动迁移。",
           "charger": "在地图上显示充电座。",
           "cleaned_area": "在地图上显示已清扫的区域。",
           "goto_path": "在地图上显示前往目标点的路线。",
@@ -1278,7 +1276,7 @@
           "virtual_walls": "在地图上显示虚拟墙。",
           "zones": "在地图上显示区域。"
         },
-        "description": "选择是否继续配置车库；其余选项按运行监测和地图显示分组。数字项为必填，缺失或无效时会指出字段名称。\n\n当前状态轮询：{current_interval} 秒；危险区坐标轮询：{current_map_interval} 秒。",
+        "description": "设置运行监测与地图显示。数字项为必填，缺失或无效时会指出字段名称。\n\n当前状态轮询：{current_interval} 秒；危险区坐标轮询：{current_map_interval} 秒。",
         "title": "Roborock Plus 选项",
         "sections": {
           "monitoring": {
@@ -1355,17 +1353,15 @@
         "title": "选择车库扫地机",
         "description": "明确选择本集成条目中的 V1 扫地机。每扇门只能有一个管理者。",
         "data": {
-          "duid": "扫地机",
-          "review_exit": "核对出库目标和模式"
+          "duid": "扫地机"
         },
         "data_description": {
-          "duid": "绑定到稳定的设备 duid，不依赖可变的实体名称。",
-          "review_exit": "打开已启用设备的出库核对页。要编辑尺寸和门磁，请取消勾选。"
+          "duid": "绑定到稳定的设备 duid，不依赖可变的实体名称。"
         }
       },
       "garage": {
         "title": "基本设置与来源",
-        "description": "配置 {robot}。先选门、任务模式和全开／全闭来源；启用后继续填写所选来源需要的参数，最后确认交接才会保存启用。关闭时可直接保存不完整草稿。新绑定默认关闭，任务模式默认为 after_exit。",
+        "description": "配置 {robot}。先选门、任务模式和全开／全闭来源；启用后继续填写所选来源需要的参数，最后确认交接才会保存启用。关闭时可直接保存不完整草稿。新绑定默认关闭，任务模式默认为 after_exit。\n\n更改已启用的车库绑定会立即重载集成。请在机器人已停靠且无任务时保存。",
         "data": {
           "enabled": "启用车库控制",
           "cover_entity_id": "车库门 cover 实体",
@@ -1407,12 +1403,11 @@
       },
       "garage_timing": {
         "title": "时长和安全确认",
-        "description": "通常只需填写实测开门或关门时间，其他辅助参数已填建议值，可按实际情况修改。星号项必须填写，原有值不会被覆盖。两个确认框请核实后手动勾选。未选来源的旧参数会保留；离线反馈不能产生通行许可。 回程先确认暂停，再主动读取一次地图；按设计假设将该次响应中的坐标视为最终停止位置，这不是已验证的固件保证。读取失败或坐标无效（position_unverifiable）、位于门扇危险区时保持暂停。\n\n{exit_from_dock}",
+        "description": "通常只需填写实测开门或关门时间，其他辅助参数已填建议值，可按实际情况修改。星号项必须填写，原有值不会被覆盖。两个确认框请核实后手动勾选。未选来源的旧参数会保留；离线反馈不能产生通行许可。 回程先确认暂停，再主动读取一次地图；按设计假设将该次响应中的坐标视为最终停止位置，这不是已验证的固件保证。读取失败或坐标无效（position_unverifiable）、位于门扇危险区时保持暂停。\n\n{exit_from_dock}\n\n更改已启用的车库绑定会立即重载集成。请在机器人已停靠且无任务时保存。",
         "data": {
           "open_travel_seconds": "完整开门时间",
           "close_travel_seconds": "完整关门时间",
           "travel_margin_seconds": "行程余量",
-          "contact_settle_seconds": "触点稳定时间",
           "position_settle_seconds": "位置稳定时间",
           "operation_timeout_seconds": "门动作超时",
           "dock_settle_seconds": "停靠稳定时间",
@@ -1427,7 +1422,6 @@
           "open_travel_seconds": "必填，1–600 秒。用秒表测门从全关到完全打开的时间，实测35秒就填35。此项没有通用默认值，不能用建议值代替实测。",
           "close_travel_seconds": "必填，1–600 秒。用秒表测门从全开到完全关闭的时间；可能与开门不同，不自动照搬。",
           "travel_margin_seconds": "建议10秒，可填0–120秒。额外加在实测行程之后，给门变慢留余量；每次行程只加一次。",
-          "contact_settle_seconds": "建议1秒，可填0–60秒。到位触点连续保持这段时间后才确认，避免短暂抖动。不能把不可靠来源变成可靠反馈。",
           "position_settle_seconds": "建议2秒，可填0–60秒。位置连续处于到位范围后才确认；目标回声仍属于估算。",
           "operation_timeout_seconds": "初次建议至少90秒，已有较长行程时会给出更大的建议值。必须大于最长到位等待：例如开门35秒加余量10秒，需要大于45秒，可填90秒。超时只会阻塞，不会放行机器人。",
           "dock_settle_seconds": "建议5秒，可填1–300秒。回到基站后等待状态稳定，至少两次新鲜观测跨越这段时间；旧样本不计。",
@@ -1441,7 +1435,7 @@
       },
       "garage_geometry": {
         "title": "门尺寸与停靠间隙",
-        "description": "先选门型并提交，再填写尺寸。测量机器人正常停靠时，机身靠门侧最外缘到关闭柜门平面的水平垂直间隙；不用量基站。已有值优先保留，首次安全余量建议 100 mm，实际尺寸未知则留空。保存只保存草稿；随后在地图读取机身圆圈、选择出库箭头、确认居中并现场核对。暂停后新请求的位置按设计假设视为停止位置；读取失败（position_unverifiable）时保持暂停。 已保存安全余量：{saved_margin} mm；已保存单扇长度：{saved_leaf} mm（— 表示未保存）。",
+        "description": "先选门型并提交，再填写尺寸。测量机器人正常停靠时，机身靠门侧最外缘到关闭柜门平面的水平垂直间隙；不用量基站。已有值优先保留，首次安全余量建议 100 mm，实际尺寸未知则留空。保存只保存草稿；随后在地图读取机身圆圈、选择出库箭头、确认居中并现场核对。暂停后新请求的位置按设计假设视为停止位置；读取失败（position_unverifiable）时保持暂停。 已保存安全余量：{saved_margin} mm；已保存单扇长度：{saved_leaf} mm（— 表示未保存）。\n\n更改已启用的车库绑定会立即重载集成。请在机器人已停靠且无任务时保存。",
         "data": {
           "door_type": "门型",
           "door_width_mm": "门横向跨度",
@@ -1455,7 +1449,6 @@
           "safety_margin_mm": "安全余量",
           "enabled": "启用车库控制",
           "parked_body_to_door_gap_mm": "停靠机身靠门侧到柜门间隙",
-          "show_advanced_settings": "高级：实体、反馈与时间",
           "equal_door_leaves": "我确认双扇门等宽"
         },
         "data_description": {
@@ -1471,19 +1464,35 @@
           "safety_margin_mm": "已有值优先；首次建议 100 mm，须现场核对。补偿定位、测量和门厚误差，不是安全保证。",
           "enabled": "新绑定默认关闭；保存尺寸不会确认几何。",
           "parked_body_to_door_gap_mm": "实测水平垂直距离，单位 mm。只适用于圆形机身且地图原始坐标是实际圆心；不能确定时不要确认几何。",
-          "show_advanced_settings": "需要设置门实体、到位反馈或时间时打开；未打开的原配置完整保留。",
           "equal_door_leaves": "勾选并提交后，缺失扇宽按门宽一半预填；已有扇宽不覆盖。仍须现场核对。"
         }
       },
       "garage_exit": {
         "title": "出库核对与授权",
-        "description": "{robot} · 当前模式 {mode} · 监督状态 {supervision}\n\n目标 {target} · 几何有效 {geometry} · 运行许可 {permission}\n\n诊断 {reason}\n\n预览版本 {revision}\n\n旧模式（legacy）下的目标仅供对照。请在 Zones 核对通道和出柜方向。绕过集成的开关门联动、自动解锁需另行排查。授权不会发起清扫，监督期间全程禁止自动关门。正式模式（sweep）须先完成监督验证，自动关门需单独批准。",
+        "description": "{robot} · 当前模式 {mode} · 监督状态 {supervision}\n\n目标 {target} · 几何有效 {geometry} · 运行许可 {permission}\n\n诊断 {reason}\n\n预览版本 {revision}\n\n旧模式（legacy）下的目标仅供对照。请在 Zones 核对通道和出柜方向。绕过集成的开关门联动、自动解锁需另行排查。授权不会发起清扫，监督期间全程禁止自动关门。正式模式（sweep）须先完成监督验证，自动关门需单独批准。\n\n更改已启用的车库绑定会立即重载集成。请在机器人已停靠且无任务时保存。",
         "data": {
           "action": "本次操作",
           "physical_checked": "已现场核对并确认本次操作"
         },
         "data_description": {
           "physical_checked": "请确认扫地机已安全停靠、门状态明确、外部联动无冲突。切换前还须现场核实路线、停位和净空。保存后重载集成并复核。"
+        }
+      },
+      "init": {
+        "title": "配置 Roborock Plus",
+        "menu_options": {
+          "drawables": "监测与地图显示",
+          "garage_select": "车库门控制"
+        }
+      },
+      "garage_menu": {
+        "title": "车库门控制",
+        "description": "{robot} · 更改已启用的车库绑定会立即重载集成。请在机器人已停靠且无任务时保存。",
+        "menu_options": {
+          "garage_geometry": "门扇尺寸与停靠间隙",
+          "garage": "门实体、反馈与时间",
+          "garage_timing": "时间与受控出库",
+          "garage_exit": "核对出库目标和模式"
         }
       }
     },
@@ -1562,7 +1571,8 @@
       "exit_legacy_invalid": "普通模式的出柜目标或停靠位置尚未通过核验。",
       "missing_controlled_exit_target": "请填写受控出库所需的超时时间和表单中显示的出库距离。",
       "invalid_controlled_exit_direction": "请选择有效的出库方向。",
-      "options_changed": "打开表单后设置已更新。请重新打开表单查看最新设置，再修改。"
+      "options_changed": "打开表单后设置已更新。请重新打开表单查看最新设置，再修改。",
+      "unsupported_cover_stop": "自动关门要求柜门支持停止动作。请选择支持停止的柜门，或将任务期间的门设置为保持打开。"
     },
     "abort": {
       "no_supported_v1": "本条目尚无已加载的 V1 扫地机，请先恢复集成连接。",

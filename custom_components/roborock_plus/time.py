@@ -18,7 +18,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import DOMAIN
 from .coordinator import RoborockConfigEntry, RoborockDataUpdateCoordinator
-from .entity import RoborockEntityV1
+from .entity import RoborockCoordinatedEntityV1
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -138,7 +138,7 @@ async def async_setup_entry(
     )
 
 
-class RoborockTimeEntity(RoborockEntityV1, TimeEntity):
+class RoborockTimeEntity(RoborockCoordinatedEntityV1, TimeEntity):
     """A class to let you set options on a Roborock vacuum where the potential options are fixed."""
 
     entity_description: RoborockTimeDescription
@@ -152,9 +152,7 @@ class RoborockTimeEntity(RoborockEntityV1, TimeEntity):
     ) -> None:
         """Create a time entity."""
         self.entity_description = entity_description
-        super().__init__(
-            unique_id, coordinator.device_info, api=coordinator.properties_api.command
-        )
+        super().__init__(unique_id, coordinator)
         self._trait = trait
 
     @property
@@ -171,3 +169,4 @@ class RoborockTimeEntity(RoborockEntityV1, TimeEntity):
                 translation_domain=DOMAIN,
                 translation_key="update_options_failed",
             ) from err
+        self.async_write_ha_state()

@@ -120,7 +120,7 @@ def exit_fixture():
     entry = flow.config_entry
     flow.hass.data = {'roborock_plus_options_snapshot': {entry.entry_id: options}}
     events = []
-    preview = {'revision': 'abc', 'target': {'x': 112, 'y': 250}, 'mode': 'legacy',
+    preview = {'revision': 'abc', 'review_revision': 'review', 'target': {'x': 112, 'y': 250}, 'mode': 'legacy',
                'permitted': False, 'geometry_valid': True, 'reason': 'field_check', 'supervision': 'none'}
 
     async def change(action, revision, save):
@@ -136,12 +136,15 @@ def exit_fixture():
         return True
 
     old = SimpleNamespace(
-        exit_clearance=lambda: preview, async_exit_options=change, owns_garage_work=lambda: False,
+        fixed_review=True, diagnostic_exit_clearance=lambda: preview, exit_clearance=lambda: preview,
+        async_exit_options=change, owns_garage_work=lambda: False,
         publish=lambda: None, shutdown=lambda: events.append('shutdown'), notify=events.append,
     )
     entry.runtime_data.v1[0].garage_runtime = old
     flow.hass.config_entries.async_update_entry = update
-    selected = asyncio.run(flow.async_step_garage_select({'duid': 'robot-a', 'review_exit': True}))
+    menu = asyncio.run(flow.async_step_garage_select())
+    assert menu["menu_options"] == ["garage_geometry", "garage", "garage_timing", "garage_exit"]
+    selected = asyncio.run(flow.async_step_garage_exit())
     assert selected['step_id'] == 'garage_exit'
     assert selected['description_placeholders']['revision'] == 'abc'
     assert '112' in selected['description_placeholders']['target']
@@ -151,6 +154,30 @@ def exit_fixture():
 def submit(flow, **changes):
     request = {'action': 'arm', 'physical_checked': True}
     return asyncio.run(flow.async_step_garage_exit({**request, **changes}))
+
+
+@pytest.mark.parametrize("missing", ["review_revision", "revision", "target", "fixed_review"])
+def test_incomplete_candidate_hides_review_without_changing_permission(missing):
+    flow, events, preview, runtime = exit_fixture()
+    if missing == "fixed_review":
+        runtime.fixed_review = None
+    else:
+        preview.pop(missing)
+
+    def forbidden():
+        raise AssertionError("listing menu choices must not reauthorize the exit")
+
+    runtime.exit_clearance = forbidden
+    menu = asyncio.run(flow.async_step_garage_menu())
+    assert "garage_exit" not in menu["menu_options"]
+    assert not events
+
+
+@pytest.mark.parametrize("saved", [{"exit_clearance_mode": "sweep"}, {"exit_verification_pending": True}])
+def test_review_remains_reachable_for_special_modes_without_a_candidate(saved):
+    flow = _options_handler({"garage_bindings": {"robot-a": {**_valid_garage(), **saved}}})
+    menu = asyncio.run(flow.async_step_garage_select())
+    assert "garage_exit" in menu["menu_options"]
 
 
 def test_exit_requires_explicit_confirmation_and_same_preview():
@@ -246,7 +273,8 @@ def test_reload_hands_off_only_once_after_matching_success(result):
 def test_exit_options_and_strategy_translated():
     for name in ('strings.json', 'translations/en.json', 'translations/zh-Hans.json'):
         data = json.loads((CONFIG_FLOW.parent / name).read_text(encoding='utf-8'))
-        assert data['options']['step']['garage_select']['data']['review_exit']
+        assert 'review_exit' not in data['options']['step']['garage_select']['data']
+        assert data['options']['step']['garage_menu']['menu_options']['garage_exit']
         step = data['options']['step']['garage_exit']
         assert {'action', 'physical_checked'} <= step['data'].keys()
         assert '{revision}' in step['description'] and '{target}' in step['description']

@@ -78,6 +78,44 @@ def make_flow(hass, entry):
     return flow
 
 
+async def drawables(flow):
+    menu = await flow.async_step_init()
+    assert menu["type"] is FlowResultType.MENU and menu["step_id"] == "init"
+    assert menu["menu_options"] == ["drawables", "garage_select"]
+    return await flow.async_step_drawables()
+
+
+@pytest.mark.parametrize("robots", [0, 1, 2])
+def test_native_menu_only_offers_available_devices(robots):
+    async def exercise():
+        with TemporaryDirectory() as directory:
+            hass = HomeAssistant(directory)
+            hass.config_entries = ConfigEntries(hass, {})
+            entry = make_entry(previous_options())
+            entry.runtime_data.v1 = [
+                SimpleNamespace(duid=f"robot-{index}", device=SimpleNamespace(name=f"Robot {index}"))
+                for index in range(robots)
+            ]
+            hass.config_entries._entries[entry.entry_id] = entry
+            flow = make_flow(hass, entry)
+            menu = await flow.async_step_init()
+            assert menu["type"] is FlowResultType.MENU and menu["step_id"] == "init"
+            expected = ["drawables", "garage_select"] if robots else ["drawables"]
+            assert menu["menu_options"] == expected
+            if robots:
+                page = await flow.async_step_garage_select()
+                if robots > 1:
+                    assert page["type"] is FlowResultType.FORM and page["step_id"] == "garage_select"
+                    assert {m.schema for m in page["data_schema"].schema} == {"duid"}
+                    page = await flow.async_step_garage_select(page["data_schema"]({"duid": "robot-1"}))
+                assert page["type"] is FlowResultType.MENU and page["step_id"] == "garage_menu"
+                assert page["menu_options"] == ["garage_geometry", "garage"]
+                assert flow._garage_duid == f"robot-{robots-1}"
+            assert dict(entry.options) == previous_options()
+
+    asyncio.run(exercise())
+
+
 def test_native_home_sections_have_real_expandable_serializer_and_collapse_state():
     async def exercise():
         with TemporaryDirectory() as directory:
@@ -87,7 +125,7 @@ def test_native_home_sections_have_real_expandable_serializer_and_collapse_state
             entry = make_entry(previous_options())
             hass.config_entries._entries[entry.entry_id] = entry
             flow = make_flow(hass, entry)
-            page = await flow.async_step_init()
+            page = await drawables(flow)
             schema = page["data_schema"]
             sections = {
                 marker.schema: validator for marker, validator in schema.schema.items()
@@ -95,7 +133,7 @@ def test_native_home_sections_have_real_expandable_serializer_and_collapse_state
             }
             assert set(sections) == {"monitoring", "map_display"}
             serialized = FlowManagerIndexView(None)._prepare_result_json(page)["data_schema"]
-            assert serialized[0]["name"] == "do_configure_garage"
+            assert {field["name"] for field in serialized} == {"monitoring", "map_display"}
             groups = {field["name"]: field for field in serialized if field["type"] == "expandable"}
             assert groups["monitoring"]["expanded"] is True
             assert groups["map_display"]["expanded"] is False
@@ -145,6 +183,10 @@ def test_real_options_manager_keeps_missing_and_null_until_user_corrects_them(mo
             }
             remove_listener = entry.add_update_listener(integration._async_options_updated)
             page = await hass.config_entries.options.async_init(entry.entry_id)
+            assert page["type"] is FlowResultType.MENU and page["step_id"] == "init"
+            page = await hass.config_entries.options.async_configure(
+                page["flow_id"], {"next_step_id": "drawables"}
+            )
             assert page["type"] is FlowResultType.FORM
             assert page["step_id"] == "drawables"
             submitted = options_schema_input(page["data_schema"], {
@@ -211,12 +253,12 @@ def test_grouped_finish_preserves_legacy_and_zero_false_without_nested_persisten
             }
             remove_listener = entry.add_update_listener(integration._async_options_updated)
             flow = make_flow(hass, entry)
-            page = await flow.async_step_init()
+            page = await drawables(flow)
             submitted = options_schema_input(page["data_schema"], {
                 "clean_command_watch_timeout": 0, "v1_stuck_detection_enabled": False,
                 "show_rooms": False, "path": False,
             })
-            assert set(submitted) == {"do_configure_garage", "monitoring", "map_display"}
+            assert set(submitted) == {"monitoring", "map_display"}
             result = await flow.async_step_drawables(submitted)
             assert result["type"] is FlowResultType.CREATE_ENTRY
             assert reloads == [] and dict(entry.options) == previous
@@ -246,13 +288,8 @@ def test_grouped_finish_preserves_legacy_and_zero_false_without_nested_persisten
     asyncio.run(exercise())
 
 
-def test_grouped_duplicate_binding_error_preserves_monitoring_and_map_edits():
-    """The only cross-entry conflict left: two enabled bindings on one cover.
-
-    The flat guard's conflict is gone with the guard itself, so this now drives
-    the real duplicate case and keeps asserting that a rejected submit does not
-    discard the operator's other edits.
-    """
+def test_grouped_save_preserves_old_cover_and_does_not_reactivate_legacy_guard():
+    """Another entry's cover cannot prevent an independent display edit."""
     async def exercise():
         with TemporaryDirectory() as directory:
             hass = HomeAssistant(directory)
@@ -266,20 +303,17 @@ def test_grouped_duplicate_binding_error_preserves_monitoring_and_map_edits():
             hass.config_entries._entries[entry.entry_id] = entry
             hass.config_entries._entries[owner.entry_id] = owner
             flow = make_flow(hass, entry)
-            page = await flow.async_step_init()
-            submitted = {
-                key: value for key, value in previous.items()
-                if key not in ("drawables", "garage_bindings", "garage_initialized_duids", "retained_option")
-            }
-            submitted.update({
+            page = await drawables(flow)
+            submitted = options_schema_input(page["data_schema"], {
                 "clean_command_watch_timeout": 0, "v1_stuck_detection_enabled": False,
-                "show_rooms": False, "path": False, "do_configure_garage": True,
+                "show_rooms": False, "path": False,
             })
-            denied = await flow.async_step_drawables(submitted)
-            # A grouped submit without a garage choice simply saves; the
-            # duplicate check belongs to the garage step, which is exercised
-            # elsewhere. What matters here is that nothing is lost.
-            assert "legacy_guard_conflict" not in (denied.get("errors") or {}).values()
+            result = await flow.async_step_drawables(submitted)
+            assert result["type"] is FlowResultType.CREATE_ENTRY
+            assert result["data"]["garage_door_entity_id"] == "cover.owned"
+            assert result["data"]["garage_bindings"] == previous["garage_bindings"]
+            assert result["data"]["clean_command_watch_timeout"] == 0
+            assert result["data"]["show_rooms"] is False and result["data"]["drawables"]["path"] is False
     asyncio.run(exercise())
 
 
@@ -303,10 +337,10 @@ def test_native_backend_monitoring_errors_are_localized_complete_and_preserve_in
             entry = make_entry(previous)
             hass.config_entries._entries[entry.entry_id] = entry
             flow = make_flow(hass, entry)
-            page = await flow.async_step_init()
+            page = await drawables(flow)
             submitted = options_schema_input(page["data_schema"], {
                 "clean_command_watch_timeout": 0, "v1_stuck_detection_enabled": False,
-                "show_rooms": False, "path": False, "do_configure_garage": True,
+                "show_rooms": False, "path": False,
             })
             monitoring = submitted["monitoring"]
             if case == "missing_one":
@@ -360,7 +394,7 @@ def test_native_backend_monitoring_errors_are_localized_complete_and_preserve_in
                 marker.schema: marker for marker in reflected_markers["map_display"].schema.schema
             }
             root_markers = {marker.schema: marker for marker in denied["data_schema"].schema}
-            assert default(root_markers["do_configure_garage"]) is True
+            assert "do_configure_garage" not in root_markers
             assert default(reflected_map["show_rooms"]) is False
             assert default(reflected_map["path"]) is False
             assert default(reflected_numbers["v1_stuck_detection_enabled"]) is False

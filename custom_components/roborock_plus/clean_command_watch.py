@@ -116,6 +116,16 @@ def build_clean_command_not_started_data(
     return data
 
 
+WATCHERS = f"{DOMAIN}_clean_command_watchers"
+
+
+def cancel_clean_watch(hass: Any, coordinator: Any) -> None:
+    """Retire only this device's generic watcher, never a garage sequence."""
+    watchers = getattr(hass, 'data', {}).get(WATCHERS)
+    if watchers and (task := watchers.pop(coordinator.duid, None)) is not None and not task.done():
+        task.cancel()
+
+
 def async_watch_clean_command_started(
     hass: Any,
     coordinator: Any,
@@ -127,16 +137,27 @@ def async_watch_clean_command_started(
 
     Runs as a background task so the calling service returns immediately.
     """
+    cancel_clean_watch(hass, coordinator)
+    runtime = getattr(coordinator, "garage_runtime", None)
+    if runtime is not None and runtime.monitors_clean_start(command):
+        return
     timeout = resolve_clean_command_watch_timeout(coordinator.config_entry.options)
     if timeout <= 0:
         return
+
+    watchers = hass.data.setdefault(WATCHERS, {})
+    duid = coordinator.duid
+
+    def finished(task: asyncio.Task) -> None:
+        if watchers.get(duid) is task:
+            watchers.pop(duid)
 
     async def _watch() -> None:
         started = await async_watch_until_task_starts(
             timeout=timeout,
             is_task_active=lambda: _task_active(coordinator),
         )
-        if started:
+        if started or watchers.get(duid) is not asyncio.current_task():
             return
         hass.bus.async_fire(
             EVENT_CLEAN_COMMAND_NOT_STARTED,
@@ -148,11 +169,14 @@ def async_watch_clean_command_started(
             ),
         )
 
-    coordinator.config_entry.async_create_background_task(
+    task = coordinator.config_entry.async_create_background_task(
         hass,
         _watch(),
         name=f"{DOMAIN}_watch_clean_command",
+        eager_start=False,
     )
+    watchers[duid] = task
+    task.add_done_callback(finished)
 
 
 def _task_active(coordinator: Any) -> bool | None:

@@ -12,7 +12,7 @@ import pytest
 from homeassistant.core import HomeAssistant
 import voluptuous as vol
 
-from ha_native_garage import MemoryEntries
+from ha_native_garage import MemoryEntries, _binding
 from test_options_ui import parked_coordinator
 
 
@@ -25,7 +25,7 @@ def test_native_suggestions_required_fields_and_screenshot_recovery():
                 v1=[parked_coordinator("memory-robot")],
             ))
             hass.config_entries = MemoryEntries(entry)
-            hass.states.async_set("cover.memory", "closed", {"supported_features": 3})
+            hass.states.async_set("cover.memory", "closed", {"supported_features": 11})
 
             class Options(module.RoborockOptionsFlowHandler):
                 @property
@@ -37,10 +37,13 @@ def test_native_suggestions_required_fields_and_screenshot_recovery():
             flow.context = {}
             flow.handler = "roborock_plus"
             flow.flow_id = "memory-form-flow"
-            page = await flow.async_step_garage_select({"duid": "memory-robot"})
+            menu = await flow.async_step_garage_select()
+            assert menu["step_id"] == "garage_menu"
+            assert menu["menu_options"] == ["garage_geometry", "garage"]
+            page = await flow.async_step_garage_geometry()
             assert page["step_id"] == "garage_geometry"
             page = await flow.async_step_garage_geometry(page["data_schema"]({
-                "show_advanced_settings": True,
+                "enabled": True, "door_type": "unconfigured",
             }))
             assert page["step_id"] == "garage"
             page = await flow.async_step_garage(page["data_schema"]({
@@ -62,9 +65,8 @@ def test_native_suggestions_required_fields_and_screenshot_recovery():
                 page["data_schema"]({})
             suggested = page["data_schema"]({"open_travel_seconds": 35})
             assert suggested["travel_margin_seconds"] == 10
-            # A magnetic contact confirms from one reading; a non-zero settle window
-            # could never elapse without polling, which this integration does not do.
-            assert suggested["contact_settle_seconds"] == 0
+            assert "contact_settle_seconds" not in markers
+            assert "contact_settle_seconds" not in suggested
             assert suggested["operation_timeout_seconds"] == 90
             assert suggested["dock_settle_seconds"] == 5
             assert suggested["allow_estimated"] is False
@@ -102,7 +104,57 @@ def test_native_suggestions_required_fields_and_screenshot_recovery():
             assert binding["open_travel_seconds"] == 35
             assert binding["operation_timeout_seconds"] == 90
             assert binding["close_contact_state"] == "off"
+            assert binding["contact_settle_seconds"] == 0
             assert "close_travel_seconds" not in binding
             assert "position_settle_seconds" not in binding
             await hass.async_block_till_done()
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("mode,features,error", [
+    ("after_exit", 1, "unsupported_cover"),
+    ("after_exit", 3, "unsupported_cover_stop"),
+    ("after_exit", 11, None),
+    ("hold_open", 3, None),
+])
+def test_native_timing_shortcut_preserves_contact_delay_and_rechecks_cover(mode, features, error):
+    async def exercise():
+        module = importlib.import_module("custom_components.roborock_plus.config_flow")
+        with TemporaryDirectory() as directory:
+            hass = HomeAssistant(directory)
+            binding = dict(_binding(), task_door_mode=mode, contact_settle_seconds=2,
+                           operation_timeout_seconds=30, dock_settle_seconds=5)
+            entry = NS(entry_id="memory-timing", options={"garage_bindings": {"robot": binding}},
+                       data={}, runtime_data=NS(v1=[parked_coordinator("robot")]))
+            hass.config_entries = MemoryEntries(entry)
+            hass.states.async_set(binding["cover_entity_id"], "closed", {"supported_features": features})
+
+            class Options(module.RoborockOptionsFlowHandler):
+                @property
+                def config_entry(self):
+                    return entry
+
+            flow = Options(entry)
+            flow.hass = hass
+            flow.context = {}
+            flow.handler = "roborock_plus"
+            flow.flow_id = "memory-timing-flow"
+            menu = await flow.async_step_garage_select()
+            assert menu["menu_options"] == ["garage_geometry", "garage", "garage_timing"]
+            timing = await flow.async_step_garage_timing()
+            assert "contact_settle_seconds" not in {m.schema for m in timing["data_schema"].schema}
+            result = await flow.async_step_garage_timing(timing["data_schema"]({
+                "operation_timeout_seconds": 32,
+            }))
+            if error:
+                assert result["step_id"] == "garage"
+                assert result["errors"]["base"] == result["errors"]["cover_entity_id"] == error
+                assert entry.options["garage_bindings"]["robot"] == binding
+            else:
+                assert result["type"] == "create_entry"
+                saved = entry.options["garage_bindings"]["robot"]
+                assert saved["operation_timeout_seconds"] == 32
+                assert saved["contact_settle_seconds"] == 2
+            await hass.async_block_till_done()
+
     asyncio.run(exercise())

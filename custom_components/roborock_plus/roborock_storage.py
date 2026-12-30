@@ -15,7 +15,6 @@ from .const import DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 STORAGE_PATH = f".storage/{DOMAIN}"
-MAPS_PATH = "maps"
 CACHE_VERSION = 2
 
 

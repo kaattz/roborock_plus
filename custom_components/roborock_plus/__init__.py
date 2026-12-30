@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Coroutine, Mapping
-from datetime import timedelta
 import logging
 from typing import Any
 
@@ -59,7 +58,6 @@ from .services import async_setup_services
 from .garage_runtime import async_setup_garages, INITIALIZED_KEY
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
-SCAN_INTERVAL = timedelta(seconds=30)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -195,8 +193,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RoborockConfigEntry) -> 
             translation_key="home_data_fail",
         ) from err
 
-    async def shutdown_roborock(_: Event | None = None) -> None:
-        await asyncio.gather(device_manager.close(), cache.flush())
+    shutdown_roborock = _shutdown_once(device_manager, cache)
 
     entry.async_on_unload(
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, shutdown_roborock)
@@ -229,6 +226,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: RoborockConfigEntry) -> 
         *build_setup_functions(hass, entry, enabled_devices, user_data),
         return_exceptions=True,
     )
+    for index, result in enumerate(coordinators):
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+        if isinstance(result, Exception):
+            _LOGGER.warning(
+                "Coordinator #%d failed to initialize (%s)", index + 1, type(result).__name__
+            )
     v1_coords = [
         coord
         for coord in coordinators
@@ -404,6 +408,19 @@ def build_setup_functions(
     return [setup_coordinator(coordinator) for coordinator in coordinators]
 
 
+def _shutdown_once(device_manager, cache):
+    """Share one shutdown even if HA stop overlaps an entry unload."""
+    pending = None
+
+    async def shutdown_roborock(_: Event | None = None) -> None:
+        nonlocal pending
+        if pending is None:
+            pending = asyncio.gather(device_manager.close(), cache.flush())
+        await asyncio.shield(pending)
+
+    return shutdown_roborock
+
+
 async def setup_coordinator(
     coordinator: RoborockDataUpdateCoordinator
     | RoborockDataUpdateCoordinatorA01
@@ -419,7 +436,7 @@ async def setup_coordinator(
     """Set up a single coordinator."""
     try:
         await coordinator.async_config_entry_first_refresh()
-    except ConfigEntryNotReady:
+    except (Exception, asyncio.CancelledError):
         await coordinator.async_shutdown()
         raise
     else:
@@ -545,7 +562,10 @@ async def _async_options_updated(hass: HomeAssistant, entry: RoborockConfigEntry
 
 async def async_unload_entry(hass: HomeAssistant, entry: RoborockConfigEntry) -> bool:
     """Handle removal of an entry."""
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        hass.data.get("roborock_plus_options_snapshot", {}).pop(entry.entry_id, None)
+    return unloaded
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: RoborockConfigEntry) -> None:

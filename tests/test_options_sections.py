@@ -19,11 +19,9 @@ GROUPS = {"monitoring", "map_display"}
 
 def grouped(values):
     values = deepcopy(values)
-    navigation = values.pop("do_configure_garage", False)
     for key in LEGACY:
         values.pop(key, None)
     return {
-        "do_configure_garage": navigation,
         "monitoring": {key: values.pop(key) for key in MONITORING},
         "map_display": values,
     }
@@ -38,9 +36,13 @@ def section_defaults(page, group):
 
 
 def test_root_has_new_garage_entry_and_native_collapsible_groups():
-    page = asyncio.run(_options_handler().async_step_init())
+    handler = _options_handler()
+    menu = asyncio.run(handler.async_step_init())
+    assert menu["type"] == "menu" and menu["step_id"] == "init"
+    assert menu["menu_options"] == ["drawables", "garage_select"]
+    page = asyncio.run(handler.async_step_drawables())
     root = fields(page)
-    assert list(root) == ["do_configure_garage", "monitoring", "map_display"]
+    assert list(root) == ["monitoring", "map_display"]
     assert root["monitoring"].options["collapsed"] is False
     assert root["map_display"].options["collapsed"] is True
     assert set(section_defaults(page, "monitoring")) == MONITORING
@@ -81,12 +83,14 @@ def test_old_flat_submit_remains_compatible_with_grouped_submit():
     assert nested["data"] == flat["data"]
 
 
-def test_grouped_new_garage_navigation_keeps_options_pending_until_final_save():
-    handler = _options_handler()
-    values = {**_normal_options(), "do_configure_garage": True}
-    result = asyncio.run(handler.async_step_drawables(grouped(values)))
-    assert result["step_id"] == "garage_select"
-    assert handler.options["drawables"] == {"path": True}
+def test_without_v1_only_display_settings_available_and_old_navigation_is_not_saved():
+    handler = _options_handler(robots=())
+    menu = asyncio.run(handler.async_step_init())
+    assert menu["menu_options"] == ["drawables"]
+    assert asyncio.run(handler.async_step_garage_select())["reason"] == "no_supported_v1"
+    result = asyncio.run(handler.async_step_drawables({**_normal_options(), "do_configure_garage": True}))
+    assert result["type"] == "create_entry"
+    assert result["data"]["drawables"] == {"path": True}
     assert handler.config_entry.options == {}
     assert not GROUPS & handler.options.keys()
 
@@ -106,8 +110,7 @@ def test_a_stale_flat_guard_key_no_longer_blocks_a_grouped_edit():
     )
     handler.hass.config_entries.async_entries = lambda _: [handler.config_entry, other]
     values = {**_normal_options(), "garage_guard_enabled": True,
-              "garage_door_entity_id": "cover.door", "show_rooms": False,
-              "do_configure_garage": True}
+              "garage_door_entity_id": "cover.door", "show_rooms": False}
     page = asyncio.run(handler.async_step_drawables(grouped(values)))
     assert "legacy_guard_conflict" not in (page.get("errors") or {}).values()
 
@@ -130,6 +133,6 @@ def test_group_field_translations_follow_the_native_frontend_lookup_path():
                 assert translated["data_description"][field] == step["data_description"][field]
                 if name.endswith("zh-Hans.json"):
                     assert any("\u4e00" <= char <= "\u9fff" for char in label), field
-        assert all_group_fields == set(step["data"]) - {"do_configure_garage"}
+        assert all_group_fields == set(step["data"])
         assert "{current_interval}" in step["description"]
         assert "{current_map_interval}" in step["description"]

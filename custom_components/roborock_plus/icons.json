@@ -30,6 +30,21 @@
       },
       "garage_problem": {
         "default": "mdi:garage-alert"
+      },
+      "task_active": {
+        "default": "mdi:progress-clock"
+      },
+      "stuck": {
+        "default": "mdi:alert-circle-outline"
+      },
+      "has_danger_zone": {
+        "default": "mdi:map-marker-check"
+      },
+      "in_danger_zone": {
+        "default": "mdi:map-marker-alert"
+      },
+      "outside_danger_zone": {
+        "default": "mdi:map-marker-outline"
       }
     },
     "button": {
@@ -175,6 +190,39 @@
     },
     "reset_garage_control": {
       "service": "mdi:shield-refresh"
+    },
+    "start_garage_cleaning_stage": {
+      "service": "mdi:playlist-play"
+    },
+    "request_garage_open": {
+      "service": "mdi:garage-open"
+    },
+    "get_dock_position": {
+      "service": "mdi:home-map-marker"
+    },
+    "preview_door_sweep": {
+      "service": "mdi:vector-radius"
+    },
+    "confirm_door_sweep": {
+      "service": "mdi:shield-check"
+    },
+    "get_safe_zone": {
+      "service": "mdi:vector-square"
+    },
+    "get_safe_zone_editor_context": {
+      "service": "mdi:map-search"
+    },
+    "get_safe_zone_suggestion": {
+      "service": "mdi:lightbulb-outline"
+    },
+    "resume_task": {
+      "service": "mdi:play"
+    },
+    "set_safe_zone": {
+      "service": "mdi:vector-rectangle"
+    },
+    "clear_safe_zone": {
+      "service": "mdi:eraser"
     }
   }
 }

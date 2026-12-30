@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime
+from copy import deepcopy
 from typing import Any
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
@@ -20,6 +20,11 @@ GARAGE_PHASES = (
 BINARY_KEYS = (
     "garage_open_confirmed", "garage_closed_confirmed",
     "garage_passage_allowed", "garage_problem",
+)
+_BINARY_ATTRIBUTES = (
+    "operation_id", "phase", "reason", "cover_entity_id", "task_door_mode",
+    "open_quality", "open_source", "open_reason", "close_quality", "close_source",
+    "close_reason", "stage_runtime_id", "stage_session_id", "stage_interruption_revision",
 )
 
 
@@ -47,64 +52,44 @@ class GarageDiagnosticEntity(RoborockEntity):
         return getattr(self.coordinator, "garage_runtime", None)
 
     @property
-    def _controller(self) -> Any:
-        return getattr(self._runtime, "controller", None)
-
-    @property
     def _setup_error(self) -> str | None:
         return getattr(self.coordinator, "garage_setup_error", None)
 
     @property
-    def _phase(self) -> str:
+    def _snapshot(self) -> Mapping[str, Any] | None:
+        """A failed reload invalidates even a previously healthy snapshot."""
         if self._setup_error:
-            return "blocked"
-        phase = getattr(self._controller, "phase", "blocked")
-        return "blocked" if self._safety_issue and phase != "held_at_door" else phase
+            return None
+        return getattr(self._runtime, "diagnostic_snapshot", None) or None
 
     @property
-    def _safety_issue(self):
-        return getattr(getattr(self._runtime, "_safety", None), "issue", None)
+    def _phase(self) -> str:
+        snapshot = self._snapshot
+        return snapshot["phase"] if snapshot is not None else "blocked"
 
     async def async_added_to_hass(self) -> None:
         """Dispose the runtime subscription along with the entity."""
         await super().async_added_to_hass()
-        if (runtime := self._runtime) is not None:
+        if not self._setup_error and (runtime := self._runtime) is not None:
             self.async_on_remove(runtime.add_listener(self.async_write_ha_state))
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Show source and quality separately from physical confirmation.
-
-        The controller is asked to refresh first. Nothing polls it any more -- a clean
-        sequence drives the door and owns its own reads -- so without this the entity
-        would keep reporting whatever was true at start-up forever. A diagnostic showing
-        a stale snapshot is worse than none: this one reported
-        ``feedback_unavailable`` for a door that was perfectly readable.
-        """
-        runtime = self._runtime
-        controller = self._controller
-        if controller is not None:
-            controller.refresh()
-        state = getattr(controller, "state", None)
-        binding = getattr(runtime, "binding", None) or _configured_binding(self.coordinator) or {}
+        """Read published facts only. During setup keep the blueprint's binding tags."""
+        if (snapshot := self._snapshot) is not None:
+            return dict(snapshot["attributes"])
+        binding = _configured_binding(self.coordinator) or {}
         attributes = {
-            "operation_id": getattr(controller, "operation_id", None),
-            "phase": self._phase,
-            "reason": self._setup_error or self._safety_issue or getattr(controller, "last_error", None),
+            "operation_id": None,
+            "phase": "blocked",
+            "reason": self._setup_error,
             "cover_entity_id": binding.get("cover_entity_id"),
             "task_door_mode": binding.get("task_door_mode", "hold_open"),
         }
-        if runtime is not None:
-            attributes.update(runtime.stage_attributes())
-            # Guarded: a runtime double (tests, or a partially-built object) is not
-            # required to implement every diagnostic hook.
-            if hasattr(runtime, "exit_target_attributes"):
-                attributes.update(runtime.exit_target_attributes())
         for direction in ("open", "close"):
-            endpoint = getattr(state, direction, None)
-            attributes[f"{direction}_quality"] = getattr(endpoint, "quality", "unknown")
-            attributes[f"{direction}_source"] = getattr(endpoint, "source", binding.get(f"{direction}_source"))
-            attributes[f"{direction}_reason"] = getattr(endpoint, "reason", None)
+            attributes[f"{direction}_quality"] = "unknown"
+            attributes[f"{direction}_source"] = binding.get(f"{direction}_source")
+            attributes[f"{direction}_reason"] = None
         return attributes
 
 
@@ -118,29 +103,15 @@ class GarageBinarySensor(GarageDiagnosticEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool | None:
-        controller = self._controller
-        if self._setup_error:
-            # The binding could not be validated, so nothing about the door is known.
-            # Reporting a stale or guessed endpoint here would be worse than unknown.
+        if (snapshot := self._snapshot) is None:
             return True if self._attr_translation_key == "garage_problem" else None
-        if controller is None:
-            return None
-        # Read the door now: nothing polls the controller, so a cached value would be
-        # whatever was true at start-up. Unlike a costly operation this is a couple of
-        # state lookups, which is what a diagnostic entity is for.
-        controller.refresh()
-        if self._attr_translation_key == "garage_problem":
-            # "Problem" means the door evidence cannot be acted on, or a door command is
-            # mid-flight. It is not a latch: the next usable sample clears it.
-            return bool(self._safety_issue or controller.last_error or controller.phase == "blocked")
-        if self._attr_translation_key == "garage_passage_allowed":
-            return controller.passage_allowed
-        state = controller.state
-        if state is None:
-            return None
-        if self._attr_translation_key == "garage_open_confirmed":
-            return state.open_confirmed
-        return state.closed_confirmed
+        return snapshot["binary"][self._attr_translation_key]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Leave detailed timing, exit and stage reports on the phase sensor."""
+        attributes = super().extra_state_attributes
+        return {key: attributes[key] for key in _BINARY_ATTRIBUTES if key in attributes}
 
 
 class GaragePhaseSensor(GarageDiagnosticEntity, SensorEntity):
@@ -158,13 +129,8 @@ class GaragePhaseSensor(GarageDiagnosticEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        attributes = super().extra_state_attributes
-        if timing := getattr(self._controller, "return_pause_timing", None):
-            attributes["return_pause_timing"] = {
-                name: datetime.fromtimestamp(value, UTC).isoformat() if value is not None else None
-                for name, value in timing.items()
-            }
-        return attributes
+        """Isolate nested diagnostics from edits by downstream state consumers."""
+        return deepcopy(super().extra_state_attributes)
 
 
 def build_garage_binary_entities(coordinators: Iterable[Any]) -> list[GarageBinarySensor]:

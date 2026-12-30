@@ -17,12 +17,13 @@ import logging
 import math
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, NamedTuple
 
 from . import exit_close_shadow
 from .exit_permission import ExitPermission, assess, frame_id
+from .clean_command_watch import cancel_clean_watch
 from .garage_close import CloseReference
 from .garage_stage import validate_stage
 from .garage_commands import SAFE_DIRECT_COMMANDS
@@ -234,10 +235,12 @@ class GarageRuntime:
         self._zone_provider = zone_provider or self._zone
         self._upgrade_error: str | None = None
         self._listeners: list[Callable[[], None]] = []
+        self._diagnostic_snapshot: Mapping[str, Any] | None = None
         self._unsubscribers: list[Callable[[], None]] = []
         self._contexts: list[str] = []
         #: The task carrying the current clean's door work, if a clean is running.
         self._sequence_task: asyncio.Task | None = None
+        self._start_command: str | None = None
         self._exit_shadow: exit_close_shadow.ExitShadow | None = None
         self._exit_shadow_enabled: bool | None = None
         self._exit_shadow_sink = None
@@ -311,14 +314,69 @@ class GarageRuntime:
         return not self._exit.active and not self._exit.frozen and self._exit.idle()
 
     def exit_clearance(self):
-        result = assess(self)
-        reason = self._exit.reason(result)
+        """Options review may revoke changed consent, never grant it."""
+        return self._exit_clearance(revoke=True)
+
+    def diagnostic_exit_clearance(self):
+        return self._exit_clearance(revoke=False)
+
+    def diagnostic_close_allowed(self) -> bool:
+        """Mirror close_allowed without consuming or revoking permissions."""
+        permission = self._exit
+        if self._closed or permission.supervised or permission.frozen:
+            return False
+        if permission.active and permission.reason(permission.preview_assessment(), revoke=False):
+            return False
+        entity_id = self.binding.get('close_permission_entity')
+        if not entity_id:
+            return True
+        state = self.hass.states.get(entity_id)
+        return state is not None and state.state == 'on' and not state.attributes.get('restored')
+
+    def _legacy_preview_target(self, assessment):
+        """Cache the display point, never the settings used to drive out."""
+        if not self._cabinet_configured:
+            source = self._exit_geometry()
+        else:
+            from .door_sweep_store import STORAGE_KEY
+            from .garage_close import valid_sample
+
+            store = self.hass.data.get(STORAGE_KEY)
+            if store is None:
+                return None
+            record = store.for_motion(self.coordinator.duid)
+            robot = self.controller.robot
+            if robot.docked and self._uses_parked_center:
+                if not self._dock_settled(robot):
+                    return None
+                frame = self._current_dock_frame()
+            else:
+                if not valid_sample(robot, self.utc(), self._observation_max_age()):
+                    return None
+                frame = robot.position_sample
+            if frame is None or not record:
+                return None
+            source = (record, frame, robot.docked, robot.map_flag, robot.x, robot.y,
+                      self._uses_parked_center, self.controller.phase, self._passage_image_id())
+            if record.get('passage_reference_version') != 3:
+                # Older confirmations also depend on mutable rectangle and upgrade state.
+                source = None
+        cached = self._exit._legacy_preview
+        if source is not None and cached and cached[0] is assessment and cached[1] == source:
+            return dict(cached[2])
+        settings = self._legacy_exit_settings()
+        target = {k: settings[k] for k in ('x', 'y')}
+        self._exit._legacy_preview = assessment, source, target
+        return dict(target)
+
+    def _exit_clearance(self, *, revoke):
+        result = self._exit.preview_assessment()
+        reason = self._exit.reason(result, revoke=revoke)
         plan = result.plan
         legacy = None
         if not self._exit.active and self.binding.get('controlled_exit_enabled'):
             try:
-                settings = self._legacy_exit_settings()
-                legacy = {k: settings[k] for k in ('x', 'y')}
+                legacy = self._legacy_preview_target(result)
             except (GarageControlError, AttributeError, ValueError, TypeError, KeyError):
                 pass
         return {
@@ -451,7 +509,7 @@ class GarageRuntime:
         elif (not self._manual_return_pending and self.controller._manual_return_dispatch is not None
                 and not self.controller.manual_return_waiting()):
             self._sync_phase_with_door()
-        self.publish()
+        self._publish_observed()
 
     def observe_guard_position(self) -> None:
         """A newly accepted frame can preempt the startup timer."""
@@ -1391,6 +1449,7 @@ class GarageRuntime:
             except Exception:
                 _LOGGER.exception('Failed to unsubscribe garage listener')
         self._unsubscribers.clear()
+        self._diagnostic_snapshot = None
         self._listeners.clear()
         owners = getattr(self.hass, 'data', {}).get(REGISTRY_KEY)
         if isinstance(owners, dict):
@@ -1754,7 +1813,17 @@ class GarageRuntime:
         if not monitoring:
             self._sequence_task = asyncio.create_task(
                 self._finish_sequence(clean_epoch=epoch, dispatch=dispatch))
+            self._start_command = name
+            # All start paths, including blocking stages, transfer ownership here.
+            cancel_clean_watch(self.hass, self.coordinator)
         return result
+
+    def monitors_clean_start(self, command: str) -> bool:
+        """A binding or manual-return monitor alone never covers a start."""
+        task = self._sequence_task
+        return (not self._closed and self.binding.get("enabled") is True
+                and self._start_command == command and task is not None
+                and not task.done() and not task.cancelling())
 
     def require_current_binding(self) -> None:
         """Revoke stale wiring even before HA's options listener has run."""
@@ -1854,6 +1923,7 @@ class GarageRuntime:
                     self._safety.manual_return_accepted()
                     self.notify(None)
                     self._manual_return_epoch = epoch
+                    self._start_command = None
                     self._sequence_task = asyncio.create_task(self._finish_sequence(manual_return_epoch=epoch))
                 return response
         except (Exception, asyncio.CancelledError) as err:
@@ -2022,6 +2092,7 @@ class GarageRuntime:
             if manual_only and self._manual_return_epoch == manual_return_epoch:
                 self._manual_return_epoch = None
             if self._sequence_task is asyncio.current_task():
+                self._start_command = None
                 self._exit.end(False)
                 self._shadow('end', reason=self.controller.last_error or 'no_departure_close')
                 self.controller.task_in_progress = False
@@ -2054,7 +2125,7 @@ class GarageRuntime:
                 self._shadow('end', reason='hold_open')
             if controller.held_at_door or controller.phase == 'blocked':
                 self.notify(controller.last_error)
-        self.publish()
+        self._publish_observed()
         if self._manual_return_pending or epoch != controller._command_epoch:
             return False
         # A brief charge before bin emptying or mop service can look like the end of a clean.
@@ -2890,7 +2961,7 @@ class GarageRuntime:
             return {'controlled_exit_method': 'app_rc_start'}
         attributes: dict[str, Any] = {}
         if self._exit.active:
-            info = self.exit_clearance()
+            info = self.diagnostic_exit_clearance()
             attributes['exit_clearance'] = info
             if info['permitted'] and info['target']:
                 attributes['controlled_exit_target'] = [info['target'][k] for k in ('x', 'y')]
@@ -2947,7 +3018,61 @@ class GarageRuntime:
         self._listeners.append(callback)
         return lambda: self._listeners.remove(callback) if callback in self._listeners else None
 
+    @property
+    def diagnostic_snapshot(self) -> Mapping[str, Any] | None:
+        """Readers never observe mutable controller state or another reader's edits."""
+        return self._diagnostic_snapshot
+
+    def _capture_diagnostics(self) -> Mapping[str, Any]:
+        """Copy the facts of one observation without granting or revoking permission."""
+        c = self.controller
+        state = c.state
+        issue = self._safety.issue
+        phase = 'blocked' if issue and c.phase != 'held_at_door' else c.phase
+        attributes = {
+            'operation_id': getattr(state, 'operation_id', None),
+            'phase': phase,
+            'reason': issue or c.last_error,
+            'cover_entity_id': self.binding.get('cover_entity_id'),
+            'task_door_mode': self.binding.get('task_door_mode', 'hold_open'),
+            'close_allowed': self.diagnostic_close_allowed(),
+            'held_at_door': c.held_at_door,
+            'task_in_progress': c.task_in_progress,
+            **self.stage_attributes(),
+            **self.exit_target_attributes(),
+        }
+        for direction in ('open', 'close'):
+            endpoint = getattr(state, direction, None)
+            attributes[f'{direction}_quality'] = getattr(endpoint, 'quality', 'unknown')
+            attributes[f'{direction}_source'] = getattr(endpoint, 'source', self.binding.get(f'{direction}_source'))
+            attributes[f'{direction}_reason'] = getattr(endpoint, 'reason', None)
+        if timing := c.return_pause_timing:
+            attributes['return_pause_timing'] = {
+                name: datetime.fromtimestamp(value, UTC).isoformat() if value is not None else None
+                for name, value in timing.items()
+            }
+        return MappingProxyType({
+            'phase': phase,
+            'attributes': MappingProxyType(attributes),
+            'binary': MappingProxyType({
+                'garage_open_confirmed': getattr(state, 'open_confirmed', None),
+                'garage_closed_confirmed': getattr(state, 'closed_confirmed', None),
+                'garage_passage_allowed': c.passage_allowed if state is not None else None,
+                'garage_problem': bool(issue or c.last_error or c.phase == 'blocked'),
+            }),
+        })
+
     def publish(self) -> None:
+        """Refresh once for all listeners, never from an entity property."""
+        if not self._closed and not getattr(self.coordinator, 'garage_setup_error', None):
+            self.controller.refresh()
+        self._publish_observed()
+
+    def _publish_observed(self) -> None:
+        self._diagnostic_snapshot = (
+            None if self._closed or getattr(self.coordinator, 'garage_setup_error', None)
+            else self._capture_diagnostics()
+        )
         for listener in tuple(self._listeners):
             listener()
 
@@ -2994,10 +3119,6 @@ class GarageRuntime:
             self.controller._reset_departure_settle()
         _LOGGER.info('Garage observed an external cover command: %s', data.get('service'))
 
-    def schedule(self, *_: Any) -> None:
-        """Ask for a tick soon; the loop is the only writer."""
-        return
-
     # -- wiring --------------------------------------------------------------
 
     async def async_attach(self) -> None:
@@ -3026,7 +3147,7 @@ class GarageRuntime:
             self._safety.observe()
             self._watch_return_feedback()
             self._sync_phase_with_door()
-            self.publish()
+            self._publish_observed()
 
         watched = [entity for entity in (
             self.binding.get('cover_entity_id'),
@@ -3083,6 +3204,7 @@ async def async_setup_garages(hass: Any, entry: Any) -> None:
             runtime._safety.enabled = True
             runtime.controller.refresh()
             runtime._safety.observe()
+            runtime._publish_observed()
             committed = True
         except Exception as err:  # noqa: BLE001 - surfaced on the entity, not fatal
             reason = getattr(err, 'reason', None) or 'garage_setup_failed'

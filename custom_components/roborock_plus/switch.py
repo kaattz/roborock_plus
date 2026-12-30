@@ -24,7 +24,7 @@ from .coordinator import (
     RoborockDataUpdateCoordinator,
     RoborockDataUpdateCoordinatorA01,
 )
-from .entity import RoborockCoordinatedEntityA01, RoborockEntityV1
+from .entity import RoborockCoordinatedEntityA01, RoborockCoordinatedEntityV1
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -122,7 +122,7 @@ async def async_setup_entry(
     )
 
 
-class RoborockSwitch(RoborockEntityV1, SwitchEntity):
+class RoborockSwitch(RoborockCoordinatedEntityV1, SwitchEntity):
     """A class to let you turn functionality on Roborock devices on and off that does need a coordinator."""
 
     entity_description: RoborockSwitchDescription
@@ -136,15 +136,7 @@ class RoborockSwitch(RoborockEntityV1, SwitchEntity):
     ) -> None:
         """Initialize the entity."""
         self.entity_description = entity_description
-        super().__init__(
-            unique_id,
-            (
-                coordinator.device_info
-                if not entity_description.is_dock_entity
-                else coordinator.dock_device_info
-            ),
-            coordinator.properties_api.command,
-        )
+        super().__init__(unique_id, coordinator, is_dock_entity=entity_description.is_dock_entity)
         self._trait = trait
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -156,6 +148,7 @@ class RoborockSwitch(RoborockEntityV1, SwitchEntity):
                 translation_domain=DOMAIN,
                 translation_key="update_options_failed",
             ) from err
+        self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the switch."""
@@ -166,6 +159,7 @@ class RoborockSwitch(RoborockEntityV1, SwitchEntity):
                 translation_domain=DOMAIN,
                 translation_key="update_options_failed",
             ) from err
+        self.async_write_ha_state()
 
     @property
     def is_on(self) -> bool | None:

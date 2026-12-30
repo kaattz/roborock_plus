@@ -87,7 +87,6 @@ from .v1_stuck_detection import (
 )
 from .v1_task_state import is_v1_task_active
 
-SCAN_INTERVAL = timedelta(seconds=30)
 MAP_RENDER_INTERVAL = 5.0
 SLOW_MAP_RPC_MS = 800
 

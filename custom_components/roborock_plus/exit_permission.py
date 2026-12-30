@@ -1,6 +1,7 @@
 """User consent is local to one loaded runtime. Options only persist intent and locks."""
 from __future__ import annotations
 
+import json
 import math
 from collections import deque
 from dataclasses import asdict, dataclass
@@ -60,7 +61,7 @@ class Assessment:
     plan: ExitPlan | None = None
 
 
-def assess(rt, raw=None):
+def assess(rt, raw=None, *, _preview_evidence=...):
     """Never use either the old rectangle or its offset to plan a sweep exit."""
     review = rt.fixed_review
     binding = rt.binding
@@ -78,7 +79,7 @@ def assess(rt, raw=None):
         geometry = True
         if rt.exit_evidence is None:
             raise ValueError('exit_bounds_unverified')
-        evidence = rt.exit_evidence()
+        evidence = rt.exit_evidence() if _preview_evidence is ... else _preview_evidence
         if evidence is None or not isinstance(evidence, ExitEvidence):
             evidence = None
             raise ValueError('exit_bounds_unverified')
@@ -122,6 +123,55 @@ class ExitPermission:
         self.pending = None
         self.frames = deque(maxlen=64)
         self.key = (getattr(rt.entry, 'entry_id', None), rt.coordinator.duid)
+        self._preview = None
+        self._legacy_preview = None
+
+    def preview_assessment(self):
+        """One display-only assessment. Control and options commits always call assess."""
+        from .v1_map_access import position_content
+
+        rt = self.rt
+        api = getattr(rt.coordinator, 'properties_api', None)
+        flag = getattr(getattr(api, 'status', None), 'current_map', None)
+        floor = getattr(getattr(api, 'home', None), 'current_map_data', None)
+        raw = (getattr(position_content(rt.coordinator), 'raw_api_response', None)
+               if getattr(api, 'map_content', None) is not None else None)
+        # Keep one immutable frame reference. Comparing its identity is O(1) and
+        # retaining it prevents an unrelated frame reusing the same object ID.
+        try:
+            key = json.dumps((
+                rt.coordinator.duid, rt.binding, rt.controller.binding,
+                rt.entry.options.get('garage_bindings', {}).get(rt.coordinator.duid),
+                rt.fixed_review, flag, getattr(floor, 'map_flag', None),
+                saved_map_added_at(api, flag), self.signature, self.armed_until,
+                self.running_epoch, self.frozen, rt._closed, rt.controller._command_epoch,
+                rt.controller.held_at_door, rt.exit_evidence is None,
+            ), allow_nan=False)
+        except (TypeError, ValueError, AttributeError):
+            self._preview = None
+            return assess(rt)
+        evidence = ...
+        if self._preview is not None:
+            frame, previous, result = self._preview
+            if frame is raw and previous == key:
+                if rt.exit_evidence is None and result.evidence is None:
+                    return result
+                if result.evidence is not None and rt.exit_evidence is not None:
+                    try:
+                        evidence = rt.exit_evidence()
+                        if (isinstance(evidence, ExitEvidence) and evidence == result.evidence
+                                and evidence.external_clear is result.evidence.external_clear):
+                            return result
+                    except Exception:  # noqa: BLE001 - do not retry a failed live check
+                        self._preview = None
+                        return Assessment('invalid', 'invalid', False, 'exit_evidence_unavailable')
+        # A volatile provider must not replace a denial with a second reading.
+        result = assess(rt) if evidence is ... else assess(rt, _preview_evidence=evidence)
+        if (raw is None or isinstance(raw, bytes)) and result.reason != 'exit_evidence_unavailable':
+            self._preview = raw, key, result
+        else:
+            self._preview = None
+        return result
 
     def accept_frame(self, raw, previous):
         from .v1_map_access import position_content
@@ -159,26 +209,29 @@ class ExitPermission:
         except (ValueError, AttributeError, TypeError):
             return False
 
-    def reason(self, result):
+    def reason(self, result, *, revoke=True):
         rt = self.rt
         if rt._closed or self.frozen:
             return 'exit_reload_required'
         if result.reason or not self.matches():
-            self.revoke()
+            if revoke:
+                self.revoke()
             return result.reason or 'exit_preview_expired'
         if not self.active:
             return 'exit_observation_only'
         if self.signature != result.revision:
-            if self.signature is not None or self.completed != result.identity:
+            if revoke and (self.signature is not None or self.completed != result.identity):
                 self.revoke()
             return 'exit_review_required'
         if self.supervised:
             if self.armed_until is not None:
                 if rt.clock() >= self.armed_until:
-                    self.revoke()
+                    if revoke:
+                        self.revoke()
                     return 'exit_authorization_expired'
             elif self.running_epoch != rt.controller._command_epoch:
-                self.signature = self.running_epoch = None
+                if revoke:
+                    self.signature = self.running_epoch = None
                 return 'exit_verification_locked'
         return None
 

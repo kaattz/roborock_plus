@@ -12,13 +12,17 @@ These tests pin the meanings that a household actually sees.
 """
 
 import ast
+import asyncio
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from copy import deepcopy
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+import garage_pkg_loader  # noqa: F401
+from _garage_pkg.garage_runtime import GarageRuntime
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,8 +61,7 @@ def entities():
         "SensorDeviceClass": SimpleNamespace(ENUM="enum"),
         "EntityCategory": SimpleNamespace(DIAGNOSTIC="diagnostic"),
         "Mapping": Mapping,
-        "UTC": UTC,
-        "datetime": datetime,
+        "deepcopy": deepcopy,
         "callback": lambda fn: fn,
     }
     exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), scope)
@@ -77,25 +80,51 @@ def coordinator(*, enabled=True, runtime=None, error=None, duid="robot-a"):
     )
 
 
+class SnapshotRuntime:
+    """No controller or calculation methods are available to entity getters."""
+
+    def __init__(self, snapshot):
+        self.diagnostic_snapshot = snapshot
+        self.listeners = []
+
+    @property
+    def controller(self):
+        raise AssertionError("entity read live controller instead of published snapshot")
+
+    def add_listener(self, callback):
+        self.listeners.append(callback)
+        return lambda: self.listeners.remove(callback)
+
+
 def runtime(*, quality="confirmed", reached=True, passage=True,
             phase="outside", last_error=None):
-    endpoint = SimpleNamespace(quality=quality, reached=reached, source="position", reason=None)
     state = SimpleNamespace(
-        open_confirmed=reached if quality == "confirmed" else None,
+        operation_id=7, open_confirmed=reached if quality == "confirmed" else None,
         closed_confirmed=False if quality == "confirmed" else None,
-        open=endpoint, close=SimpleNamespace(quality="confirmed", source="contact", reason=None),
+        open=SimpleNamespace(quality=quality, source="position", reason=None),
+        close=SimpleNamespace(quality="confirmed", source="contact", reason=None),
     )
-    return SimpleNamespace(
-        controller=SimpleNamespace(state=state, passage_allowed=passage, phase=phase,
-                                   last_error=last_error, operation_id=7,
-                                   refresh=lambda: None),
+    observation = SimpleNamespace(
+        controller=SimpleNamespace(
+            state=state if quality != "unknown" else None, passage_allowed=passage,
+            phase=phase, last_error=last_error, held_at_door=phase == "held_at_door",
+            task_in_progress=True, return_pause_timing={
+                "sent_at": 100., "ack_at": 101., "push_at": None, "confirmed_at": 109.85,
+            },
+        ),
+        _safety=SimpleNamespace(issue=None), diagnostic_close_allowed=lambda: True,
         binding={"cover_entity_id": "cover.door", "task_door_mode": "after_exit",
                  "open_source": "position", "close_source": "contact"},
         stage_attributes=lambda: {
-            "stage_runtime_id": None, "stage_session_id": None,
-            "stage_interruption_revision": 0, "stage_result": None, "stage_reason": None,
+            "stage_runtime_id": "run", "stage_session_id": "stage",
+            "stage_interruption_revision": 2, "stage_result": "failed",
+            "stage_reason": "interrupted",
+        },
+        exit_target_attributes=lambda: {
+            "exit_clearance": {"permitted": False}, "controlled_exit_target": [123, 456],
         },
     )
+    return SnapshotRuntime(GarageRuntime._capture_diagnostics(observation))
 
 
 def keyed(values):
@@ -116,9 +145,7 @@ def test_factories_only_register_explicit_enabled_robot_bindings(entities):
 
 
 def test_unobserved_endpoints_and_passage_are_unknown(entities):
-    rt = runtime()
-    rt.controller.state = None
-    rt.controller.passage_allowed = None
+    rt = runtime(quality="unknown", passage=None)
     binary = keyed(entities.build_garage_binary_entities([coordinator(runtime=rt)]))
     for name in ("garage_open_confirmed", "garage_closed_confirmed", "garage_passage_allowed"):
         assert binary[name].is_on is None
@@ -178,18 +205,85 @@ def test_phase_attributes_expose_evidence_without_a_session(entities):
 def test_phase_exposes_a_snapshot_of_return_pause_times(entities):
     rt = runtime()
     sensor = entities.build_garage_sensor_entities([coordinator(runtime=rt)])[0]
-    rt.controller.return_pause_timing = {
-        "sent_at": 100., "ack_at": 101., "push_at": None, "confirmed_at": 109.85}
     snapshot = sensor.extra_state_attributes["return_pause_timing"]
     assert snapshot["push_at"] is None
     assert snapshot["confirmed_at"] == "1970-01-01T00:01:49.850000+00:00"
-    rt.controller.return_pause_timing["push_at"] = 103.
-    assert snapshot["push_at"] is None
+    snapshot["push_at"] = "1970-01-01T00:01:43+00:00"
+    assert sensor.extra_state_attributes["return_pause_timing"]["push_at"] is None
+
+
+def test_binary_keeps_blueprint_and_evidence_fields_but_phase_has_all_details(entities):
+    rt = runtime()
+    coord = coordinator(runtime=rt)
+    binary = keyed(entities.build_garage_binary_entities([coord]))
+    phase = entities.build_garage_sensor_entities([coord])[0]
+    details = rt.diagnostic_snapshot["attributes"]
+    assert binary["garage_problem"]._attr_device_class == "problem"
+    phase_only = {"exit_clearance", "controlled_exit_target", "stage_result", "stage_reason",
+                  "return_pause_timing", "close_allowed", "held_at_door", "task_in_progress"}
+    for entity in binary.values():
+        assert entity.extra_state_attributes == {k: v for k, v in details.items() if k not in phase_only}
+    assert phase.extra_state_attributes == details
+    assert phase_only <= phase.extra_state_attributes.keys()
+    phase.extra_state_attributes["exit_clearance"]["permitted"] = True
+    assert phase.extra_state_attributes["exit_clearance"]["permitted"] is False
+
+
+def test_reload_failure_never_reads_stale_snapshot(entities):
+    class OldRuntime:
+        @property
+        def diagnostic_snapshot(self):
+            raise AssertionError("setup failure must take precedence over previous snapshots")
+
+    coord = coordinator(runtime=OldRuntime(), error="garage_reload_blocked")
+    sensors = keyed(entities.build_garage_binary_entities([coord]))
+    phase = entities.build_garage_sensor_entities([coord])[0]
+    assert phase.native_value == "blocked"
+    for key, entity in sensors.items():
+        assert entity.is_on is (True if key == "garage_problem" else None)
+    for entity in [phase, *sensors.values()]:
+        attrs = entity.extra_state_attributes
+        assert attrs["phase"] == "blocked" and attrs["reason"] == "garage_reload_blocked"
+        assert attrs["task_door_mode"] == "after_exit"
+        assert attrs["open_quality"] == "unknown" and attrs["open_source"] == "contact"
+        assert "exit_clearance" not in attrs
+
+
+@pytest.mark.parametrize("rt", [None, SnapshotRuntime(None), SnapshotRuntime({})])
+def test_pending_initialization_has_no_positive_evidence(entities, rt):
+    coord = coordinator(runtime=rt)
+    phase = entities.build_garage_sensor_entities([coord])[0]
+    assert phase.native_value == "blocked"
+    for entity in entities.build_garage_binary_entities([coord]):
+        assert entity.is_on is (True if entity._attr_translation_key == "garage_problem" else None)
+        assert entity.extra_state_attributes["task_door_mode"] == "after_exit"
+
+
+def test_entities_read_replacement_snapshot_and_unsubscribe(entities):
+    rt = runtime()
+    coord = coordinator(runtime=rt)
+    binary = keyed(entities.build_garage_binary_entities([coord]))
+    phase = entities.build_garage_sensor_entities([coord])[0]
+    for entity in [phase, *binary.values()]:
+        asyncio.run(entity.async_added_to_hass())
+    assert phase.native_value == "outside" and binary["garage_passage_allowed"].is_on
+    rt.diagnostic_snapshot = runtime(phase="held_at_door", passage=False,
+                                     last_error="pause_not_confirmed").diagnostic_snapshot
+    for callback in rt.listeners:
+        callback()
+    assert phase.native_value == "held_at_door"
+    assert binary["garage_passage_allowed"].is_on is False
+    for entity in [phase, *binary.values()]:
+        assert entity.writes == 1
+        assert entity.extra_state_attributes["reason"] == "pause_not_confirmed"
+        entity.removers[0]()
+    assert not rt.listeners
 
 
 @pytest.mark.parametrize("phase", ["idle", "opening", "outside", "closing",
                                    "closed_outside", "pausing_return",
-                                   "resuming_return", "controlled_exit", "blocked"])
+                                   "resuming_return", "pausing_exit", "controlled_exit",
+                                   "held_at_door", "blocked"])
 def test_every_controller_phase_is_a_valid_enum_value(entities, phase):
     sensor = entities.build_garage_sensor_entities([coordinator(runtime=runtime(phase=phase))])[0]
     assert sensor.native_value == phase

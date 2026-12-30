@@ -127,6 +127,8 @@ def _options_handler(options=None, robots=("robot-a",)):
             self.default = kwargs.get("default")
             self.description = kwargs.get("description", {})
     class Base:
+        def async_show_menu(self, **kwargs):
+            return {"type": "menu", **kwargs}
         def async_show_form(self, **kwargs):
             return {"type": "form", **kwargs}
         def async_create_entry(self, **kwargs):
@@ -160,7 +162,7 @@ def _options_handler(options=None, robots=("robot-a",)):
         "SelectSelector": lambda config: config,
         "SelectSelectorConfig": dict,
         "SelectSelectorMode": SimpleNamespace(DROPDOWN="dropdown"),
-        "CoverEntityFeature": SimpleNamespace(OPEN=1, CLOSE=2),
+        "CoverEntityFeature": SimpleNamespace(OPEN=1, CLOSE=2, STOP=8),
         "DOMAIN": "roborock_plus",
         "DRAWABLES": "drawables",
         "DEFAULT_DRAWABLES": {},
@@ -202,7 +204,7 @@ def _options_handler(options=None, robots=("robot-a",)):
     handler.config_entry = entry
     handler.hass = SimpleNamespace(
         config=SimpleNamespace(language="zh-Hans"),
-        states=SimpleNamespace(get=lambda _: SimpleNamespace(state="closed", attributes={"supported_features": 3})),
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(state="closed", attributes={"supported_features": 11})),
         config_entries=SimpleNamespace(async_entries=lambda domain: [entry], async_update_entry=update),
     )
     return handler
@@ -236,11 +238,13 @@ def _valid_garage():
 def _submit_garage(handler, values):
     """Follow the real native steps using only fields visible on each page."""
     page = asyncio.run(handler.async_step_garage())
-    for _ in range(3):
+    for _ in range(4):
         if page["type"] != "form":
             return page
         visible = {marker.key for marker in page["data_schema"]}
         submitted = {key: value for key, value in values.items() if key in visible}
+        if page["step_id"] == "garage_geometry":
+            submitted.setdefault("door_type", "unconfigured")
         method = getattr(handler, f"async_step_{page['step_id']}")
         page = asyncio.run(method(submitted))
         if page.get("errors"):
@@ -249,16 +253,15 @@ def _submit_garage(handler, values):
 
 
 def test_native_garage_entry_preserves_combined_options_and_selects_current_v1():
-    handler = _options_handler()
-    value = _normal_options()
-    value["do_configure_garage"] = True
-    result = asyncio.run(handler.async_step_drawables(value))
-    assert result["step_id"] == "garage_select"
+    saved_display = asyncio.run(_options_handler().async_step_drawables(_normal_options()))["data"]
+    handler = _options_handler(saved_display)
+    result = asyncio.run(handler.async_step_garage_select())
+    assert result["type"] == "menu" and result["step_id"] == "garage_menu"
+    assert result["menu_options"] == ["garage_geometry", "garage"]
+    assert handler._garage_duid == "robot-a"
     assert handler.options["v1_local_status_poll_interval"] == 3
     assert handler.options["drawables"] == {"path": True}
     assert "do_configure_garage" not in handler.options["drawables"]
-    result = asyncio.run(handler.async_step_garage_select({"duid": "robot-a"}))
-    assert result["step_id"] == "garage_geometry"
     result = _submit_garage(handler, _valid_garage())
     assert result["type"] == "create_entry"
     assert result["data"] is None
@@ -266,6 +269,26 @@ def test_native_garage_entry_preserves_combined_options_and_selects_current_v1()
     assert saved["garage_control_version"] == 1
     assert saved["garage_bindings"]["robot-a"]["cover_entity_id"] == "cover.door"
     assert saved["drawables"] == {"path": True}
+
+
+def test_multi_robot_menu_edits_only_selected_enabled_robots_timing():
+    bindings = {"robot-a": {"enabled": False}, "robot-b": _valid_garage()}
+    handler = _options_handler({"garage_bindings": deepcopy(bindings)}, robots=tuple(bindings))
+    select = asyncio.run(handler.async_step_garage_select())
+    assert select["step_id"] == "garage_select" and _page_keys(select) == {"duid"}
+    for duid in bindings:
+        menu = asyncio.run(handler.async_step_garage_select({"duid": duid}))
+        assert menu["step_id"] == "garage_menu"
+        assert handler._garage_duid == duid
+        assert menu["menu_options"] == ["garage_geometry", "garage"] + (
+            ["garage_timing"] if duid == "robot-b" else []
+        )
+    page = asyncio.run(handler.async_step_garage_timing())
+    assert "operation_timeout_seconds" in _page_keys(page)
+    result = asyncio.run(handler.async_step_garage_timing({"operation_timeout_seconds": 115}))
+    assert result["type"] == "create_entry"
+    bindings["robot-b"]["operation_timeout_seconds"] = 115
+    assert handler.config_entry.options["garage_bindings"] == bindings
 
 
 def test_previous_options_submit_still_saves_in_one_page():
@@ -307,8 +330,8 @@ def test_option_flow_preserves_newer_journal_metadata(page):
 def test_new_native_binding_has_no_implicit_sources_or_safety_durations():
     handler = _options_handler()
     result = asyncio.run(handler.async_step_garage_select({"duid": "robot-a"}))
-    assert result["step_id"] == "garage_geometry"
-    result = asyncio.run(handler.async_step_garage_geometry({"show_advanced_settings": True}))
+    assert result["step_id"] == "garage_menu" and "garage" in result["menu_options"]
+    result = asyncio.run(handler.async_step_garage())
     schema = {marker.key: marker for marker in result["data_schema"]}
     assert len(schema) <= 6
     for field in ("open_source", "close_source"):
@@ -329,7 +352,7 @@ def test_incomplete_draft_saves_but_cannot_be_enabled():
 
 
 def test_native_ui_accepts_after_exit_and_rejects_unsupported_duid_and_cover():
-    handler = _options_handler()
+    handler = _options_handler(robots=("robot-a", "robot-b"))
     result = asyncio.run(handler.async_step_garage_select({"duid": "q10"}))
     assert result["errors"]["base"] == "unsupported_robot"
     asyncio.run(handler.async_step_garage_select({"duid": "robot-a"}))
@@ -346,9 +369,45 @@ def test_native_ui_accepts_after_exit_and_rejects_unsupported_duid_and_cover():
 def test_after_exit_uses_existing_form_without_an_unsafe_return_switch():
     handler = _options_handler()
     page = asyncio.run(handler.async_step_garage_select({"duid": "robot-a"}))
-    page = asyncio.run(handler.async_step_garage_geometry({"show_advanced_settings": True}))
+    assert "garage" in page["menu_options"]
+    page = asyncio.run(handler.async_step_garage())
     fields = {marker.key for marker in page["data_schema"]}
     assert fields == {"enabled", "cover_entity_id", "task_door_mode", "open_source", "close_source", "close_permission_entity"}
+
+
+@pytest.mark.parametrize("features,mode,enabled,expected", [
+    (1, "after_exit", True, "unsupported_cover"),
+    (8, "after_exit", True, "unsupported_cover"),
+    (3, "after_exit", True, "unsupported_cover_stop"),
+    (11, "after_exit", True, None),
+    (3, "hold_open", True, None),
+    (0, "after_exit", False, None),
+])
+def test_stop_is_required_only_for_enabled_after_exit(features, mode, enabled, expected):
+    handler = _options_handler()
+    handler.hass.states.get = lambda _: SimpleNamespace(
+        state="closed", attributes={"supported_features": features},
+    )
+    asyncio.run(handler.async_step_garage_select())
+    result = _submit_garage(handler, dict(_valid_garage(), task_door_mode=mode, enabled=enabled))
+    if expected:
+        assert result.get("errors", {}).get("cover_entity_id") == expected
+        assert result["errors"]["base"] == expected
+        assert handler.config_entry.options == {}
+    else:
+        assert result["type"] == "create_entry"
+        assert handler.config_entry.options["garage_bindings"]["robot-a"]["enabled"] is enabled
+
+
+@pytest.mark.parametrize("state", ["unavailable", "unknown", None])
+def test_offline_after_exit_can_be_disabled_without_stop(state):
+    binding = dict(_valid_garage(), task_door_mode="after_exit")
+    handler = _options_handler({"garage_bindings": {"robot-a": binding}})
+    handler.hass.states.get = lambda _: None if state is None else SimpleNamespace(state=state, attributes={})
+    asyncio.run(handler.async_step_garage_select())
+    result = asyncio.run(handler.async_step_garage({"enabled": False}))
+    assert result["type"] == "create_entry"
+    assert not handler.config_entry.options["garage_bindings"]["robot-a"]["enabled"]
 
 
 def test_after_exit_description_requires_return_pause_and_hardware_acceptance():
@@ -397,10 +456,20 @@ def test_safety_configuration_fields_and_errors_are_translated():
         steps = [data["step"][key] for key in ("garage", "garage_feedback", "garage_timing")]
         labels = {key: value for step in steps for key, value in step["data"].items()}
         descriptions = {key: value for step in steps for key, value in step["data_description"].items()}
-        for key in (*_valid_garage(), "open_contact", "close_contact", "open_contact_state", "close_contact_state", "position_kind", "open_position", "close_position", "close_permission_entity"):
+        visible_keys = set(_valid_garage()) - {"contact_settle_seconds"}
+        for key in (*visible_keys, "open_contact", "close_contact", "open_contact_state", "close_contact_state", "position_kind", "open_position", "close_position", "close_permission_entity"):
             assert labels.get(key), (path.name, key)
             assert descriptions.get(key), (path.name, key)
-        assert data["step"]["drawables"]["data"]["do_configure_garage"]
+        assert "do_configure_garage" not in data["step"]["drawables"]["data"]
+        assert "show_advanced_settings" not in data["step"]["garage_geometry"]["data"]
+        assert "contact_settle_seconds" not in labels
+        assert data["error"]["unsupported_cover_stop"]
+        for step, choices in {
+            "init": {"drawables", "garage_select"},
+            "garage_menu": {"garage_geometry", "garage", "garage_timing", "garage_exit"},
+        }.items():
+            menu = data["step"][step]["menu_options"]
+            assert set(menu) == choices and all(menu.values())
         assert data["step"]["garage_select"]["data"]["duid"]
         assert data["error"]["unsupported_return_interlock"]
         assert data["error"]["legacy_guard_conflict"]
@@ -431,6 +500,9 @@ def test_timed_source_skips_feedback_and_only_shows_estimate_timing():
             assert marker.default == {"travel_margin_seconds": 10, "operation_timeout_seconds": 90, "dock_settle_seconds": 5}[marker.key]
     values = {key: value for key, value in _valid_garage().items() if key in _page_keys(page)}
     result = asyncio.run(handler.async_step_garage_timing(values))
+    assert result.get("step_id") == "garage_geometry" and not result["errors"]
+    assert "garage_bindings" not in handler.config_entry.options
+    result = asyncio.run(handler.async_step_garage_geometry({"door_type": "unconfigured", "enabled": True}))
     assert result["data"] is None
     saved = handler.config_entry.options["garage_bindings"]["robot-a"]
     assert "contact_settle_seconds" not in saved
@@ -449,7 +521,7 @@ def test_contact_source_requires_polarity_then_only_contact_stabilization():
     assert missing["step_id"] == "garage_feedback"
     page = asyncio.run(handler.async_step_garage_feedback({"open_contact": "binary_sensor.open", "close_contact": "binary_sensor.closed", "open_contact_state": "off", "close_contact_state": "on"}))
     assert page["step_id"] == "garage_timing"
-    assert _page_keys(page) == {"contact_settle_seconds", "operation_timeout_seconds", "dock_settle_seconds", "handover_confirmed", "controlled_exit_enabled"}
+    assert _page_keys(page) == {"operation_timeout_seconds", "dock_settle_seconds", "handover_confirmed", "controlled_exit_enabled"}
 
 
 @pytest.mark.parametrize("kind,extra", [("measured", set()), ("estimated", {"open_travel_seconds", "close_travel_seconds", "travel_margin_seconds", "allow_estimated"})])
@@ -463,13 +535,13 @@ def test_position_feedback_kind_controls_visible_timing(kind, extra):
 
 
 def test_source_switch_and_reentry_preserve_inactive_hardware_values():
-    original = _valid_garage()
+    original = dict(_valid_garage(), contact_settle_seconds=2)
     handler = _options_handler({"garage_control_version": 1, "garage_bindings": {"robot-a": original}})
     asyncio.run(handler.async_step_garage_select({"duid": "robot-a"}))
     contact_values = {
         **_garage_basics(open_source="contact", close_source="contact"),
         "open_contact": "binary_sensor.open", "close_contact": "binary_sensor.closed",
-        "open_contact_state": "off", "close_contact_state": "on", "contact_settle_seconds": 2,
+        "open_contact_state": "off", "close_contact_state": "on",
     }
     result = _submit_garage(handler, contact_values)
     assert result["data"] is None
@@ -530,8 +602,9 @@ def test_disabled_native_draft_rejects_supplied_invalid_fields_without_discardin
 def test_geometry_is_primary_and_prefills_only_reviewable_defaults():
     handler = _options_handler()
     page = asyncio.run(handler.async_step_garage_select({'duid': 'robot-a'}))
-    assert page['step_id'] == 'garage_geometry'
-    assert _page_keys(page) == {'enabled', 'door_type', 'show_advanced_settings'}
+    assert page['step_id'] == 'garage_menu'
+    page = asyncio.run(handler.async_step_garage_geometry())
+    assert _page_keys(page) == {'enabled', 'door_type'}
     assert hasattr(handler, 'async_step_garage_geometry')
     page = asyncio.run(handler.async_step_garage_geometry({'door_type': 'lift_up'}))
     fields = {marker.key: marker for marker in page['data_schema']}
@@ -547,7 +620,8 @@ def test_geometry_save_preserves_hidden_hardware_and_saved_margin():
     old = {**_valid_garage(), 'door_type': 'lift_up', 'safety_margin_mm': 70}
     handler = _options_handler({'garage_bindings': {'robot-a': old}})
     page = asyncio.run(handler.async_step_garage_select({'duid': 'robot-a'}))
-    assert page['step_id'] == 'garage_geometry'
+    assert page['step_id'] == 'garage_menu'
+    page = asyncio.run(handler.async_step_garage_geometry())
     assert {m.key: m.default for m in page['data_schema']}['safety_margin_mm'] == 70
     result = asyncio.run(handler.async_step_garage_geometry({'parked_body_to_door_gap_mm': 500}))
     assert result['data'] is None
@@ -561,9 +635,9 @@ def test_geometry_save_preserves_hidden_hardware_and_saved_margin():
 
 def test_geometry_advanced_settings_remain_accessible():
     handler = _options_handler({'garage_bindings': {'robot-a': _valid_garage()}})
-    asyncio.run(handler.async_step_garage_select({'duid': 'robot-a'}))
-    assert hasattr(handler, 'async_step_garage_geometry')
-    page = asyncio.run(handler.async_step_garage_geometry({'show_advanced_settings': True}))
+    menu = asyncio.run(handler.async_step_garage_select())
+    assert "garage" in menu["menu_options"]
+    page = asyncio.run(handler.async_step_garage())
     assert page['step_id'] == 'garage'
     assert 'cover_entity_id' in _page_keys(page)
 

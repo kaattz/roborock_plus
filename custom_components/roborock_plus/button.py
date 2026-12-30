@@ -121,8 +121,17 @@ async def async_setup_entry(
 ) -> None:
     """Set up Roborock button platform."""
     routines_lists = await asyncio.gather(
-        *[coordinator.get_routines() for coordinator in config_entry.runtime_data.v1],
+        *(coordinator.get_routines() for coordinator in config_entry.runtime_data.v1),
+        return_exceptions=True,
     )
+    for index, result in enumerate(routines_lists):
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+        if isinstance(result, Exception):
+            _LOGGER.warning(
+                "Unable to load routines for V1 device #%d (%s)", index + 1, type(result).__name__
+            )
+            routines_lists[index] = []
     async_add_entities(
         itertools.chain(
             (

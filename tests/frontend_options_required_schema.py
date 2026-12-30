@@ -58,6 +58,8 @@ async def dump_schemas():
             flow.flow_id = f"frontend-{name}"
             flow.context = {}
             page = await flow.async_step_init()
+            assert page["step_id"] == "init" and "drawables" in page["menu_options"]
+            page = await flow.async_step_drawables()
             assert page["step_id"] == "drawables"
             serialized = cv.to_field_list(page["data_schema"], custom_serializer=cv.custom_serializer)
             assert dict(entry.options) == options

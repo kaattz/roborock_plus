@@ -232,7 +232,8 @@ class RoborockBinarySensorEntity(RoborockCoordinatedEntityV1, BinarySensorEntity
     def is_on(self) -> bool | None:
         """Return the value reported by the sensor."""
         if (data := self.coordinator.data) is not None:
-            return bool(self.entity_description.value_fn(data))
+            value = self.entity_description.value_fn(data)
+            return None if value is None else bool(value)
         return None
 
 

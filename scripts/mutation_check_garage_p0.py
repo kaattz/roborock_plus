@@ -47,8 +47,8 @@ MUTATIONS = (
     ),
     Mutation(
         "missing_runtime_reports_invalid_phase", "garage_entities.py",
-        'getattr(self._controller, "phase", "blocked")',
-        'getattr(self._controller, "phase", "recovering")',
+        'return snapshot["phase"] if snapshot is not None else "blocked"',
+        'return snapshot["phase"] if snapshot is not None else "recovering"',
         (ROUTINE,),
     ),
     Mutation(

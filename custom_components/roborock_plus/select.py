@@ -395,7 +395,10 @@ class RoborockCurrentMapSelectEntity(RoborockCoordinatedEntityV1, SelectEntity):
                         translation_domain=DOMAIN,
                         translation_key="update_data_fail",
                     ) from err
-                break
+                return
+        raise ServiceValidationError(
+            translation_domain=DOMAIN, translation_key="select_option_failed"
+        )
 
     @property
     def options(self) -> list[str]:

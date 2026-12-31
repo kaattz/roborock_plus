@@ -2,7 +2,7 @@
 
 [![HACS](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz/)
 
-当前版本 **[v0.19.0](https://github.com/kaattz/roborock_plus/releases/tag/v0.19.0)** · [中文更新记录](CHANGELOG.md)
+当前版本 **[v0.19.1](https://github.com/kaattz/roborock_plus/releases/tag/v0.19.1)** · [中文更新记录](CHANGELOG.md)
 
 **从 v0.16.0 升级**　最低支持 Home Assistant 2026.8.0。配置、实体唯一标识、绑定和有效的 v3 标定均可沿用，无需重新导入蓝图或修改本地告警自动化。请在机器人已停靠、无清扫任务且柜门控制空闲时更新集成并重启 Home Assistant。柜门设置现可从「配置 → 车库门控制」直接进入。
 

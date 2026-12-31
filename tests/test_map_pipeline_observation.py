@@ -99,11 +99,15 @@ def test_render_timer_rechecks_context(cleaning, monkeypatch, event):
 def test_statistics_roll_over_and_never_retain_payloads():
     from _garage_pkg.map_pipeline_stats import MapPipelineStats
     stats = MapPipelineStats()
+    assert stats.snapshot()["last_result"] is None
+    stats.record(-1, "dock_position_conflict", None, None)
+    assert stats.snapshot()["last_result"] == "dock_position_conflict"
     for i in range(61):
         stats.record(i, "accepted" if i else "rpc_failed", i, i / 2)
     stats.rendered(0, 500)
     stats.rendered(60, 7)
     snap = stats.snapshot()
+    assert snap["last_result"] == "accepted"
     assert snap["counts"]["accepted"] == 60 and snap["counts"]["rpc_failed"] == 0
     assert snap["rpc_ms"] == {"count": 60, "last": 60, "p95": 57, "max": 60}
     assert snap["coordinates_ms"]["max"] == 30

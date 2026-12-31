@@ -8,6 +8,22 @@ def fault(name, module, before, after, case):
 
 
 MUTATIONS = (
+    Mutation('disable_all_idle_dock_checks', 'garage_geometry.py',
+             'and not self._uses_short_exit and not self._upgrade_error',
+             'and False and not self._upgrade_error',
+             ('tests/test_idle_dock_recheck.py::test_idle_recheck_deadline_then_late_recovery',)),
+    fault('skip_short_exit_final_map', 'garage_geometry.py',
+          'self.uses_parked_center and not self._closed and c.task_in_progress',
+          'not self._uses_short_exit and self.uses_parked_center and not self._closed and c.task_in_progress',
+          'short_exit_final_close_still_waits_for_map'),
+    fault('short_exit_idle_conflict_after_reload', 'garage_geometry.py',
+          'and not self._uses_short_exit and not self._upgrade_error',
+          'and not self._upgrade_error', 'short_exit_reload_with_stale_dock_position'),
+    fault('short_exit_trust_unreviewed_record', 'garage_geometry.py',
+          "    if not confirmation or (require_v3 and confirmation.get('passage_reference_version') != 3):",
+          "    if self._uses_short_exit and confirmation:\n        return confirmation, None, None\n"
+          "    if not confirmation or (require_v3 and confirmation.get('passage_reference_version') != 3):",
+          'short_exit_idle_never_authorizes_invalid_calibration[v2]'),
     fault('idle_without_manual', 'garage_exit.py', "robot.state == 'idle' and self.manual and robot.task_active is False",
           "robot.state == 'idle' and robot.task_active is False",
           'incomplete_or_interrupted_evidence_never_dispatches_clean[no_manual]'),

@@ -41,6 +41,7 @@ class MapPipelineStats:
         counts = Counter(accepted=0, duplicate=0, rpc_failed=0, invalid_frame=0, superseded=0)
         counts.update(frame.result for frame in self._frames)
         return {
+            "last_result": self._frames[-1].result if self._frames else None,
             "counts": dict(counts),
             "rpc_ms": _summary(frame.rpc_ms for frame in self._frames),
             "coordinates_ms": _summary(frame.coordinates_ms for frame in self._frames),

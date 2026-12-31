@@ -1,5 +1,18 @@
 # 更新记录
 
+## v0.19.1 — 2027-01-01
+
+### 主要变化
+
+- **短出库空闲停靠诊断与实际出库门禁对齐。** G20S Ultra（`roborock.vacuum.a143`）使用普通 v3 固定柜门短出库模式时，空闲充电期间不再触发 600 秒地图复核。人工抱回基站后，即使地图上的机身坐标尚未刷新，也不会因此误报 `dock_position_conflict` 或 `dock_map_unavailable`。非短出库机型的空闲复核保持不变。短出库的开门、离座、标定核验和清扫结束后回座关门的安全检查均保持不变。
+- **脱敏诊断补充最近一次定位结果。** `map_pipeline` 诊断快照新增只读字段 `last_result`，不新增实体属性或 Recorder 写入。
+
+### 升级说明
+
+- 最低支持 **Home Assistant 2026.8.0**。无需迁移配置，实体唯一标识（`unique_id`）不变。
+- 从 `v0.19.0` 升级无需再次更新蓝图或家庭告警自动化。从 `v0.18.0` 及更早版本升级，仍需按 [v0.19.0 升级说明](https://github.com/kaattz/roborock_plus/releases/tag/v0.19.0)同步蓝图与 `roborock_garage_issue_notify.yaml`。
+- 请在机器人已停靠、无清扫任务且柜门控制空闲时更新集成并重启 Home Assistant。
+
 ## v0.19.0 — 2026-12-31
 
 ### 主要变化

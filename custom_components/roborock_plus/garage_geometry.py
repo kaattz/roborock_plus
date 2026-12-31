@@ -323,9 +323,10 @@ def missing_dock_reason(self: GarageRuntime) -> str:
 
 
 def idle_dock_ready(self: GarageRuntime) -> bool:
+    """Short exits use the reviewed dock, not a live pose. Final closing still needs a map."""
     c = self.controller
     return (not self._closed and self.binding.get('controlled_exit_enabled') is True
-            and self.uses_parked_center and not self._upgrade_error
+            and self.uses_parked_center and not self._uses_short_exit and not self._upgrade_error
             and c.phase == 'idle' and not c.close_interrupted and not c.closing
             and not self.owns_garage_work() and not c.task_in_progress
             and not c.task_running() and c.robot.in_cleaning == 0 and c.robot.in_returning == 0
@@ -352,7 +353,7 @@ def observe_idle_dock(self: GarageRuntime) -> None:
         return
     try:
         self._cabinet_geometry(c.robot, use_saved_sweep=True, diagnose=True)
-        if self._dock_issue and not self._uses_short_exit:
+        if self._dock_issue:
             self._controlled_exit_settings()
     except GarageControlError as err:
         reason = err.reason

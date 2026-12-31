@@ -27,6 +27,7 @@ def short_exit(monkeypatch, *, opened=True, point=(0, 0), charger=(0, 0), stable
     rig.samples = []
 
     async def start():
+        rig.rc_started = robot.now
         robot.events.append('app_rc_start')
         return ['ok']
 
@@ -41,7 +42,7 @@ def short_exit(monkeypatch, *, opened=True, point=(0, 0), charger=(0, 0), stable
             await robot.advance(delay)
         else:
             observe(rig, step)
-        assert robot.now < 1200, 'short exit never timed out'
+        assert robot.now - rig.rc_started < 200, 'short exit never timed out'
 
     c.async_send_garage_rc_start = start
     rt.controller.sleep = sleep
@@ -691,3 +692,100 @@ def test_short_exit_never_waives_final_dock_position_limit(monkeypatch, charger,
     assert not rig.robot.events
     assert rt.controller.phase == 'blocked'
     assert rt.controller.last_error == reason
+
+
+@pytest.mark.parametrize('opened', [False, True])
+@pytest.mark.parametrize('failure', ['missing', 'conflict'])
+def test_short_exit_idle_after_carried_home(monkeypatch, failure, opened):
+    rig = short_exit(monkeypatch, opened=False, stable=False)
+    rt, robot = rig.runtime, rig.robot
+    c = rt.coordinator
+    events = []
+    rt.hass.bus.async_fire = lambda name, data: events.append((name, data))
+    c.garage_dock_reference = None
+    assert rt._uses_short_exit
+    for cycle in range(2):
+        if cycle:
+            # A reconnect breaks both the contact feedback and the status window.
+            robot.door_broken = True
+            poll(rig, seconds=180)
+            assert not rt.controller.closed_confirmed() and not rt.needs_idle_dock_map
+            robot.door_broken = False
+        if failure == 'conflict':
+            c.garage_dock_conflict_at = c.garage_status_sample['sampled_at']
+        for _ in range(635):
+            poll(rig)
+            assert not rt.needs_idle_dock_map
+            assert rt._dock_issue is rt.controller.last_error is None
+            assert not rt.diagnostic_snapshot['binary']['garage_problem']
+        assert rt._dock_settled(rt.controller.robot, minimum_seconds=30)
+        assert rt._dock_recheck_started is None
+        assert not events and not robot.events
+
+    robot.opened = opened
+    poll(rig)
+    assert asyncio.run(request(rig)) == 'accepted'
+    assert robot.events == ([] if opened else ['open_cover']) + ['app_rc_start', 'app_segment_clean']
+    assert rt.controller.last_error is None and not events
+
+
+@pytest.mark.parametrize('fault', ['revision', 'floor', 'missing', 'v2', 'unloaded', 'binding'])
+def test_short_exit_idle_never_authorizes_invalid_calibration(monkeypatch, fault):
+    from _garage_pkg.door_sweep_store import STORAGE_KEY
+
+    rig = short_exit(monkeypatch, opened=False, stable=False)
+    rt = rig.runtime
+    rt.coordinator.garage_dock_reference = None
+    if fault == 'revision':
+        rig.record['revision'] = '0' * 64
+    elif fault == 'floor':
+        rig.record['map_reference']['map_flag'] = 2
+    elif fault == 'missing':
+        rig.record.clear()
+    elif fault == 'v2':
+        rig.record['passage_reference_version'] = 2
+    elif fault == 'unloaded':
+        rt.hass.data.pop(STORAGE_KEY)
+    else:
+        rt.entry.options['garage_bindings']['robot']['cover_entity_id'] = 'cover.other'
+    charging_polls(rig, 31)
+    assert not rt.needs_idle_dock_map and rt.controller.last_error is None
+    with pytest.raises(GarageControlError) as error:
+        asyncio.run(request(rig))
+    assert error.value.reason not in ('dock_position_conflict', 'dock_map_unavailable')
+    assert not rig.robot.events and not rig.calls
+
+
+def test_short_exit_reload_with_stale_dock_position(monkeypatch):
+    rig = short_exit(monkeypatch, opened=False)
+    previous = rig.runtime
+    c = previous.coordinator
+    c.garage_dock_reference = None
+    events = []
+    previous.hass.bus.async_fire = lambda name, data: events.append((name, data))
+    for _ in range(2):
+        previous.shutdown()
+        rt = type(previous)(previous.hass, c, previous.binding, clock=previous.clock, utc=previous.utc)
+        rig.runtime = c.garage_runtime = rt
+        poll(rig)
+        c.garage_dock_conflict_at = c.garage_status_sample['sampled_at']
+        charging_polls(rig, 635)
+        assert rt.controller.closed_confirmed() and rt._dock_settled(rt.controller.robot)
+        assert rt._dock_issue is rt.controller.last_error is None
+        assert not events and not rt.diagnostic_snapshot['binary']['garage_problem']
+        previous = rt
+
+
+def test_short_exit_final_close_still_waits_for_map(monkeypatch):
+    rig = short_exit(monkeypatch, opened=True)
+    rt = rig.runtime
+    rt.controller.task_in_progress = True
+    rt.coordinator.garage_dock_reference = None
+    poll(rig)
+    assert rt.needs_final_dock_map and not rt.needs_idle_dock_map
+    assert not asyncio.run(rt._sequence_step(False))
+    assert not rig.robot.events
+    charging_polls(rig, rt.binding['operation_timeout_seconds'])
+    assert asyncio.run(rt._sequence_step(False))
+    assert rt.controller.last_error == 'dock_clearance_unverified'
+    assert not rig.robot.events and not rig.calls

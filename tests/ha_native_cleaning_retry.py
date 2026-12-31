@@ -46,7 +46,7 @@ def load_blueprint(window=5, interval=1):
 
 
 def test_native_blueprint_and_optional_notifications(tmp_path):
-    """Run all nine guarded blocks in sequence, including their real message templates."""
+    """Run all guarded blocks including the one shared by lock checkpoints."""
     config = load_blueprint()
     BLUEPRINT_SCHEMA(config)
 
@@ -73,8 +73,9 @@ def test_native_blueprint_and_optional_notifications(tmp_path):
 
         hass.services.async_register("script", "broken_alert", broken_alert)
         hass.services.async_register("script", "after", after)
-        sequence = list(blocks(config["actions"]))
-        assert len(sequence) == 9
+        sequence = list({id(block): block for block in blocks(config["actions"])}.values())
+        assert len(sequence) == 10
+        hass.states.async_set("sensor.memory_phase", "blocked")
         sequence.append({"action": "script.after"})
         actions = await async_validate_actions_config(hass, cv.SCRIPT_SCHEMA(sequence))
         script = Script(hass, actions, "Optional notifications", "automation", log_exceptions=False)
@@ -88,9 +89,10 @@ def test_native_blueprint_and_optional_notifications(tmp_path):
                 "clean_minutes": 10, "occupied": False, "doors_shut": [], "busy": True,
                 "repeat": {"index": 1}, "max_attempts": 1, "retry_window": 1,
                 "unconfirmed": False, "presence_sensors": [], "door_sensors": [],
+                "garage_phase_entity": "sensor.memory_phase", "garage_fault_entities": [],
             }, context=Context())
             assert calls[-1:] == ["after"]
-            assert len(calls) == (10 if value == "script.broken_alert" else 1)
+            assert len(calls) == (11 if value == "script.broken_alert" else 1)
 
     asyncio.run(exercise())
 
@@ -105,7 +107,7 @@ def test_deadline_and_both_comparisons_use_native_numeric_values(monkeypatch):
                 "mop_intensity_entity": "select.memory_intensity", "mop_route_entity": "",
             })
             assert type(rendered["deadline"]) in (int, float)
-            sequence = config["actions"][1]["repeat"]["sequence"]
+            sequence = next(step["repeat"]["sequence"] for step in config["actions"] if "repeat" in step)
             variables = {**rendered, "repeat": {"index": 2}}
             comparisons = (
                 sequence[0]["variables"]["should_act"],
@@ -298,5 +300,116 @@ def test_actual_blueprint_script_retries_or_reaches_final_alert(monkeypatch, sce
             if scenario == "zero_window":
                 assert attempts[0][1] == 0
                 assert timers == [90]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("scenario", [
+    "initial", "blocked", "unready", "missing", "unavailable", "before_clean",
+    "first_wait", "second_wait", "retry_wait", "tail", "blank", "broken",
+])
+def test_garage_lock_checkpoints(tmp_path, monkeypatch, scenario):
+    """Run the real lock guard and wake its real HA listeners, with no device I/O."""
+    async def exercise():
+        hass = HomeAssistant(str(tmp_path))
+        phase, problem = "sensor.renamed_phase", "binary_sensor.renamed_fault"
+        # 2026-12-31 at 15:00 after the brief 13:30 docking report.
+        attrs = {
+            "task_door_mode": "after_exit", "options": ["idle", "held_at_door", "blocked"],
+            "reason": "pause_not_confirmed", "initial_reason": "unmanaged_return",
+            "reason_history": ["unmanaged_return", "pause_not_confirmed"],
+            "recovery_required": True, "recovery_ready": scenario != "unready",
+            "recovery_blocker": "garage_dock_unverified" if scenario == "unready" else None,
+        }
+        problem_attrs = {
+            "device_class": "problem", "task_door_mode": "after_exit",
+            "reason": "return_context_lost",
+        }
+        hass.states.async_set("vacuum.memory_robot", "docked")
+        hass.states.async_set(STATUS, "charging", OPTIONS)
+        hass.states.async_set("binary_sensor.memory_task_active", "off")
+        hass.states.async_set("binary_sensor.memory_presence", "on" if scenario == "retry_wait" else "off")
+        hass.states.async_set(problem, "off", problem_attrs)
+        if scenario in ("missing", "unavailable"):
+            if scenario == "unavailable":
+                hass.states.async_set(phase, "unavailable", attrs)
+            hass.states.async_set(problem, "on", problem_attrs)
+        elif scenario == "blocked":
+            hass.states.async_set(phase, "blocked", {
+                **attrs, "reason": "exit_mode_reconfirmation_required", "initial_reason": None,
+                "recovery_required": False, "recovery_ready": False,
+            })
+        elif scenario in ("before_clean", "first_wait", "second_wait", "retry_wait"):
+            hass.states.async_set(phase, "idle", attrs)
+        else:
+            hass.states.async_set(phase, "held_at_door", attrs)
+        calls, alerts, waits = [], [], []
+
+        async def record(call):
+            calls.append(call.service)
+            if scenario == "before_clean":
+                hass.states.async_set(phase, "held_at_door", attrs)
+            if scenario == "second_wait" and call.service == "clean_area":
+                hass.states.async_set(STATUS, "washing_the_mop", OPTIONS)
+
+        async def alert(call):
+            alerts.append(dict(call.data))
+            if scenario == "broken":
+                raise HomeAssistantError("simulated alert failure")
+
+        hass.services.async_register("select", "select_option", record)
+        hass.services.async_register("vacuum", "set_fan_speed", record)
+        hass.services.async_register("vacuum", "clean_area", record)
+        hass.services.async_register("roborock_plus", "reset_garage_control", record)
+        hass.services.async_register("script", "memory_alert", alert)
+        original = _ScriptRun._async_futures_with_timeout
+
+        def inject_lock(run, timeout):
+            futures, handle, future = original(run, timeout)
+            if handle is None:
+                return futures, handle, future
+            waits.append(timeout)
+            if scenario == "second_wait" and len(waits) == 1:
+                handle.cancel()
+                return futures, hass.loop.call_later(0, future.set_result, None), future
+            # Do not resolve the timeout. Only a matching state listener can wake the script.
+            hass.loop.call_soon(hass.states.async_set, phase, "held_at_door", attrs)
+            return futures, handle, future
+
+        monkeypatch.setattr(_ScriptRun, "_async_futures_with_timeout", inject_lock)
+        config = load_blueprint(window=30, interval=5)
+        if scenario == "blank":
+            config["variables"]["notify_script"] = "  "
+        actions = config["actions"][-1:] if scenario == "tail" else config["actions"]
+        sequence = await async_validate_actions_config(hass, cv.SCRIPT_SCHEMA(actions))
+        script = Script(
+            hass, sequence, "Lock checkpoints", "automation",
+            variables=ScriptVariables(cv.template_complex(config["variables"])), log_exceptions=False,
+        )
+        await asyncio.wait_for(script.async_run({
+            "device_entities_list": [STATUS, phase, problem], "area_label": "次卧",
+            "task_active_entity": "binary_sensor.memory_task_active",
+            "mop_intensity_entity": "select.memory_intensity", "mop_route_entity": "",
+        }, context=Context()), timeout=5)
+        assert waits == {"first_wait": [90], "second_wait": [90, 90], "retry_wait": [300]}.get(scenario, [])
+        assert calls == {
+            "before_clean": ["select_option"], "first_wait": ["select_option", "clean_area"],
+            "second_wait": ["select_option", "clean_area"],
+        }.get(scenario, [])
+        if scenario == "blank":
+            assert not alerts
+            return
+        assert len(alerts) == 1 and "柜门控制锁止" in alerts[0]["title"]
+        message = alerts[0]["message"]
+        if scenario in ("missing", "unavailable"):
+            assert "返航上下文丢失" in message and "手动复位" not in message
+        elif scenario == "blocked":
+            assert "旧版出库模式" in message and "手动复位" not in message
+        else:
+            assert "未确认暂停" in message and "未受管返航" in message
+            if scenario == "unready":
+                assert "尚未确认稳定停靠" in message and "手动复位" not in message
+            else:
+                assert "手动复位" in message
 
     asyncio.run(exercise())

@@ -110,11 +110,14 @@ def runtime(*, quality="confirmed", reached=True, passage=True,
         controller=SimpleNamespace(
             state=state if quality != "unknown" else None, passage_allowed=passage,
             phase=phase, last_error=last_error, held_at_door=phase == "held_at_door",
-            task_in_progress=True, return_pause_timing={
+            initial_reason=None, reason_history=(), task_in_progress=True, return_pause_timing={
                 "sent_at": 100., "ack_at": 101., "push_at": None, "confirmed_at": 109.85,
             },
         ),
         _safety=SimpleNamespace(issue=None), diagnostic_close_allowed=lambda: True,
+        _recovery_attributes=lambda phase, reason: dict(
+            recovery_required=phase == "held_at_door", recovery_ready=False,
+            recovery_blocker=None, recovery_reason=reason),
         binding={"cover_entity_id": "cover.door", "task_door_mode": "after_exit",
                  "open_source": "position", "close_source": "contact"},
         stage_attributes=lambda: {
@@ -222,10 +225,12 @@ def test_binary_keeps_blueprint_and_evidence_fields_but_phase_has_all_details(en
     details = rt.diagnostic_snapshot["attributes"]
     assert binary["garage_problem"]._attr_device_class == "problem"
     phase_only = {"exit_clearance", "controlled_exit_target", "stage_result", "stage_reason",
-                  "return_pause_timing", "close_allowed", "held_at_door", "task_in_progress"}
+                  "return_pause_timing", "close_allowed", "held_at_door", "task_in_progress",
+                  "recovery_required", "recovery_ready", "recovery_blocker", "recovery_reason",
+                  "initial_reason", "reason_history"}
     for entity in binary.values():
         assert entity.extra_state_attributes == {k: v for k, v in details.items() if k not in phase_only}
-    assert phase.extra_state_attributes == details
+    assert phase.extra_state_attributes == {**details, "reason_history": list(details["reason_history"])}
     assert phase_only <= phase.extra_state_attributes.keys()
     phase.extra_state_attributes["exit_clearance"]["permitted"] = True
     assert phase.extra_state_attributes["exit_clearance"]["permitted"] is False

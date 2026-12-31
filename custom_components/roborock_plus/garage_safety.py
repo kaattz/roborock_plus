@@ -64,6 +64,9 @@ class GarageSafety:
             self._window = None
 
     def _report(self, reason):
+        controller = self.runtime.controller
+        if controller.held_at_door and reason in ('protective_pause_confirmed', 'pause_not_confirmed'):
+            controller.record_fault_reason(reason)
         if self.issue == reason:
             return
         rt = self.runtime
@@ -209,7 +212,7 @@ class GarageSafety:
         c = rt.controller
         self._cancel_window()
         self._attempted = True
-        c.cancel_return()
+        c.cancel_return(replacing=True)
         c.hold_at_door(reason)
         self._brake = asyncio.create_task(self._pause(c.command_epoch))
         self._report(reason)

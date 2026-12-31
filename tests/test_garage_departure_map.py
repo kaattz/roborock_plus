@@ -418,7 +418,7 @@ def test_confirmed_door_sweep_distance_is_used_and_wrong_floor_refuses_close(mon
             raise ValueError('wrong floor')
     rig.runtime._require_passage_map_reference = check_floor
     from _garage_pkg import door_sweep_store
-    monkeypatch.setattr(door_sweep_store, 'get_door_sweep_store', lambda hass: fake_store)
+    monkeypatch.setitem(rig.runtime.hass.data, door_sweep_store.STORAGE_KEY, fake_store)
 
     sweep_dist = {'value': 1200.0}
     monkeypatch.setattr(rig.runtime, '_confirmed_return_sweep', lambda conf: FakeSweep(sweep_dist['value']))

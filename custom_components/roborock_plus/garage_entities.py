@@ -132,7 +132,15 @@ class GaragePhaseSensor(GarageDiagnosticEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Isolate nested diagnostics from edits by downstream state consumers."""
-        return deepcopy(super().extra_state_attributes)
+        attributes = deepcopy(super().extra_state_attributes)
+        if self._snapshot is None:
+            error = self._setup_error or "runtime_unavailable"
+            attributes.update(recovery_required=False, recovery_ready=False,
+                              recovery_blocker=error, recovery_reason=error,
+                              initial_reason=None, reason_history=[])
+        else:
+            attributes["reason_history"] = list(attributes["reason_history"])
+        return attributes
 
 
 def build_garage_binary_entities(coordinators: Iterable[Any]) -> list[GarageBinarySensor]:

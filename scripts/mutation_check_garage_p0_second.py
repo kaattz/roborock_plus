@@ -173,7 +173,7 @@ T44 = (
     ),
     Mutation(
         "reset_ignores_endpoint_conflict", RUNTIME,
-        "c.observe_reset_endpoint()", "c.refresh()",
+        "c.require_reset_endpoint()", "pass",
         (UNSAFE + "[conflict]", UNSAFE + "[travel]", UNSAFE + "[moving]"),
     ),
     Mutation(
@@ -184,13 +184,12 @@ T44 = (
     ),
     Mutation(
         "reset_normal_dock_without_clearance", RUNTIME,
-        "c.require_docked_clearance(use_saved_sweep=self.uses_parked_center)", "pass",
+        "reason = c.docked_clearance_issue(use_saved_sweep=self.uses_parked_center)", "reason = None",
         (UNSAFE + "[missing_frame]",),
     ),
     Mutation(
         "reset_short_exit_without_signed_sweep", RUNTIME,
-        "self._reviewed_sweep(use_saved_sweep=True, require_v3=True)\n        else:\n            phase, error",
-        "pass\n        else:\n            phase, error",
+        "self._reviewed_sweep(use_saved_sweep=True, require_v3=True)", "pass",
         (RESET + "short_exit_rejects_invalid_sweep",),
     ),
     Mutation(

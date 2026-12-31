@@ -1,7 +1,21 @@
-# Only the notification message template is needed by these tests.
+# Notification-only blueprint recovery fixture. No household identifiers.
+triggers:
+- trigger: event
+  event_type: roborock_plus_garage_issue
+- trigger: event
+  event_type: roborock_plus_garage_recovery_ready
+conditions: []
 actions:
-- then:
-  - data:
+- if:
+  - condition: template
+    value_template: >-
+      {{ trigger.event.event_type == 'roborock_plus_garage_issue'
+         and trigger.event.data.active is true }}
+  then:
+  - action: script.alert_notify
+    data:
+      level: warning
+      title: 柜门控制已接管
       message: |-
         {% set reason = trigger.event.data.reason -%}
         {% if reason == 'unmanaged_task' %}发现未受管清扫，柜门未确认全开。请留意机器人位置和返航。
@@ -42,3 +56,29 @@ actions:
         阶段：{{ trigger.event.data.phase }}（此前 {{ trigger.event.data.previous_phase or '未知' }}）
         门：{{ trigger.event.data.cover_entity_id }}
         机器人：{{ trigger.event.data.vacuum_entity_id or '未知' }}
+  else: []
+- if:
+  - condition: template
+    value_template: >-
+      {{ trigger.event.event_type == 'roborock_plus_garage_recovery_ready'
+         and trigger.event.data.door_state in ['closed', 'open'] }}
+  then:
+  - action: script.alert_notify
+    data:
+      level: info
+      title: 扫地机已回座，车库控制等待复位
+      message: |-
+        {% set event = trigger.event.data -%}
+        {% if event.initial_reason == 'unmanaged_return' %}此前返航时柜门未确认全开。
+        {% elif event.initial_reason %}初始原因：{{ event.initial_reason }}。
+        {% endif -%}
+        {% if event.reason == 'pause_not_confirmed' %}保护暂停未得到确认。
+        {% elif event.reason == 'protective_pause_confirmed' %}已确认保护暂停。
+        {% elif event.reason == 'return_context_lost' %}返航通行条件已失效。
+        {% elif event.reason and event.reason != event.initial_reason %}锁止原因：{{ event.reason }}。
+        {% endif -%}
+        机器人已稳定充电，柜门已确认{{ '全闭' if event.door_state == 'closed' else '全开' }}。
+        请现场核实后执行「重置车库控制」。复位时会重新检查，不会移动机器人或柜门。
+        机器人：{{ event.vacuum_entity_id or '未知' }}，门：{{ event.cover_entity_id }}
+mode: queued
+max: 10

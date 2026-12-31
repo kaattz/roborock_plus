@@ -101,7 +101,8 @@ def test_every_notification_is_optional_and_best_effort():
                 yield from notifications(value)
 
     found = list(notifications(load()["actions"]))
-    assert len(found) == 9
+    # The lock alert is a single YAML anchor shared by the retry boundaries.
+    assert len({id(action) for _, action in found}) == 10
     for conditions, action in found:
         assert "notify_script | default('', true) | trim != ''" in flat(conditions)
         assert action.get("continue_on_error") is True

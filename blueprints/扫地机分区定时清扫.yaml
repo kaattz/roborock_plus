@@ -3,7 +3,7 @@ blueprint:
   description: "用 HA 指定的房间清扫，触发方式由你选，支持按星期、扫地/拖地意图、\n以及\"区域内有人则跳过并重试\"。\n\n## 这个蓝图解决什么\n\n-
     **触发**：蓝图不预设，你自己配。每天定时、每周固定几天、\n  或者设备事件（例如洗碗机洗完）都行。\n- **区域**：直接选 HA 区域（客厅/餐厅…），不依赖设备里的例程。\n-
     **扫地还是拖地**：见下面「扫地/拖地怎么表达」。\n- **有人跳过**：填了人体传感器就只在无人时扫；没填就是到点就扫。\n- **失败重试**：触发时如果因为有人、扫地机正忙、门打不开等原因没扫成，\n
-    \ 会在指定窗口内反复重试；窗口内始终不成才告警。\n\n## 三种典型配法\n\n1. **公区，每天** — 触发器「时间」= 你希望的时刻。\n2.
+    \ 会在指定窗口内反复重试；车库控制持续锁止时立即停止重试并按配置通知。\n\n## 三种典型配法\n\n1. **公区，每天** — 触发器「时间」= 你希望的时刻。\n2.
     **卧室，每周三天** — 触发器「时间」= 时刻，再展开触发器里的\n   「星期几 / Days of the Week」勾那三天。**星期在触发器里设**，\n
     \  蓝图没有单独的星期参数。\n3. **午饭后餐厨** — 触发器「状态」= 洗碗机的\n   `binary_sensor.<dishwasher>_program_finished`，`off`
     → `on`。\n   这个信号只有 60 秒，但实测 4/4 都抓到了。这种触发器不用管星期。\n\n## 扫地/拖地怎么表达\n\nV1 协议没有「仅扫地/仅拖地/扫拖一体」这个开关，它是用**底层参数**组合出来的\n（依据
@@ -15,7 +15,7 @@ blueprint:
     —— 蓝图从选中的扫地机设备上自己找。同理「拖地强度」\n和「拖地模式」两个 select 也是自己找的，所以整套只填一个实体。\n\n推导判据（都取自设备实际能力，不靠名字）：\n\n|
     要找 | 判据 |\n| --- | --- |\n| 任务进行中 | 该设备上 `device_class: running` 且 id 含 `task_active`
     |\n| 设备状态 | 该设备上唯一同时支持 `manual_mode` 与 `segment_cleaning` 的传感器 |\n| 拖地强度 | 该设备上 options 同时含 `off` 与 `extreme` |\n| 拖地模式 | 该设备上 options 含 `deep_plus`
-    |\n\n找不到时**告警并停止**，不猜、不跳过。\n\n## 柜门\n\n开门由集成的 `garage_guard` 在下发命令前自动完成，本蓝图不管门。\n若同一设备上的车库控制故障传感器在清扫期间告警或失联，即使回站时已恢复，也会提示核对清扫结果。\n"
+    |\n\n找不到时**告警并停止**，不猜、不跳过。\n\n## 柜门\n\n柜门动作由集成负责。若同一设备的车库阶段为 `held_at_door` 或 `blocked`，或阶段不可用且车库故障传感器已触发，蓝图会停止本轮重试，不会自动复位。\n若同一设备上的车库控制故障传感器在清扫期间告警或失联，即使回站时已恢复，也会提示核对清扫结果。\n"
   domain: automation
   author: kaattz
   homeassistant:
@@ -265,6 +265,14 @@ variables:
        | selectattr('attributes.device_class', 'defined')
        | selectattr('attributes.device_class', 'eq', 'problem')
        | map(attribute='entity_id') | list }}
+  garage_phase_entity: >-
+    {% set found = expand(device_entities_list)
+       | selectattr('entity_id', 'match', '^sensor[.]')
+       | selectattr('attributes.task_door_mode', 'defined')
+       | selectattr('attributes.options', 'defined')
+       | selectattr('attributes.options', 'contains', 'held_at_door')
+       | map(attribute='entity_id') | list %}
+    {{ found[0] if found | count == 1 else '' }}
   status_entity: >-
     {% set found = expand(device_entities_list)
        | selectattr('entity_id', 'match', '^sensor[.]')
@@ -297,6 +305,68 @@ variables:
   attempt_mark: []
 triggers: !input my_trigger
 actions:
+# 只看本机。阶段可用时以阶段为准，临时开关门期间的 problem 不代表持续锁止。
+- &stop_if_locked
+  if:
+  - condition: template
+    value_template: &garage_locked >-
+      {% set phase = states(garage_phase_entity) if garage_phase_entity else 'unknown' %}
+      {{ phase in ['held_at_door', 'blocked']
+         or (phase in ['unknown', 'unavailable']
+             and expand(garage_fault_entities) | selectattr('state', 'eq', 'on') | list | count > 0) }}
+  then:
+  - if:
+    - condition: template
+      value_template: >-
+        {{ notify_script | default('', true) | trim != '' }}
+    then:
+    - action: '{{ notify_script }}'
+      continue_on_error: true
+      data:
+        level: warning
+        title: '{{ area_label }}：柜门控制锁止，已停止重试'
+        message: >-
+          {% set source = garage_phase_entity if garage_phase_entity and
+             states(garage_phase_entity) in ['held_at_door', 'blocked'] else
+             expand(garage_fault_entities) | selectattr('state', 'eq', 'on')
+             | map(attribute='entity_id') | first | default('') %}
+          {% set reason = state_attr(source, 'recovery_reason') or state_attr(source, 'reason') %}
+          {% set initial = state_attr(source, 'initial_reason') %}
+          {% set blocker = state_attr(source, 'recovery_blocker') %}
+          {% set labels = {
+             'unmanaged_return': '未受管返航时柜门未确认全开',
+             'unmanaged_departure': '离座时柜门未确认全开',
+             'dock_service_open_lost': '基站服务期间失去全开确认',
+             'protective_pause_confirmed': '已确认保护暂停',
+             'pause_not_confirmed': '未确认暂停，请远离门口',
+             'return_context_lost': '返航上下文丢失',
+             'close_stop_unverified': '柜门未确认停稳',
+             'close_not_confirmed': '柜门未确认全闭',
+             'feedback_unavailable': '门磁反馈不可用',
+             'endpoint_conflict': '全开和全闭反馈冲突',
+             'garage_setup_failed': '车库初始化失败',
+             'garage_reload_blocked': '车库重载被阻止',
+             'exit_mode_reconfirmation_required': '旧版出库模式需在车库配置中重新确认',
+             'door_reference_review_required': '请核对柜门标定',
+             'session_recovery_required': '车库初始化未完成',
+             'garage_dock_unverified': '尚未确认稳定停靠',
+             'garage_busy': '柜门控制仍在运行',
+             'garage_task_active': '无法确认任务已结束'} %}
+          原因：{{ labels.get(reason, '柜门控制异常') }}（{{ reason or '原因未知' }}）。
+          {% if initial and initial != reason %}
+          起因：{{ labels.get(initial, '柜门控制异常') }}（{{ initial }}）。
+          {% endif %}
+          {% if state_attr(source, 'recovery_required') is true %}
+            {% if state_attr(source, 'recovery_ready') is true %}
+            已具备复位条件。请现场核实扫地机已停靠、无任务且门已停稳，再手动复位车库控制。
+            {% else %}
+            暂不可复位：{{ labels.get(blocker, '安全条件未确认') }}（{{ blocker or '待核实' }}）。
+            请现场核实停靠、门磁和标定，等待复位就绪提示。
+            {% endif %}
+          {% else %}
+          请检查车库配置和阶段传感器，排除故障后再尝试清扫。
+          {% endif %}
+  - stop: 柜门控制锁止
 - if:
   - condition: template
     value_template: '{{ not status_entity or not task_active_entity or not mop_intensity_entity }}'
@@ -347,6 +417,7 @@ actions:
       - condition: template
         value_template: '{{ should_act }}'
       then:
+      - *stop_if_locked
       - if:
         - condition: template
           value_template: '{{ not occupied and not busy and doors_shut | count == 0 }}'
@@ -380,15 +451,20 @@ actions:
             continue_on_error: true
         - variables:
             attempt_mark: '{{ dock_mark }}'
+        - *stop_if_locked
         - action: vacuum.clean_area
           target:
             entity_id: '{{ vacuum_entity }}'
           data:
             cleaning_area_id: !input areas
           continue_on_error: true
-        - wait_template: &actual_cleaning >-
-            {{ is_state(task_active_entity, 'on')
-               and states(status_entity) in ['segment_cleaning', 'cleaning'] }}
+        - wait_template: &started_or_locked >-
+            {% set phase = states(garage_phase_entity) if garage_phase_entity else 'unknown' %}
+            {{ phase in ['held_at_door', 'blocked']
+               or (phase in ['unknown', 'unavailable']
+                   and expand(garage_fault_entities) | selectattr('state', 'eq', 'on') | list | count > 0)
+               or (is_state(task_active_entity, 'on')
+                   and states(status_entity) in ['segment_cleaning', 'cleaning']) }}
           timeout:
             seconds: 90
           continue_on_timeout: true
@@ -400,13 +476,16 @@ actions:
                  ['starting', 'washing_the_mop', 'going_to_wash_the_mop',
                   'attaching_the_mop', 'detaching_the_mop', 'going_to_target'] }}
           then:
-          - wait_template: *actual_cleaning
+          - wait_template: *started_or_locked
             timeout:
               seconds: 90
             continue_on_timeout: true
+        - *stop_if_locked
         - if:
           - condition: template
-            value_template: '{{ wait.completed }}'
+            value_template: &actual_cleaning >-
+              {{ is_state(task_active_entity, 'on')
+                 and states(status_entity) in ['segment_cleaning', 'cleaning'] }}
           then:
           # 记录本轮正常状态的起点。故障恢复后 last_changed 仍会变化，
           # 正常的拆拖布和返航仅更新阶段属性，不影响判定。
@@ -466,8 +545,11 @@ actions:
             {{ not clean_started and (not attempt_mark or attempt_mark == latest_mark)
                and as_timestamp(now()) <= deadline }}
         then:
-        - delay:
+        - wait_template: *garage_locked
+          timeout:
             minutes: '{{ retry_interval | int(5) }}'
+          continue_on_timeout: true
+        - *stop_if_locked
 - if:
   - condition: template
     value_template: '{{ clean_started }}'
@@ -587,6 +669,7 @@ actions:
   - condition: template
     value_template: '{{ not clean_started }}'
   then:
+  - *stop_if_locked
   - variables:
       latest_mark: *dock_mark
       unconfirmed: '{{ attempt_mark != [] and attempt_mark != latest_mark }}'

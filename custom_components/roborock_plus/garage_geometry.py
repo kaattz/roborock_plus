@@ -414,10 +414,17 @@ def parked_geometry(self: GarageRuntime, robot, *, use_saved_sweep=False, diagno
 
 def reviewed_sweep(self: GarageRuntime, *, use_saved_sweep, require_v3=False):
     """Check the installation separately from any particular robot position."""
-    from .door_sweep_store import get_door_sweep_store
+    from .door_sweep_store import STORAGE_KEY
 
     self.passage_bindings()
-    confirmation = get_door_sweep_store(self.hass).for_motion(self.coordinator.duid)
+    # Startup owns storage creation. A diagnostic read must never populate hass.data.
+    store = self.hass.data.get(STORAGE_KEY)
+    if store is None:
+        raise GarageControlError('geometry_store_unloaded')
+    try:
+        confirmation = store.for_motion(self.coordinator.duid)
+    except ValueError as err:
+        raise GarageControlError(str(err)) from err
     if not confirmation or (require_v3 and confirmation.get('passage_reference_version') != 3):
         raise GarageControlError('geometry_unconfirmed')
     if use_saved_sweep and confirmation.get('passage_reference_version') == 3:
@@ -568,6 +575,7 @@ def departure_distance_mm(self: GarageRuntime) -> float | None:
 
 
 def zone(self: GarageRuntime) -> Any:
-    from .safe_zone_store import get_safe_zone_store
-    stored = get_safe_zone_store(self.hass).get_loaded(self.coordinator.duid)
+    from .safe_zone_store import STORAGE_KEY
+    store = self.hass.data.get(STORAGE_KEY)
+    stored = store.get_loaded(self.coordinator.duid) if store is not None else None
     return None if stored is None else stored.zone

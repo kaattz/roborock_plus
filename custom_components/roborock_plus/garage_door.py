@@ -88,6 +88,9 @@ class GarageController:
         self._pause_loss_reason = 'return_context_lost'
         self.held_at_door = False
         self.fault_utc: float | None = None
+        self._fault_generation = 0
+        self._initial_reason: str | None = None
+        self._reason_history: tuple[str, ...] = ()
         self._pause_owned = False
         self._pause_pending = False
         self._pause_seen = False
@@ -538,11 +541,15 @@ class GarageController:
 
     # -- door actions --------------------------------------------------------
 
-    def require_docked_clearance(self, *, use_saved_sweep: bool = False) -> None:
-        reason = 'dock_clearance_unverified'
+    def docked_clearance_issue(self, *, use_saved_sweep: bool = False) -> str | None:
+        """Inspect the observed dock without writing a failure to the controller."""
         check = self.sweep_docked_clearance if use_saved_sweep else self.docked_clearance
         if self.robot_docked() and check is not None:
-            reason = check()
+            return check()
+        return 'dock_clearance_unverified'
+
+    def require_docked_clearance(self, *, use_saved_sweep: bool = False) -> None:
+        reason = self.docked_clearance_issue(use_saved_sweep=use_saved_sweep)
         if reason is not None:
             self.phase = 'blocked'
             self.last_error = reason
@@ -721,7 +728,36 @@ class GarageController:
                 and self.utc() - sample <= resume_status.max_age))
         )
 
+    @property
+    def fault_generation(self) -> int:
+        return self._fault_generation
+
+    @property
+    def initial_reason(self) -> str | None:
+        return self._initial_reason
+
+    def end_fault_cycle(self) -> None:
+        """An accepted return command alone does not complete the trip."""
+        self._initial_reason = None
+        self._reason_history = ()
+
+    @property
+    def reason_history(self) -> tuple[str, ...]:
+        return self._reason_history
+
+    def record_fault_reason(self, reason: str) -> None:
+        """Keep the original cause independently of the last five transitions."""
+        if self._initial_reason is None:
+            self._fault_generation += 1
+            self._initial_reason = reason
+        if not self._reason_history or self._reason_history[-1] != reason:
+            self._reason_history = (*self._reason_history, reason)[-5:]
+
     def hold_at_door(self, reason: str) -> None:
+        self.record_fault_reason(reason)
+        self._set_hold(reason)
+
+    def _set_hold(self, reason: str) -> None:
         self.dock_close_loss = None
         self.fault_utc = self.utc()
         self.held_at_door = True
@@ -732,6 +768,9 @@ class GarageController:
         """Observe without treating a stale pause permit as a new incident."""
         self.robot = self.robot_observation()
         self.state = self._observe_door()
+
+    def require_reset_endpoint(self) -> None:
+        """Validate both observed contacts without advancing DoorEvidence."""
         reason = self.door_blocked_reason()
         if reason:
             raise GarageControlError(reason)
@@ -743,7 +782,7 @@ class GarageController:
         if not (closed or opened):
             raise GarageControlError('garage_motion_unverified')
 
-    def cancel_return(self) -> None:
+    def cancel_return(self, *, replacing: bool = False) -> None:
         """Revoke an in-flight permit before a user stop can race with resume."""
         return_unfinished = self.return_in_progress and not self.return_completed
         self._command_epoch += 1
@@ -759,7 +798,12 @@ class GarageController:
         self.reset_departure_settle()
         if (return_unfinished or self.held_at_door
                 or self.phase in ('pausing_return', 'opening', 'resuming_return')):
-            self.hold_at_door('return_context_lost')
+            if replacing:
+                # Internal handoff still revokes all permits and preserves the hold.
+                # Only an actual interruption belongs in the incident history.
+                self._set_hold('return_context_lost')
+            else:
+                self.hold_at_door('return_context_lost')
 
     pause_for_passage = garage_return_flow.pause_for_passage
 

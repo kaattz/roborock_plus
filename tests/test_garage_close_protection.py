@@ -467,7 +467,7 @@ def test_aged_or_invalid_storage_cannot_become_rectangle(monkeypatch):
     def unreadable(_):
         raise ValueError('invalid_geometry_confirmation_store')
     for read in (unreadable, lambda _: None, lambda _: {}):
-        monkeypatch.setattr(door_sweep_store, 'get_door_sweep_store', lambda hass: NS(for_motion=read))
+        monkeypatch.setitem(rig.runtime.hass.data, door_sweep_store.STORAGE_KEY, NS(for_motion=read))
         assert rig.runtime.departure_distance_mm() is None
 
 

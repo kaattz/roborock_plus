@@ -343,3 +343,47 @@ def test_native_nothing_latches_after_a_failed_attempt():
                 await hass.async_block_till_done()
 
     asyncio.run(exercise())
+
+
+def test_native_recovery_hint_is_information_only():
+    """Use the actual HA event bus and action interpreter with an in-memory sink."""
+    import yaml
+    from homeassistant.core import Context
+    from homeassistant.helpers import config_validation as cv
+    from homeassistant.helpers.script import Script, async_validate_actions_config
+
+    async def exercise():
+        runtime = importlib.import_module(f"{PACKAGE}.garage_runtime")
+        source = Path(__file__).parent / "fixtures/garage_automations/roborock_garage_issue_notify.yaml"
+        config = yaml.safe_load(source.read_text("utf8"))
+        with TemporaryDirectory() as directory:
+            hass = HomeAssistant(directory)
+            alerts = []
+
+            async def sink(call):
+                alerts.append(call.data)
+
+            hass.services.async_register("script", "alert_notify", sink)
+            actions = await async_validate_actions_config(hass, cv.SCRIPT_SCHEMA(config["actions"]))
+            script = Script(hass, actions, "Recovery", "automation", log_exceptions=False)
+
+            async def receive(event):
+                await script.async_run({"trigger": {"event": event}}, context=Context())
+
+            for trigger in config["triggers"]:
+                hass.bus.async_listen(trigger["event_type"], receive)
+            data = dict(phase="held_at_door", reason="pause_not_confirmed",
+                        initial_reason="unmanaged_return", door_state="closed",
+                        vacuum_entity_id="vacuum.memory", cover_entity_id="cover.memory")
+            for kind, payload in (
+                (runtime.EVENT_GARAGE_ISSUE, dict(data, active=True, previous_phase=None)),
+                (runtime.EVENT_RECOVERY_READY, data),
+                (runtime.EVENT_GARAGE_ISSUE, dict(data, active=False)),
+            ):
+                hass.bus.async_fire(kind, payload)
+                await hass.async_block_till_done()
+            assert [alert["level"] for alert in alerts] == ["warning", "info"]
+            assert "全闭" in alerts[1]["message"] and "现场核实" in alerts[1]["message"]
+            assert "vacuum.memory" in alerts[1]["message"]
+
+    asyncio.run(exercise())

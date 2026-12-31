@@ -41,6 +41,7 @@ from .v1_task_state import is_v1_task_active
 
 REGISTRY_KEY = 'roborock_plus_garage_owners'
 EVENT_GARAGE_ISSUE = 'roborock_plus_garage_issue'
+EVENT_RECOVERY_READY = 'roborock_plus_garage_recovery_ready'
 _LOGGER = logging.getLogger(__name__)
 
 _NEW_TASK_COMMANDS = frozenset({
@@ -156,6 +157,7 @@ class GarageRuntime:
         self._safety = GarageSafety(self)
         self._dispatching_clean = False
         self._last_issue: str | None = None
+        self._recovery_notified_generation: int | None = None
         self.stage_result: str | None = None
         #: How far the robot stopped from the last exit waypoint, in mm. ``None``
         #: when no exit has run or the position could not be trusted.
@@ -936,6 +938,7 @@ class GarageRuntime:
         controller.require_docked_clearance(use_saved_sweep=True)
         controller.dock_close_loss = None
         controller.close_interrupted = controller.held_at_door = False
+        controller.end_fault_cycle()
         controller.phase, controller.last_error = 'idle', None
         self.notify(None)
         _LOGGER.info('New clean verified charging and closed contacts after interrupted dock close')
@@ -1125,7 +1128,7 @@ class GarageRuntime:
         idle_floor = self._idle_return_floor()
         self._manual_return_pending = True
         sequence = self._sequence_task
-        controller.cancel_return()
+        controller.cancel_return(replacing=True)
         epoch = controller.command_epoch
         try:
             async with self._passage_lock:
@@ -1276,6 +1279,8 @@ class GarageRuntime:
                         success = (not c.last_error and not c.held_at_door and not self._safety.issue
                                    and c.robot_docked() and not c.task_running()
                                    and (c.closed_confirmed() or not c.automatic_close()))
+                        if success:
+                            c.end_fault_cycle()
                         return success
                     # A failed return can leave this monitor alive indefinitely.
                     # Retire it after manual docking, without releasing the hold.
@@ -1506,8 +1511,8 @@ class GarageRuntime:
             finally:
                 self.publish()
 
-    def _verify_reset(self) -> None:
-        """No awaits between checking the locks, sampling and revoking old permissions."""
+    def _require_recovery_context(self) -> None:
+        """Reject stale wiring or live work before inspecting physical evidence."""
         c = self.controller
         self.require_current_binding()
         if (self._passage_lock.locked() or self.managing_motion() or self._safety.busy
@@ -1515,7 +1520,11 @@ class GarageRuntime:
                 or c.return_protection_busy):
             raise GarageControlError('garage_busy')
         self._check_return_binding()
-        c.observe_reset_endpoint()
+
+    def _require_recovery_evidence(self) -> None:
+        """Check one observed frame. Neither advance the dock window nor grant motion."""
+        c = self.controller
+        c.require_reset_endpoint()
         robot = c.robot
         if (robot.task_active is not False or robot.in_cleaning != 0 or robot.in_returning != 0
                 or not self._idle_sdk_matches()):
@@ -1531,11 +1540,38 @@ class GarageRuntime:
             # motion is authorized here. Actual departure/close recheck separately.
             self._reviewed_sweep(use_saved_sweep=True, require_v3=True)
         else:
-            phase, error = c.phase, c.last_error
+            reason = c.docked_clearance_issue(use_saved_sweep=self.uses_parked_center)
+            if reason is not None:
+                raise GarageControlError(reason)
+
+    def _verify_reset(self) -> None:
+        """Re-sample synchronously, even if the previous snapshot was ready."""
+        self._require_recovery_context()
+        self.controller.observe_reset_endpoint()
+        self._require_recovery_evidence()
+
+    def _recovery_attributes(self, phase: str, reason: str | None) -> dict[str, Any]:
+        """Only a physical hold can be cleared by an explicit reset."""
+        c = self.controller
+        required = c.held_at_door or c.close_interrupted
+        blocker = None
+        if required:
             try:
-                c.require_docked_clearance(use_saved_sweep=self.uses_parked_center)
-            finally:
-                c.phase, c.last_error = phase, error
+                self._require_recovery_context()
+                self._require_recovery_evidence()
+            except GarageControlError as err:
+                blocker = err.reason
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                # An incomplete frame cannot establish readiness.
+                blocker = 'recovery_evidence_unavailable'
+        elif phase == 'blocked':
+            blocker = reason or 'garage_blocked'
+        return {
+            'recovery_required': required,
+            'recovery_ready': required and blocker is None,
+            'recovery_blocker': blocker,
+            'recovery_reason': reason if required else blocker,
+        }
 
     def reset(self, *, recover: bool = False) -> None:
         """Only the explicit service can consume a verified stationary hold."""
@@ -1546,6 +1582,7 @@ class GarageRuntime:
             c.note_return_completed()
             c.fault_utc = c.dock_close_loss = c.last_error = None
             c.held_at_door = c.close_interrupted = False
+            c.end_fault_cycle()
             self._safety.reset_at_dock()
             self._sync_phase_with_door()
             self.notify(None, recovered=True)
@@ -1622,6 +1659,16 @@ class GarageRuntime:
 
     # -- events and listeners ------------------------------------------------
 
+    def _vacuum_entity_id(self) -> str | None:
+        """Prefer the coordinator's exact registry lookup, even before a first command."""
+        try:
+            entity_id = self.coordinator.vacuum_entity_id
+        except (AttributeError, KeyError):
+            entity_id = None
+        if isinstance(entity_id, str) and entity_id:
+            return entity_id
+        return getattr(self.coordinator, 'garage_vacuum_entity_id', None)
+
     def notify(self, reason: str | None, *, recovered: bool = False) -> None:
         """Publish a state-change hint. Never used to demand operator action."""
         if self._manual_return_pending and reason == 'return_context_lost':
@@ -1638,7 +1685,7 @@ class GarageRuntime:
             'phase': self.controller.phase,
             'previous_phase': None,
             'cover_entity_id': self.binding.get('cover_entity_id'),
-            'vacuum_entity_id': getattr(self.coordinator, 'garage_vacuum_entity_id', None),
+            'vacuum_entity_id': self._vacuum_entity_id(),
             'active': reason is not None,
         })
 
@@ -1657,15 +1704,19 @@ class GarageRuntime:
         state = c.state
         issue = self._safety.issue
         phase = 'blocked' if issue and c.phase != 'held_at_door' else c.phase
+        reason = c.reason_history[-1] if c.held_at_door and c.reason_history else issue or c.last_error
         attributes = {
             'operation_id': getattr(state, 'operation_id', None),
             'phase': phase,
-            'reason': issue or c.last_error,
+            'reason': reason,
+            'initial_reason': c.initial_reason,
+            'reason_history': c.reason_history,
             'cover_entity_id': self.binding.get('cover_entity_id'),
             'task_door_mode': self.binding.get('task_door_mode', 'hold_open'),
             'close_allowed': self.diagnostic_close_allowed(),
             'held_at_door': c.held_at_door,
             'task_in_progress': c.task_in_progress,
+            **self._recovery_attributes(phase, reason),
             **self.stage_attributes(),
             **self.exit_target_attributes(),
         }
@@ -1701,6 +1752,22 @@ class GarageRuntime:
             None if self._closed or getattr(self.coordinator, 'garage_setup_error', None)
             else self._capture_diagnostics()
         )
+        if self._diagnostic_snapshot is not None:
+            attrs = self._diagnostic_snapshot['attributes']
+            c = self.controller
+            if (attrs['recovery_required'] and attrs['recovery_ready']
+                    and self._recovery_notified_generation != c.fault_generation):
+                # Mark before firing: a listener can synchronously publish again.
+                self._recovery_notified_generation = c.fault_generation
+                self.hass.bus.async_fire(EVENT_RECOVERY_READY, {
+                    'fault_generation': c.fault_generation,
+                    'reason': attrs['recovery_reason'],
+                    'initial_reason': c.initial_reason,
+                    'phase': attrs['phase'],
+                    'door_state': 'closed' if c.closed_confirmed() else 'open',
+                    'cover_entity_id': attrs['cover_entity_id'],
+                    'vacuum_entity_id': self._vacuum_entity_id(),
+                })
         for listener in tuple(self._listeners):
             listener()
 

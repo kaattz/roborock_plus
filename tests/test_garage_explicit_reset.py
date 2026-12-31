@@ -14,6 +14,11 @@ from _garage_pkg.garage_door import GarageControlError
 FAULT = "pause_not_confirmed"
 
 
+def issue_events(rig):
+    """Readiness is informational and must not replace the T44 fault lifecycle."""
+    return [(name, data) for name, data in rig.issues if name == "roborock_plus_garage_issue"]
+
+
 def held(monkeypatch, *, opened=False, short=False, seconds=5):
     rig = short_exit(monkeypatch, opened=opened)
     rt = rig.runtime
@@ -45,7 +50,7 @@ def reject(rig):
     assert ctl.held_at_door and ctl.close_interrupted
     assert (ctl.fault_utc, ctl.last_error, ctl._command_epoch, rt._last_issue, rt._safety.issue) == before
     assert rt._safety._attempted and rt._safety._dock_retry
-    assert len(rig.issues) == 1 and rig.issues[0][1]["active"]
+    assert len(issue_events(rig)) == 1 and issue_events(rig)[0][1]["active"]
     assert not rig.robot.events and not rig.calls
 
 
@@ -60,7 +65,7 @@ def recover(rig):
     assert ctl.phase == "idle" and ctl.last_error is None
     assert not rt._safety._attempted and not rt._safety._dock_retry
     assert rt._safety.issue is rt._last_issue is None
-    assert [(name, data["active"], data["reason"]) for name, data in rig.issues] == [
+    assert [(name, data["active"], data["reason"]) for name, data in issue_events(rig)] == [
         ("roborock_plus_garage_issue", True, FAULT),
         ("roborock_plus_garage_issue", False, None),
     ]
@@ -102,7 +107,7 @@ def test_observation_reset_cannot_recover(monkeypatch):
     rig = held(monkeypatch)
     rig.runtime.reset()
     assert rig.runtime.controller.held_at_door and rig.runtime.controller.last_error == FAULT
-    assert len(rig.issues) == 1 and rig.runtime._safety.issue == FAULT
+    assert len(issue_events(rig)) == 1 and rig.runtime._safety.issue == FAULT
     assert not rig.robot.events and not rig.calls
 
 
